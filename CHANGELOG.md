@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.1.7
+
+### Frame generation
+
+- **Fixed frame rate ratcheting down over time with DLSS Frame Generation (including Marvel's Spider-Man Remastered).** ReLimiter could mistake frame generation's own downstream queue for the game's render queue, preventing GPU queue pacing from qualifying and letting frame times climb continuously. Downstream frame-generation queues and post-handoff waits are now excluded, and the fallback report-based pacer bounds its GPU service estimate so frame rate can no longer drift down when queue pacing is not active.
+- **More reliable DLSS Frame Generation handoff and recovery.** Out-of-order worker return signals no longer drop the active route, and expanded presenter fence tracking avoids table overflows during separate-presenter transitions such as alt-tabbing.
+
+### Performance and stability
+
+- **Lower CPU overhead on game render threads.** Queue dependency detection now duty-cycles once settled and pauses during loading or menu gaps, render-queue execution tracking is lock-free, and redundant per-frame diagnostic scans and idle log summaries are skipped.
+- **Improved timing precision and multi-CPU compatibility.** Fixed thread CPU pinning on 32-bit builds and systems with more than 64 logical processors, added a short spin tail to `TPAUSE` waits to avoid deadline overshoots, fixed shared timeline-fence borrowing order, and closed per-thread waitable timer handles cleanly on thread exit.
+
 ## 4.1.6
 
 ### Frame generation
