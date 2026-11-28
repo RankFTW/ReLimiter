@@ -82,26 +82,21 @@ void HWSpin(int64_t target_qpc) {
         {
             double tsc_per_us = static_cast<double>(GetQPCFrequency()) / 1000000.0
                 * g_tsc_cal.tsc_per_qpc;
+            // Keep a short tight-spin tail below 20 us so C0.2 exit latency cannot overshoot the deadline.
+            constexpr double kTpauseTailUs = 20.0;
 
-            // First pass: single pause for the full remaining time
-            {
-                double remaining_us = qpc_to_us(target_qpc - now.QuadPart);
-                if (remaining_us > 1.0) {
-                    remaining_us = (std::min)(remaining_us, 250.0);
-                    uint64_t wake_tsc = __rdtsc() + static_cast<uint64_t>(remaining_us * tsc_per_us);
-                    _tpause(0, wake_tsc);
-                }
-            }
-
-            // Validate + mop up any residual from TSC drift
             while (!RuntimeLifecycle_IsStopping()) {
                 QueryPerformanceCounter(&now);
                 if (now.QuadPart >= target_qpc) break;
 
-                double remaining_us = (std::min)(
-                    qpc_to_us(target_qpc - now.QuadPart), 250.0);
-                uint64_t wake_tsc = __rdtsc() + static_cast<uint64_t>(remaining_us * tsc_per_us);
-                _tpause(0, wake_tsc);
+                const double remaining_us = qpc_to_us(target_qpc - now.QuadPart);
+                if (remaining_us > kTpauseTailUs) {
+                    const double nap_us = (std::min)(remaining_us - kTpauseTailUs, 250.0);
+                    uint64_t wake_tsc = __rdtsc() + static_cast<uint64_t>(nap_us * tsc_per_us);
+                    _tpause(0, wake_tsc);
+                } else {
+                    _mm_pause();
+                }
             }
         }
         break;

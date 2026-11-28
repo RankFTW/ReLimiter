@@ -128,6 +128,10 @@ constexpr int kPacingFgFlipGateFitDefault = 75;
 // the FG input wait rung only (no other rung's lead changes); the Smooth position sets it (below).
 constexpr int kPacingFgLeadExtraDefaultUs = 0;
 constexpr int kPacingFgLeadExtraMaxUs = 4000;
+// Developer key unified_service_bound (default on; unified_pacer.h, the service bound): the unified pacer's
+// report-based service estimate is at most 9/8 of the GPU active time the Reflex reports give for the same frames.
+// False is the estimate as it was built before (the spacing of the completions alone), the developer's off switch.
+constexpr bool kPacingUnifiedServiceBoundDefault = true;
 // Developer key fg_lead_chain (default on; lead_controller.h, the serial chain): behind the FG input wait the lead's
 // samples leave out what the GPU's serial chain did to a frame (the lateness of a frame whose work waited for the
 // frame before, and the measured readiness of a frame whose GPU start the driver stamped inside the previous

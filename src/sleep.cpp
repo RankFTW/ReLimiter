@@ -37,6 +37,29 @@ static HANDLE CreateHighResolutionTimer() noexcept {
     return timer ? timer : CreateWaitableTimerW(nullptr, FALSE, nullptr);
 }
 
+// Pin the current thread to its current logical processor across all processor groups (x64 >64 CPUs)
+// without UB on Win32 when the processor index exceeds the 32-bit KAFFINITY mask width.
+class ScopedCurrentCpuPin {
+    GROUP_AFFINITY previous_{};
+    bool pinned_ = false;
+public:
+    ScopedCurrentCpuPin() noexcept {
+        PROCESSOR_NUMBER proc{};
+        GetCurrentProcessorNumberEx(&proc);
+        if (proc.Number < sizeof(KAFFINITY) * 8) {
+            GROUP_AFFINITY next{};
+            next.Group = proc.Group;
+            next.Mask = static_cast<KAFFINITY>(1) << proc.Number;
+            pinned_ = SetThreadGroupAffinity(GetCurrentThread(), &next, &previous_) != FALSE;
+        }
+    }
+    ~ScopedCurrentCpuPin() noexcept {
+        if (pinned_) SetThreadGroupAffinity(GetCurrentThread(), &previous_, nullptr);
+    }
+    ScopedCurrentCpuPin(const ScopedCurrentCpuPin&) = delete;
+    ScopedCurrentCpuPin& operator=(const ScopedCurrentCpuPin&) = delete;
+};
+
 bool PreSleepWaitUntil(int64_t target_qpc) {
     return PreSleepWaitUntilOr(target_qpc, nullptr) == PreSleepWaitEnd::Target;
 }
@@ -80,10 +103,10 @@ PreSleepWaitEnd PreSleepWaitUntilOr(int64_t target_qpc, void* wake) {
 
     // Same pin and spin as TryOwnSleep's second phase. A timer that returned
     // after the target leaves nothing to spin (HWSpin returns at once).
-    const DWORD_PTR old_affinity = SetThreadAffinityMask(
-        GetCurrentThread(), static_cast<DWORD_PTR>(1) << GetCurrentProcessorNumber());
-    HWSpin(target_qpc);
-    if (old_affinity != 0) SetThreadAffinityMask(GetCurrentThread(), old_affinity);
+    {
+        ScopedCurrentCpuPin pin;
+        HWSpin(target_qpc);
+    }
     return RuntimeLifecycle_IsStopping() ? PreSleepWaitEnd::Failed : PreSleepWaitEnd::Target;
 }
 
@@ -102,15 +125,14 @@ void CoarseSleep(int64_t wake_qpc) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
 
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    if (freq.QuadPart <= 0 || wake_qpc <= now.QuadPart) return;
+    const int64_t freq = GetQPCFrequency();
+    if (freq <= 0 || wake_qpc <= now.QuadPart) return;
     const int64_t delta_qpc = wake_qpc - now.QuadPart;
 
     constexpr long double kMaximumCoarseSleep100ns = 5'000'000.0L; // 500 ms
     long double remaining_100ns =
         static_cast<long double>(delta_qpc) * 10'000'000.0L /
-        static_cast<long double>(freq.QuadPart);
+        static_cast<long double>(freq);
     if (!std::isfinite(static_cast<double>(remaining_100ns)) ||
         remaining_100ns <= 0.0L ||
         remaining_100ns > kMaximumCoarseSleep100ns) {
@@ -179,25 +201,22 @@ bool TryOwnSleep(int64_t target_qpc) {
     if (RuntimeLifecycle_IsStopping()) return false;
 
     // ── Phase 2: HW spin ──
-    DWORD_PTR old_aff = SetThreadAffinityMask(
-        GetCurrentThread(),
-        static_cast<DWORD_PTR>(1) << GetCurrentProcessorNumber());
+    uint64_t tsc_before = 0, tsc_target = 0, tsc_after = 0;
+    LARGE_INTEGER qpc_before{}, qpc_after{};
+    {
+        ScopedCurrentCpuPin pin;
 
-    // Snapshot TSC and QPC BEFORE spin for drift diagnosis
-    uint64_t tsc_before = __rdtsc();
-    LARGE_INTEGER qpc_before;
-    QueryPerformanceCounter(&qpc_before);
-    uint64_t tsc_target = g_tsc_cal.QPCToTSC(target_qpc);
+        // Snapshot TSC and QPC BEFORE spin for drift diagnosis
+        tsc_before = __rdtsc();
+        QueryPerformanceCounter(&qpc_before);
+        tsc_target = g_tsc_cal.QPCToTSC(target_qpc);
 
-    HWSpin(target_qpc);
+        HWSpin(target_qpc);
 
-    // Snapshot TSC and QPC AFTER spin
-    uint64_t tsc_after = __rdtsc();
-    LARGE_INTEGER qpc_after;
-    QueryPerformanceCounter(&qpc_after);
-
-    if (old_aff != 0)
-        SetThreadAffinityMask(GetCurrentThread(), old_aff);
+        // Snapshot TSC and QPC AFTER spin
+        tsc_after = __rdtsc();
+        QueryPerformanceCounter(&qpc_after);
+    }
 
     // HWSpin can return early on shutdown. An interrupted wait has no final
     // landing accuracy and must not publish a large negative deadline error.

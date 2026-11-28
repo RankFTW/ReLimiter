@@ -3,6 +3,7 @@
 #include "gpu_queue_borrow.h"
 #include "gpu_queue_dependency.h"
 #include "gpu_readiness_d3d12_queue.h"
+#include "streamline_gpu_handoff.h"
 #include "streamline_queue_hooks.h"
 #include "gpu_queue_law_feed.h"
 #include "gpu_present_gate.h"
@@ -63,6 +64,9 @@ constexpr int64_t kCalibrationRearmMs = 500; // an armed sample that did not arr
 constexpr DWORD kTeardownDrainMs = 200;     // detour in flight / GPU catching up at the end of a session
 constexpr DWORD kHelperJoinMs = 2000;
 constexpr double kMinimumGuardUs = 20.0;
+constexpr uint32_t kDepConfirmWindows = 2;   // consecutive clean windows confirming the adoption before resting
+constexpr uint32_t kDepQuietFrames = 600;    // frames rested between periodic dependency re-verification windows
+constexpr int64_t kDepPauseGapMs = 500;      // pause dependency recording when no frame boundary arrived for this long
 
 enum Phase : uint32_t { kIdle = 0, kStarting, kRunning, kStopping, kDead };
 
@@ -170,6 +174,25 @@ struct Session {
     std::atomic<int64_t> cal_t0{0};
     // (The per-section cost counters are gone; the hooks' own cost is measured by the benchmark and the
     // profiles, not by two clock reads and a dozen stores per submission.)
+    // ── S10 ── Why events were marked overlap (statistics for the summary line; nothing decides on them). Written only
+    // where an event is marked, by the thread that marks it: a Submit at its leave (a boundary crossed its section or
+    // was open, a queue Wait opened or closed during it), an unsatisfied Wait at its end (a submission in flight at
+    // either end, a submission issued during it, a boundary during it, another Wait's section overlapping its own), a
+    // boundary at its publication (a submission in flight, a contended call in flight, a marker in flight). One event
+    // can count under several causes. The thread ids are those of the newest marked event of each kind; the section
+    // times are of every unsatisfied Wait (its entry to the clock read after its release Signal), marked or not.
+    alignas(64) std::atomic<uint64_t> overlap_submit_boundary{0};
+    std::atomic<uint64_t> overlap_submit_wait{0};
+    std::atomic<uint64_t> overlap_wait_busy{0}, overlap_wait_submit{0}, overlap_wait_boundary{0}, overlap_wait_waits{0};
+    std::atomic<uint64_t> overlap_boundary_busy{0}, overlap_boundary_contended{0}, overlap_boundary_marker{0};
+    std::atomic<uint32_t> overlap_submit_thread{0}, overlap_wait_thread{0}, overlap_boundary_thread{0};
+    std::atomic<uint64_t> wait_sections{0}; // the unsatisfied Waits whose section time is in the sum below
+    std::atomic<int64_t> wait_section_ticks{0}, wait_section_max_ticks{0};
+    // Who issued the marked Waits: ReLimiter's own hold Wait (the gate's or the present-first unit's, announced by
+    // OnHoldAnnounce on the same thread right before it) or any other caller (the game, frame generation). Of the others
+    // the newest fence and how often a marked Wait followed a marked Wait on the same fence.
+    std::atomic<uint64_t> wait_hold_sections{0}; // ReLimiter's own hold Waits among the unsatisfied Waits
+    std::atomic<uint64_t> overlap_wait_hold{0}, overlap_wait_other{0}, overlap_wait_same_fence{0}, overlap_wait_fence{0};
 };
 // The layout is checked: every group starts on a cache line and stays within its lines, so the next group starts on a line
 // of its own (alignas) and no two writer groups share one.
@@ -189,7 +212,17 @@ GQ_GROUP_STARTS(Session, wait_seq);           GQ_GROUP_FITS(Session, wait_seq, f
 GQ_GROUP_STARTS(Session, boundary_seq);       GQ_GROUP_FITS(Session, boundary_seq, dep_tags_late, 2);
 GQ_GROUP_STARTS(Session, cal_armed);          GQ_GROUP_FITS(Session, cal_armed, cal_max_us, 1);
 GQ_GROUP_STARTS(Session, cal_signalled);      GQ_GROUP_FITS(Session, cal_signalled, cal_t0, 1);
+GQ_GROUP_STARTS(Session, overlap_submit_boundary); GQ_GROUP_FITS(Session, overlap_submit_boundary, overlap_wait_fence, 3);
 Session g;
+// The overlap causes (S10): relaxed, on marked events only.
+inline void NoteOverlapCause(std::atomic<uint64_t>& counter, bool cause) noexcept {
+    if (cause) counter.fetch_add(1, std::memory_order_relaxed);
+}
+inline void NoteSubmitOverlap(bool boundary, bool wait) noexcept {
+    NoteOverlapCause(g.overlap_submit_boundary, boundary);
+    NoteOverlapCause(g.overlap_submit_wait, wait);
+    g.overlap_submit_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+}
 GpuQueueProbeCore g_core;
 
 // ── Borrowing the game's marker (dependency render queues, gpu_queue_borrow.h) ──
@@ -286,12 +319,15 @@ struct Dependency {
     std::atomic<uint32_t> present_thread{0};   // the thread of the newest Present scope
     std::atomic<uint64_t> scope_counter{0};    // Present scope ids
     std::atomic<uint64_t> presenting_mirror{0};
+    std::atomic<int64_t> last_boundary_qpc{0}; // QPC of the latest root boundary (0 until the first; guards pause/menu mirror floods)
     alignas(64) std::atomic<bool> boundary_busy{false};    // the feed's producer is one thread at a time; a call held off misses the window (RootBoundary)
     std::atomic<bool> reset_pending{false};    // the next boundary restarts the window
+    std::atomic<bool> quiet_wake_reset{false}; // true when reset_pending is only a quiet-period wake-up (keep dep.logged)
     // The boundary's, under `boundary_busy`.
     uint64_t last_generation = 0, last_queue = 0;
     uint8_t last_mode = 0;
     uint32_t fg_producer = 0;
+    uint32_t quiet_frames = 0;                 // remaining frames in the settled quiet phase before the next verification window
     // (the published decision lives in `tables`: Tables::PublishDecision / PublishedQueue, valid for its epoch)
     alignas(64) dq::FrameFeed feed;            // the boundary queue, the consumer's copy of the tables, the evaluator
     // The evaluating thread's, under the feed's evaluator guard.
@@ -301,6 +337,8 @@ struct Dependency {
     dq::Reason logged_reason = dq::Reason::PresentingNoDependency;
     uint32_t logged_hops = 0;
     uint64_t logged_queue = 0, logged_fence = 0;
+    uint32_t clean_confirmations = 0;          // consecutive clean windows confirming the current running adoption
+    std::atomic<uint32_t> quiet_request{0};    // worker -> boundary: enter quiet phase for this many frames
     std::atomic<uint64_t> loss_windows{0}, unjoinable_windows{0};
     std::atomic<uint64_t> missed_boundaries{0}; // root boundaries held off by another thread's feed (each invalidated the window)
     dq::RetainGate retain_gate;                // queue references taken atomically with the lifetime check
@@ -311,8 +349,8 @@ struct Dependency {
 };
 static_assert(alignof(Dependency) == 64, "Dependency is laid out in cache lines");
 GQ_GROUP_STARTS(Dependency, tables);
-GQ_GROUP_STARTS(Dependency, ever_recorded);  GQ_GROUP_FITS(Dependency, ever_recorded, presenting_mirror, 1);
-GQ_GROUP_STARTS(Dependency, boundary_busy);  GQ_GROUP_FITS(Dependency, boundary_busy, fg_producer, 1);
+GQ_GROUP_STARTS(Dependency, ever_recorded);  GQ_GROUP_FITS(Dependency, ever_recorded, last_boundary_qpc, 1);
+GQ_GROUP_STARTS(Dependency, boundary_busy);  GQ_GROUP_FITS(Dependency, boundary_busy, quiet_frames, 1);
 GQ_GROUP_STARTS(Dependency, feed);
 GQ_GROUP_STARTS(Dependency, logged);
 Dependency dep;
@@ -427,6 +465,8 @@ void RequestStop(const char* reason) noexcept {
     const char* expected = nullptr;
     g.stop_reason.compare_exchange_strong(expected, reason, std::memory_order_acq_rel);
     g.active.store(nullptr, std::memory_order_seq_cst); // the probe's calls in the detours return from here on
+    dep.quiet_request.store(0, std::memory_order_relaxed);
+    g_gpu_queue_probe_dep_recording.store(true, std::memory_order_release);
     WakeThread();
 }
 // Any thread. The first failure is the one logged (by the thread, once).
@@ -611,8 +651,16 @@ void PushBoundary(uint64_t generation, uint64_t sequence, bool present, const Pa
     // event (the pending word, or a bind/repair that took it and has not pushed yet) overlaps this boundary: that
     // Submit lands on whichever side of it the ring order puts it. Pending is read before the in-flight count: a writer
     // raises the count before it takes the word, so a word taken meanwhile is still seen as in flight.
-    event.overlap = (g.busy.load() || g.contended_inflight.load() != 0 ||
-        gq::MarkerInFlight(bw.pending, bw.binds_inflight)) ? 1 : 0;
+    const bool submission_inflight = g.busy.load();
+    const bool contended_inflight = g.contended_inflight.load() != 0;
+    const bool marker_inflight = gq::MarkerInFlight(bw.pending, bw.binds_inflight);
+    event.overlap = (submission_inflight || contended_inflight || marker_inflight) ? 1 : 0;
+    if (event.overlap) {
+        NoteOverlapCause(g.overlap_boundary_busy, submission_inflight);
+        NoteOverlapCause(g.overlap_boundary_contended, contended_inflight);
+        NoteOverlapCause(g.overlap_boundary_marker, marker_inflight);
+        g.overlap_boundary_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    }
     g_core.Push(event);
     if (present) { // a keyed boundary opens the logical boundary the gate's hold Wait closes
         g.logical_mark.store(g.submissions_total.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -933,7 +981,43 @@ struct Thread {
     bool cal_outstanding = false;
     int64_t cal_armed_qpc = 0;
     uint64_t calibration_timeouts = 0, skipped = 0;
+    uint64_t overlap_log_at = 64;     // marked events at which the overlap lines are logged next (statistics)
 };
+
+// Why events were marked overlap (S10), per marked event and by cause, and who issued the marked Waits. Logged with the
+// session's summary, and by the completion thread while the session runs: when the marked events first reach 64 and each
+// time they have grown fourfold (reason "so far"), so a session whose end never reaches the log still tells its causes.
+uint64_t OverlapMarkedEvents() noexcept {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    return g.overlap_wait_hold.load(relaxed) + g.overlap_wait_other.load(relaxed) +
+        g.overlap_submit_boundary.load(relaxed) + g.overlap_submit_wait.load(relaxed) +
+        g.overlap_boundary_busy.load(relaxed) + g.overlap_boundary_contended.load(relaxed) +
+        g.overlap_boundary_marker.load(relaxed);
+}
+void LogOverlap(const char* reason) noexcept {
+    const auto u = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    const uint64_t sections = g.wait_sections.load();
+    const double ticks_to_us = g.frequency > 0 ? 1e6 / static_cast<double>(g.frequency) : 0.0;
+    LOG_INFO("GPU queue probe: %s; events marked overlap, by cause (an event can count under several): submissions "
+        "whose section a boundary crossed %llu, a queue Wait opened or closed in %llu (newest on thread %lu); unsatisfied "
+        "Waits with a submission in flight at either end %llu, a submission issued during them %llu, a boundary during "
+        "them %llu, another Wait's section overlapping %llu (newest on thread %lu; the Wait call with its release Signal "
+        "took %.1f us on average, %.1f us at most); boundaries published with a submission in flight %llu, a contended "
+        "call in flight %llu, a marker in flight %llu (newest on thread %lu)",
+        reason, u(g.overlap_submit_boundary.load()), u(g.overlap_submit_wait.load()),
+        static_cast<unsigned long>(g.overlap_submit_thread.load()),
+        u(g.overlap_wait_busy.load()), u(g.overlap_wait_submit.load()), u(g.overlap_wait_boundary.load()),
+        u(g.overlap_wait_waits.load()), static_cast<unsigned long>(g.overlap_wait_thread.load()),
+        sections ? static_cast<double>(g.wait_section_ticks.load()) * ticks_to_us / static_cast<double>(sections) : 0.0,
+        static_cast<double>(g.wait_section_max_ticks.load()) * ticks_to_us,
+        u(g.overlap_boundary_busy.load()), u(g.overlap_boundary_contended.load()), u(g.overlap_boundary_marker.load()),
+        static_cast<unsigned long>(g.overlap_boundary_thread.load()));
+    LOG_INFO("GPU queue probe: %s; marked Waits by issuer: ReLimiter's own hold Wait %llu of %llu seen; others %llu "
+        "(newest fence %p; %llu on the same fence as the marked Wait before); %llu boundaries, %llu unsatisfied Waits",
+        reason, u(g.overlap_wait_hold.load()), u(g.wait_hold_sections.load()), u(g.overlap_wait_other.load()),
+        reinterpret_cast<void*>(static_cast<uintptr_t>(g.overlap_wait_fence.load())),
+        u(g.overlap_wait_same_fence.load()), u(g.frames.load()), u(sections));
+}
 
 // The cost summary of the session, logged once when the session ends (key off, shutdown, a failure,
 // another queue) and by GpuQueueProbe_Shutdown when the session's thread did not get to it.
@@ -965,6 +1049,7 @@ void LogCosts(const char* reason, const Thread* t) noexcept {
         u(counters.stamps_orphaned), u(counters.parked_watermark), u(counters.markers_untrusted),
         u(counters.awaited_lo_rejected), u(counters.waits_dropped), u(counters.holds_unmatched), u(counters.order_identities),
         u(counters.order_passed_reported));
+    LogOverlap(reason); // why (S10): the frames' overlap count above is per frame, these are per marked event
     g.summary_logged.store(true, std::memory_order_relaxed);
 }
 
@@ -1003,6 +1088,16 @@ void PopFrames() noexcept {
 // ── The dependency rule (key gpu_queue_probe_source) ──
 // Any thread: the tables, the counters and the Present thread's window are no longer valid (a swapchain, device
 // or queue lifetime change, the key turned off). The Present thread starts a new window at its next evaluation.
+bool DepPauseGap(int64_t now_qpc) noexcept {
+    const int64_t last = dep.last_boundary_qpc.load(std::memory_order_relaxed);
+    if (last == 0 || now_qpc <= last) return false;
+    static const int64_t freq = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart; }();
+    if (freq <= 0 || now_qpc - last <= freq * kDepPauseGapMs / 1000) return false;
+    if (!dep.reset_pending.load(std::memory_order_relaxed))
+        dep.reset_pending.store(true, std::memory_order_release);
+    return true;
+}
+
 void DependencyInvalidate(bool force = false) noexcept {
     // Nothing was ever recorded (the key was never on): there is nothing to clear, and a key off teardown writes nothing.
     // A queue destruction with the key on advances the epoch whatever was recorded (`force`): the queue references the
@@ -1012,6 +1107,9 @@ void DependencyInvalidate(bool force = false) noexcept {
     // the epoch advances at once, which invalidates the published decision and the Present thread's window; the tables
     // are reset now if the lock comes free within the spin bound, else by the next lock holder.
     dep.tables.Clear();
+    dep.quiet_request.store(0, std::memory_order_relaxed);
+    dep.quiet_wake_reset.store(false, std::memory_order_relaxed);
+    g_gpu_queue_probe_dep_recording.store(true, std::memory_order_release);
     dep.reset_pending.store(true, std::memory_order_release);
 }
 
@@ -1118,6 +1216,7 @@ void DependencyOnDecision(int mode, const dq::Decision& d) noexcept {
     const dq::AdoptionAction action = dq::ApplyDecision(d, running, adopted,
         g.role.load(std::memory_order_relaxed), g.dep_fence.load(std::memory_order_relaxed));
     if (action == dq::AdoptionAction::KeepUnqualified) {
+        dep.clean_confirmations = 0;
         // A loss window, or an unqualified non-FG window, keeps the session and its records.
         dep.windows_kept.fetch_add(1, std::memory_order_relaxed);
         if (mode == 2) { LogDecision(d, true); return; }
@@ -1137,8 +1236,17 @@ void DependencyOnDecision(int mode, const dq::Decision& d) noexcept {
     LogDecision(d, false);
     // (the decision was published by the feed, under the tables' lock, for the epoch it was computed for)
     if (action == dq::AdoptionAction::Change) {
+        dep.clean_confirmations = 0;
         if (mode == 2) GpuQueueLawFeed_RetireSession(g.session_generation.load(std::memory_order_acquire));
         RequestStop(d.adoptable ? "the dependency rule selects another queue" : "the FG dependency winner cannot be joined");
+    } else if (phase == kRunning && d.adoptable && action == dq::AdoptionAction::None) {
+        if (++dep.clean_confirmations >= kDepConfirmWindows) {
+            dep.clean_confirmations = 0;
+            dep.quiet_request.store(kDepQuietFrames, std::memory_order_release);
+            g_gpu_queue_probe_dep_recording.store(false, std::memory_order_release);
+        }
+    } else {
+        dep.clean_confirmations = 0;
     }
 }
 
@@ -1149,7 +1257,10 @@ struct DependencySink final : dq::FeedSink {
     AdoptionTicket* adopt = nullptr;
     uint64_t root_queue = 0;
     bool fg_input = false;
-    void OnReset() noexcept override { dep.logged = false; }
+    void OnReset() noexcept override {
+        dep.clean_confirmations = 0;
+        if (!dep.quiet_wake_reset.exchange(false, std::memory_order_acq_rel)) dep.logged = false;
+    }
     void OnDecision(uint8_t mode, const dq::Decision& decision) noexcept override { DependencyOnDecision(mode, decision); }
     void UnderGuard() noexcept override {
         if (!adopt || g.phase.load(std::memory_order_acquire) != kIdle) return;
@@ -1179,11 +1290,22 @@ bool DependencyBoundary(ID3D12CommandQueue* root, uint64_t generation, uint64_t 
     const uint64_t queue_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root));
     bool reset = dep.reset_pending.exchange(false, std::memory_order_acq_rel);
     // Different swapchain, root, or identity regime: a new window, even if FG uses the presenting queue itself.
+    const bool first_boundary = dep.last_mode == 0;
     const bool lifetime = (generation != 0 && dep.last_generation != 0 && generation != dep.last_generation) ||
         (dep.last_queue != 0 && dep.last_queue != queue_id) || (dep.last_mode != 0 && dep.last_mode != mode) ||
         (mode == 2 && dep.fg_producer && key.producer_epoch && key.producer_epoch != dep.fg_producer);
-    if (lifetime) {
+    if (first_boundary) {
+        // Discard Signals/Waits accumulated during startup before any boundary ever pulled from the tables,
+        // preventing a one-shot startup mirror overrun from poisoning the first 64-frame window.
+        dep.tables.Clear();
+        dep.quiet_wake_reset.store(false, std::memory_order_relaxed);
+        reset = true;
+    } else if (lifetime) {
         dep.tables.Clear(); // old tickets/decisions must be invalid even if there were no submissions
+        dep.quiet_frames = 0;
+        dep.quiet_request.store(0, std::memory_order_relaxed);
+        dep.quiet_wake_reset.store(false, std::memory_order_relaxed);
+        g_gpu_queue_probe_dep_recording.store(true, std::memory_order_release);
         reset = true;
         if (g.identity.load(std::memory_order_acquire)) {
             if (mode == 2 || dep.last_mode == 2)
@@ -1211,15 +1333,38 @@ bool DependencyBoundary(ID3D12CommandQueue* root, uint64_t generation, uint64_t 
             s.pending = PendingTag{};
         }
     }
+    const int64_t now_qpc = Qpc();
+    dep.last_boundary_qpc.store(now_qpc, std::memory_order_relaxed);
     dq::BoundaryInput boundary;
     boundary.presenting_queue = queue_id;
     boundary.scope = mode == 2 ? dq::FgInputScope(GetCurrentThreadId(), closing_counter) : in_scope ? s.id : 0;
-    boundary.qpc = Qpc();
+    boundary.qpc = now_qpc;
     boundary.keyed = mode == 2 ? key.domain == PacingIdentityDomain::NvApiFrame && PacingFrameKey_IsValid(key) : key.frame_id != 0;
     boundary.frame_counter = closing_counter + 1;
     boundary.mode = mode;
+    if (mode == 2) {
+        uint64_t worker = 0, presenter = 0;
+        StreamlineHandoff_DownstreamQueues(&worker, &presenter);
+        boundary.excluded_queues[0] = worker != queue_id ? worker : 0;
+        boundary.excluded_queues[1] = presenter != queue_id ? presenter : 0;
+    }
     if (mode == 2 && !lifetime && boundary.keyed && t_fg_tag.Matches(queue_id, boundary.scope))
         PushTag(t_fg_tag.session, t_fg_tag.fence, t_fg_tag.value, generation, 0, key, true);
+    const uint32_t requested_quiet = dep.quiet_request.exchange(0, std::memory_order_acq_rel);
+    if (requested_quiet && !reset) dep.quiet_frames = requested_quiet;
+    if (dep.quiet_frames > 0 && !reset && g.phase.load(std::memory_order_acquire) == kRunning) {
+        if (--dep.quiet_frames == 0) {
+            dep.tables.Clear();
+            dep.quiet_wake_reset.store(true, std::memory_order_release);
+            dep.reset_pending.store(true, std::memory_order_release);
+            g_gpu_queue_probe_dep_recording.store(true, std::memory_order_release);
+        }
+        dep.boundary_busy.store(false, std::memory_order_release);
+        return true;
+    }
+    dep.quiet_frames = 0;
+    if (!g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed))
+        g_gpu_queue_probe_dep_recording.store(true, std::memory_order_release);
     boundary.restart = reset;
     dep.feed.OnBoundary(dep.tables, boundary);
     dep.boundary_busy.store(false, std::memory_order_release);
@@ -1750,6 +1895,14 @@ DWORD WINAPI Worker(void*) noexcept {
         g.signal_lock_timeouts = g.fence_signals_lost = 0;
         g.own_seen = 0;
         g.ambiguous_boundary = g.ambiguous_wait = 0;
+        g.overlap_submit_boundary = g.overlap_submit_wait = 0;
+        g.overlap_wait_busy = g.overlap_wait_submit = g.overlap_wait_boundary = g.overlap_wait_waits = 0;
+        g.overlap_boundary_busy = g.overlap_boundary_contended = g.overlap_boundary_marker = 0;
+        g.overlap_submit_thread = g.overlap_wait_thread = g.overlap_boundary_thread = 0;
+        g.wait_sections = 0;
+        g.wait_section_ticks = g.wait_section_max_ticks = 0;
+        g.wait_hold_sections = 0;
+        g.overlap_wait_hold = g.overlap_wait_other = g.overlap_wait_same_fence = g.overlap_wait_fence = 0;
         g.dep_boundaries = g.dep_tags = g.dep_tags_late = 0;
         g.logical_open.store(false, std::memory_order_relaxed);
         g.frames = 0;
@@ -1799,6 +1952,11 @@ DWORD WINAPI Worker(void*) noexcept {
             // The dependency rule's evaluation (resolver, evaluator) of the frames the Present thread queued: at the end of
             // the step, outside its timing (a no-op load pair when nothing is queued).
             DependencyDrainOnWorker();
+            // The overlap lines while the session runs (statistics; seven relaxed loads a step).
+            if (const uint64_t marked = OverlapMarkedEvents(); marked >= t.overlap_log_at) {
+                t.overlap_log_at = marked * 4;
+                LogOverlap("so far");
+            }
         }
     } while (false);
     g.phase.store(kStopping, std::memory_order_release);
@@ -2044,10 +2202,15 @@ void GpuQueueProbe_ExecuteLeaveActive(unsigned status) noexcept {
     if (can_borrow && bw.gate.active() && bw.gate.candidate() != 0 &&
         g.current_generation == g.session_generation.load(std::memory_order_acquire)) {
         const uint64_t boundary_now = g.boundary_seq.load();
-        const bool overlap = boundary_now != g.enter_boundary_seq || (boundary_now & 1u) != 0 || g.wait_seq.load() != g.enter_wait_seq;
+        const bool boundary_crossed = boundary_now != g.enter_boundary_seq || (boundary_now & 1u) != 0;
+        const bool wait_crossed = g.wait_seq.load() != g.enter_wait_seq;
+        const bool overlap = boundary_crossed || wait_crossed;
         const uint32_t thread = GetCurrentThreadId(); // the pair's one call: the claim's word and the race check share it
         const uint64_t k = ClaimBorrowed(overlap, thread);
         if (k != 0) {
+            // Counted here, once the claim holds: a refused claim falls through to the probe's own marker, which
+            // counts the same causes itself.
+            if (overlap) NoteSubmitOverlap(boundary_crossed, wait_crossed);
             bw.tracker.OnSubmission();
             const uint64_t word = gq::PackPending(gq::Pending{k, thread, true}); // published by the claim
             // Another Execute entered this queue, or a Wait is open on it, since this Execute: their own interrupt did
@@ -2073,8 +2236,12 @@ void GpuQueueProbe_ExecuteLeaveActive(unsigned status) noexcept {
         g.fences_done.store(g.fences_done.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); // one writer: under the flag
     } else g.fence_signals_lost.fetch_add(1, std::memory_order_relaxed);
     const uint64_t boundary_now = g.boundary_seq.load();
-    if (boundary_now != g.enter_boundary_seq || (boundary_now & 1u) != 0 || g.wait_seq.load() != g.enter_wait_seq)
+    const bool boundary_crossed = boundary_now != g.enter_boundary_seq || (boundary_now & 1u) != 0;
+    const bool wait_crossed = g.wait_seq.load() != g.enter_wait_seq;
+    if (boundary_crossed || wait_crossed) {
         g.current.overlap = 1;
+        NoteSubmitOverlap(boundary_crossed, wait_crossed);
+    }
     if (g.current_generation == g.session_generation.load(std::memory_order_acquire)) g_core.Push(g.current);
     if (can_borrow) {
         // Observed only: the probe's own Signal marks it; the game's Signal that directly follows (or not) is the
@@ -2112,9 +2279,12 @@ struct WaitScratch {
     int64_t enq = 0;
     uint64_t index = 0, boundary_seq = 0, fence = 0, value = 0, wait_seq0 = 0;
     bool busy = false, wait_overlap = false;
+    bool own_hold = false; // statistics: ReLimiter's own hold Wait (announced on this thread right before it)
     GpuQueueEvent obs; // only its obs_* fields are used: the Wait's own observation, taken at WaitBegin
 };
 static thread_local WaitScratch t_wait;
+// The hold Wait OnHoldAnnounce announced on this thread, until its Wait begins (statistics, S10).
+static thread_local uint64_t t_hold_fence = 0, t_hold_value = 0;
 // `now`: the clock read the Wait detour took at its entry, shared with the dependency observer (one read for both); 0 when
 // the dependency rule is not on, then it is read here and only for a Wait that is not satisfied. An unsatisfied Wait
 // reads the clock three times in all: this entry time (the Wait's enq and the observation's `before`), the observation's
@@ -2151,6 +2321,8 @@ unsigned GpuQueueProbe_WaitBeginActive(void* native_queue, void* fence, uint64_t
     w.boundary_seq = g.boundary_seq.load();
     w.fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
     w.value = value;
+    w.own_hold = t_hold_fence != 0 && t_hold_fence == w.fence && t_hold_value == value;
+    if (w.own_hold) t_hold_fence = 0;
     w.obs = GpuQueueEvent{};
     ObserveInto(w.obs, enq, false);
     // Another Wait section already open on the adopted queue (any thread): the order of their enqueues
@@ -2186,8 +2358,32 @@ void GpuQueueProbe_WaitEndActive(unsigned token) noexcept {
         // other order, so this fence may measure the other Wait's release): the frame is invalidated.
         const uint64_t boundary_now = g.boundary_seq.load();
         const bool waits_overlap = w.wait_overlap || g.wait_inflight.load() > 1 || g.wait_seq.load() != w.wait_seq0;
-        event.overlap = (w.busy || g.busy.load() || w.index != g.submit_index.load() ||
-            w.boundary_seq != boundary_now || (boundary_now & 1u) != 0 || waits_overlap) ? 1 : 0;
+        const bool submission_inflight = w.busy || g.busy.load();
+        const bool submission_issued = w.index != g.submit_index.load();
+        const bool boundary_crossed = w.boundary_seq != boundary_now || (boundary_now & 1u) != 0;
+        event.overlap = (submission_inflight || submission_issued || boundary_crossed || waits_overlap) ? 1 : 0;
+        if (event.overlap) {
+            NoteOverlapCause(g.overlap_wait_busy, submission_inflight);
+            NoteOverlapCause(g.overlap_wait_submit, submission_issued);
+            NoteOverlapCause(g.overlap_wait_boundary, boundary_crossed);
+            NoteOverlapCause(g.overlap_wait_waits, waits_overlap);
+            g.overlap_wait_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            if (w.own_hold) {
+                g.overlap_wait_hold.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g.overlap_wait_other.fetch_add(1, std::memory_order_relaxed);
+                if (g.overlap_wait_fence.exchange(w.fence, std::memory_order_relaxed) == w.fence)
+                    g.overlap_wait_same_fence.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (w.own_hold) g.wait_hold_sections.fetch_add(1, std::memory_order_relaxed);
+        // The section's time (statistics): the Wait's entry to the clock read after its release Signal.
+        const int64_t section_ticks = issued - w.enq;
+        g.wait_sections.fetch_add(1, std::memory_order_relaxed);
+        g.wait_section_ticks.fetch_add(section_ticks, std::memory_order_relaxed);
+        int64_t longest = g.wait_section_max_ticks.load(std::memory_order_relaxed);
+        while (section_ticks > longest &&
+               !g.wait_section_max_ticks.compare_exchange_weak(longest, section_ticks, std::memory_order_relaxed)) {}
         g_core.Push(event);
         if (release_value) NoteStat(g.fences_wait, t_stat_fences_wait);
         else g.fence_signals_lost.fetch_add(1, std::memory_order_relaxed);
@@ -2224,31 +2420,43 @@ void GpuQueueProbe_DependencyExecuteActive(void* queue, unsigned lists) noexcept
 }
 
 // ID3D12CommandQueue::Signal of any queue (outermost: not the probe's own nor ReLimiter's own, which run
-// nested). On the adopted render queue the Signal of the dependency fence is the boundary of a frame.
+// nested). Records into the dependency table while recording is active, and ends borrowing immediately if another
+// queue signals the adopted render queue's borrowed fence. The dependency boundary itself is pushed AFTER BorrowSignal
+// (GpuQueueProbe_DependencyBoundarySignalActive) so a submission immediately followed by a dependency Signal binds first.
 void GpuQueueProbe_DependencySignalActive(void* queue, void* fence, uint64_t value, int64_t now) noexcept {
     if (!g_gpu_queue_probe.load(std::memory_order_relaxed)) return;
-    // The session this Signal is judged against: read before the role, fence and queue checks below, so a boundary
-    // is only ever published into the session whose adoption qualified it (see PushDependencyBoundary).
-    const uint32_t session = g.session_generation.load(std::memory_order_acquire);
-    gpu_queue_dependency::Entry entry;
-    entry.queue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue));
-    entry.fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
-    entry.value = value;
-    entry.qpc = now != 0 ? now : Qpc(); // the detour's one clock read for this entry (shared with the probe's bind); a hook that took none (a key published between its gate and here) leaves this consumer to read its own: never a zero time
-    entry.thread = GetCurrentThreadId();
-    entry.epoch = dep.epoch.load(std::memory_order_relaxed);
-    if (!dep.ever_recorded.load(std::memory_order_relaxed)) dep.ever_recorded.store(true, std::memory_order_relaxed);
-    dep.tables.RecordSignal(entry); // bounded spin, else dropped and counted
-    if (dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed))) {
-        if (queue != g.active.load(std::memory_order_acquire)) {
-            // Another queue signals a fence the adopted queue's markers are read from (the pattern's, or the bound one):
-            // before the Signal is forwarded, borrowing ends for the session (BorrowForeignSignal).
-            bw.tracker.OnOtherQueueSignal(entry.fence); // the pattern's own flag (next frames' decision; moot once ended)
-            BorrowForeignSignal(entry.fence);
+    const uint64_t fence_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+    if (g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed)) {
+        const int64_t stamp = now != 0 ? now : Qpc();
+        if (!DepPauseGap(stamp)) {
+            gpu_queue_dependency::Entry entry;
+            entry.queue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue));
+            entry.fence = fence_id;
+            entry.value = value;
+            entry.qpc = stamp;
+            entry.thread = GetCurrentThreadId();
+            entry.epoch = dep.epoch.load(std::memory_order_relaxed);
+            if (!dep.ever_recorded.load(std::memory_order_relaxed)) dep.ever_recorded.store(true, std::memory_order_relaxed);
+            dep.tables.RecordSignal(entry); // bounded spin, else dropped and counted
         }
-        else if (entry.fence == g.dep_fence.load(std::memory_order_relaxed))
-            PushDependencyBoundary(session, queue, entry.fence, value);
     }
+    if (dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed)) &&
+        queue != g.active.load(std::memory_order_acquire)) {
+        // Another queue signals a fence the adopted queue's markers are read from (the pattern's, or the bound one):
+        // before the Signal is forwarded, borrowing ends for the session (BorrowForeignSignal).
+        bw.tracker.OnOtherQueueSignal(fence_id); // the pattern's own flag (next frames' decision; moot once ended)
+        BorrowForeignSignal(fence_id);
+    }
+}
+
+void GpuQueueProbe_DependencyBoundarySignalActive(void* queue, void* fence, uint64_t value) noexcept {
+    if (!g_gpu_queue_probe.load(std::memory_order_relaxed)) return;
+    const uint32_t session = g.session_generation.load(std::memory_order_acquire);
+    if (!dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed))) return;
+    if (queue != g.active.load(std::memory_order_acquire)) return;
+    const uint64_t fence_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+    if (fence_id == g.dep_fence.load(std::memory_order_relaxed))
+        PushDependencyBoundary(session, queue, fence_id, value);
 }
 
 // Borrowing (gpu_queue_probe.h): the Signal detour's bind point and the nested Execute interrupt.
@@ -2268,6 +2476,13 @@ void GpuQueueProbe_BorrowInterruptActive(void* queue) noexcept {
 // identity is known, else by the readiness site of that Present).
 void GpuQueueProbe_DependencyWaitActive(void* queue, void* fence, uint64_t value, int64_t now) noexcept {
     if (!g_gpu_queue_probe.load(std::memory_order_relaxed)) return;
+    // A Wait on the FG source queue inside Streamline's proxy Present scope AFTER its first source Signal is
+    // Streamline's return sync on the downstream FG worker's back fence, never an upstream render dependency.
+    if (StreamlineHandoff_IsPostSourceSignalWait(queue)) return;
+    const dq::Role role = g.role.load(std::memory_order_relaxed);
+    const bool recording = g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed);
+    const bool need_tag = dq::IsRenderQueueByDependency(role);
+    if (!recording && !need_tag) return;
     // The session this Wait is judged against: read before the role and fence checks below, so a tag is only ever
     // published into the session whose role and fence qualified it.
     const uint32_t session = g.session_generation.load(std::memory_order_acquire);
@@ -2276,17 +2491,21 @@ void GpuQueueProbe_DependencyWaitActive(void* queue, void* fence, uint64_t value
     entry.queue = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue));
     entry.fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
     entry.value = value;
-    entry.qpc = now != 0 ? now : Qpc(); // the detour's one clock read for this entry; its own read when the hook took none (never a zero time)
     entry.thread = GetCurrentThreadId();
-    const dq::Role role = g.role.load(std::memory_order_relaxed);
     const bool inside = s.id != 0 && s.queue == queue;
     if (inside) entry.scope = s.id;
     else if (s.id == 0 && entry.queue == dep.presenting_mirror.load(std::memory_order_relaxed) &&
              entry.thread == dep.present_thread.load(std::memory_order_relaxed))
         entry.scope = dep.scope_counter.load(std::memory_order_relaxed) + 1; // this thread's next Present
     entry.epoch = dep.epoch.load(std::memory_order_relaxed);
-    if (!dep.ever_recorded.load(std::memory_order_relaxed)) dep.ever_recorded.store(true, std::memory_order_relaxed);
-    dep.tables.RecordWait(entry); // bounded spin, else dropped and counted
+    if (recording) {
+        const int64_t stamp = now != 0 ? now : Qpc();
+        if (!DepPauseGap(stamp)) {
+            entry.qpc = stamp;
+            if (!dep.ever_recorded.load(std::memory_order_relaxed)) dep.ever_recorded.store(true, std::memory_order_relaxed);
+            dep.tables.RecordWait(entry); // bounded spin, else dropped and counted
+        }
+    }
     if (role == dq::Role::FgRenderQueueByDependency && entry.fence == g.dep_fence.load(std::memory_order_relaxed) &&
         entry.queue == g.dependency_root.load(std::memory_order_relaxed)) {
         t_fg_tag.Note(entry, session);
@@ -2334,6 +2553,8 @@ void GpuQueueProbe_OnHoldAnnounce(void* native_queue, const void* fence, uint64_
     int64_t wait_enq_qpc, uint64_t law_hold_sequence) noexcept {
     if (!g_gpu_queue_probe.load(std::memory_order_relaxed)) return;
     if (g.identity.load(std::memory_order_acquire) != static_cast<ID3D12CommandQueue*>(native_queue)) return;
+    t_hold_fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence)); // statistics: the Wait that follows is ours
+    t_hold_value = wait_value;
     const uint32_t generation = g.session_generation.load(std::memory_order_acquire);
     g.callbacks_inflight.fetch_add(1);
     if (g.phase.load(std::memory_order_acquire) == kRunning &&

@@ -117,8 +117,10 @@ template<class Forward> HRESULT ObserveFence(ID3D12CommandQueue* queue, ID3D12Fe
     // (the borrowed marker's issue time); read only when a consumer can run (probe key on and source key on: with either
     // off nothing reads the time, and the bind then reads its own).
     const bool outermost_signal = signal && depth == 1 && !callback.IsStopping();
-    const int64_t now = outermost_signal && g_gpu_queue_probe.load(std::memory_order_relaxed) &&
-        g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 ? GpuQueueProbe_Now() : 0;
+    const bool dep_record = g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 &&
+        g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed);
+    const int64_t now = outermost_signal && g_gpu_queue_probe.load(std::memory_order_relaxed) && dep_record
+        ? GpuQueueProbe_Now() : 0;
     if (outermost_signal) GpuQueueProbe_DependencySignal(queue, fence, value, now);
     // gpu_queue_probe (key off: one load and a branch): the first Signal of a proxy Present scope
     // that has a probe input is the real frame's source Signal; its queue is the source queue.
@@ -142,6 +144,9 @@ template<class Forward> HRESULT ObserveFence(ID3D12CommandQueue* queue, ID3D12Fe
     // entered (earlier than the forward by the handoff's own time, which is none for a fence it is not interested in):
     // an earlier lower bound is a valid one.
     if (signal && depth == 1 && !callback.IsStopping()) GpuQueueProbe_BorrowSignal(queue, fence, value, now);
+    // Dependency boundary (roles 3 and 4): pushed AFTER BorrowSignal so that when a game's dependency fence is also
+    // the Signal directly behind its last submission, the submission binds cleanly before the frame boundary closes.
+    if (outermost_signal) GpuQueueProbe_DependencyBoundarySignal(queue, fence, value);
     // gpu_hold_order (key off: one load and a branch): R's Execute count of the fence's history, read in front of the
     // native Signal and handed to AfterSignal below, so an Execute another thread counts while the Signal is being
     // enqueued is behind it in the history.
@@ -177,8 +182,10 @@ HRESULT STDMETHODCALLTYPE ObserveWait(ID3D12CommandQueue* queue, ID3D12Fence* fe
     // table, outside ReLimiter's own owned scopes. ONE clock read for this entry, shared by the dependency observer
     // (its table entry's time) and the probe's WaitBegin (the Wait's enq and the observation's `before`); none while the
     // probe or the source key is off (nothing consumes it; WaitBegin then reads its own when it runs).
-    const int64_t now = depth == 0 && g_gpu_queue_probe.load(std::memory_order_relaxed) &&
-        g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 ? GpuQueueProbe_Now() : 0;
+    const bool dep_record = g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 &&
+        g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed);
+    const int64_t now = depth == 0 && g_gpu_queue_probe.load(std::memory_order_relaxed) && dep_record
+        ? GpuQueueProbe_Now() : 0;
     if (depth == 0) GpuQueueProbe_DependencyWait(queue, fence, value, now);
     const unsigned probe = GpuQueueProbe_WaitBegin(queue, fence, value, now);
     return ObserveFence(queue, fence, value, false, reinterpret_cast<uint64_t>(_ReturnAddress()), [&] {

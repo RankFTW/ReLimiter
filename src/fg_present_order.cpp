@@ -1334,7 +1334,16 @@ std::atomic<bool> gate_presented{true};
 // The command queue of the swapchain this thread presents next, from ReShade's present event (in front of the native
 // call): with DLSS-G its work queue.
 thread_local ID3D12CommandQueue* present_queue = nullptr;
-thread_local HANDLE ahead_timer = nullptr;
+struct ThreadTimer {
+    HANDLE handle = nullptr;
+    ~ThreadTimer() noexcept { if (handle) CloseHandle(handle); }
+    HANDLE Get() noexcept {
+        if (!handle)
+            handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        return handle;
+    }
+};
+thread_local ThreadTimer ahead_timer;
 constexpr unsigned kAheadLines = 12;
 constexpr DWORD kAheadHoldMs = 50;
 
@@ -1481,13 +1490,12 @@ void AheadSleepUntil(int64_t target, int64_t limit) noexcept {
         if (left <= 0) return;
         const int64_t us = left * 1'000'000 / frequency;
         if (us > 600) {
-            if (!ahead_timer)
-                ahead_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            if (!ahead_timer) { Sleep(0); continue; }
+            const HANDLE timer = ahead_timer.Get();
+            if (!timer) { Sleep(0); continue; }
             LARGE_INTEGER due{};
             due.QuadPart = -((us - 400) * 10);
-            SetWaitableTimer(ahead_timer, &due, 0, nullptr, nullptr, FALSE);
-            WaitForSingleObject(ahead_timer, 100);
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, 100);
         } else {
             YieldProcessor();
         }
@@ -1516,13 +1524,12 @@ int64_t AheadEntryTime(uint32_t epoch, uint32_t cycle, int index, int64_t spacin
             g_fg_flip_gate_entry.load(relaxed) <= 0 || g_fg_present_ahead.load(relaxed) < 3 ||
             !gate_running.load(relaxed) || RuntimeLifecycle_IsStopping())
             return own;
-        if (!ahead_timer)
-            ahead_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!ahead_timer) return own;
+        const HANDLE timer = ahead_timer.Get();
+        if (!timer) return own;
         LARGE_INTEGER due{};
         due.QuadPart = -5000;
-        if (!SetWaitableTimer(ahead_timer, &due, 0, nullptr, nullptr, FALSE)) return own;
-        WaitForSingleObject(ahead_timer, 2);
+        if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return own;
+        WaitForSingleObject(timer, 2);
     }
 }
 

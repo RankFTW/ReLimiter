@@ -390,7 +390,7 @@ struct ChainTally {
     bool proves = false;
 };
 struct ChainTable {
-    std::array<ChainTally, 8> entries{};
+    std::array<ChainTally, 32> entries{};
     uint64_t overflow = 0;
     const ChainTally* Find(const void* fence) const noexcept {
         for (const auto& entry : entries) if (entry.fence == fence) return &entry;
@@ -410,8 +410,10 @@ struct ChainAggregate {
     ChainSide worker, presenter;
     uint64_t epoch = 1, presenter_is_source = 0, presenter_other = 0, dropped = 0, version = 0, reported = 0;
     int64_t last_report = 0;
+    bool proof_known = false, last_proven = false;
 } aggregate;
-void ReportChainTable(const char* side, const char* direction, const ChainTable& table, const void* queue) noexcept {
+void ReportChainTable(LogLevel level, const char* side, const char* direction, const ChainTable& table, const void* queue) noexcept {
+    if (!Log_IsEnabled(level)) return;
     char line[1024]; int used = 0;
     const void* forward = chain.forward_fence.load(std::memory_order_relaxed);
     const void* back = chain.back_fence.load(std::memory_order_relaxed);
@@ -426,16 +428,16 @@ void ReportChainTable(const char* side, const char* direction, const ChainTable&
         used += wrote;
     }
     if (used == 0) return;
-    LOG_INFO("Streamline GPU: chain %s %s queue=%p overflow=%llu:%s", side, direction, queue,
+    Log_Write(level, "Streamline GPU: chain %s %s queue=%p overflow=%llu:%s", side, direction, queue,
         static_cast<unsigned long long>(table.overflow), line);
 }
-void ReportChainSide(const char* name, const ChainSide& side) noexcept {
-    ReportChainTable(name, "signals", side.signals, side.queue);
-    ReportChainTable(name, "waits", side.waits, side.queue);
+void ReportChainSide(LogLevel level, const char* name, const ChainSide& side) noexcept {
+    ReportChainTable(level, name, "signals", side.signals, side.queue);
+    ReportChainTable(level, name, "waits", side.waits, side.queue);
 }
 // Reports the previous queue's counts, then publishes `queue` (nullptr unpublishes).
 void RestartChainSide(const char* name, ChainSide& side, std::atomic<ID3D12CommandQueue*>& published, const void* queue) noexcept {
-    if (side.queue) ReportChainSide(name, side);
+    if (side.queue) ReportChainSide(LogLevel::Debug, name, side);
     side = {};
     side.queue = queue;
     published.store(const_cast<ID3D12CommandQueue*>(static_cast<const ID3D12CommandQueue*>(queue)), std::memory_order_release);
@@ -545,9 +547,10 @@ void ReportChain(bool final) noexcept {
     // is neither the game's source queue nor the worker's, and it waits on a fence the worker's queue signals, at or
     // above the worker's newest Signal as of the last pass that saw a wait on it. It is published with the epoch of
     // this aggregate, so a destroy after the epoch read above (or a lost record, or a failed call) voids it at once.
+    bool proven = false;
     {
         const void* source = chain.source_queue.load(std::memory_order_acquire);
-        bool proven = source && a.presenter.queue && a.worker.queue && a.presenter.queue != source &&
+        proven = source && a.presenter.queue && a.worker.queue && a.presenter.queue != source &&
             a.presenter.queue != a.worker.queue;
         if (proven) {
             proven = false;
@@ -556,20 +559,28 @@ void ReportChain(bool final) noexcept {
         }
         PublishChainProof(a.epoch, proven ? source : nullptr);
     }
+    const bool has_separate_presenter = a.presenter.queue && a.presenter.queue != a.worker.queue;
+    const bool proof_changed = has_separate_presenter && (!a.proof_known || a.last_proven != proven);
+    if (proof_changed) { a.proof_known = true; a.last_proven = proven; }
+    if (!final && (!g_fg_presenting.load(std::memory_order_relaxed) || !has_separate_presenter)) return;
     const auto context = NativeGate_GetContext(Now());
-    if (a.version == a.reported || (!final && (context.qpc_frequency <= 0 ||
-        context.now_qpc - a.last_report < context.qpc_frequency * 5))) return;
+    if (!proof_changed && (a.version == a.reported || (!final && (context.qpc_frequency <= 0 ||
+        context.now_qpc - a.last_report < context.qpc_frequency * 5)))) return;
     a.reported = a.version; a.last_report = context.now_qpc;
+    const LogLevel level = (final || proof_changed) ? LogLevel::Info : LogLevel::Debug;
+    if (!Log_IsEnabled(level)) return;
     constexpr auto relaxed = std::memory_order_relaxed;
-    LOG_INFO("Streamline GPU: chain presenter_queue=%p thread=%lu source_queue=%p worker_queue=%p "
-             "presenter_is_source=%llu presenter_other=%llu forward=%p back=%p record_drops=%llu stale_records=%llu",
+    Log_Write(level, "Streamline GPU: chain presenter_queue=%p thread=%lu source_queue=%p worker_queue=%p "
+             "presenter_is_source=%llu presenter_other=%llu forward=%p back=%p record_drops=%llu stale_records=%llu "
+             "worker_thread=%lu",
         a.presenter.queue, static_cast<unsigned long>(chain.presenter_thread.load(relaxed)),
         static_cast<void*>(chain.source_queue.load(relaxed)), a.worker.queue,
         static_cast<unsigned long long>(a.presenter_is_source), static_cast<unsigned long long>(a.presenter_other),
         static_cast<void*>(chain.forward_fence.load(relaxed)), static_cast<void*>(chain.back_fence.load(relaxed)),
-        static_cast<unsigned long long>(chain.records.DroppedValues()), static_cast<unsigned long long>(a.dropped));
-    ReportChainSide("worker", a.worker);
-    ReportChainSide("presenter", a.presenter);
+        static_cast<unsigned long long>(chain.records.DroppedValues()), static_cast<unsigned long long>(a.dropped),
+        static_cast<unsigned long>(separate.worker_thread.load(relaxed)));
+    ReportChainSide(level, "worker", a.worker);
+    ReportChainSide(level, "presenter", a.presenter);
 }
 // Installer worker, at most every five seconds: how many cycles the binding carried for a late worker at each source
 // Signal since the last report, only when the worker was behind at all, and the most the current binding carried.
@@ -736,6 +747,7 @@ const char* SourceWaitRejection(const StreamlineInputScope& scope, ID3D12Command
     if (route.cycle.input.transaction != scope.input.transaction) return "source_wait_transaction_changed";
     if (route.cycle.begun & 2) return "source_wait_repeated";
     if (fence == route.forward) return "source_wait_on_forward_fence";
+    if (route.cycle.back != 0 && value != route.cycle.back) return "back_wait_value_mismatch";
     if (value <= route.previous_back || (route.late_count && value <= route.late[route.late_count - 1].back))
         return "back_value_not_newer";
     return nullptr;
@@ -1005,6 +1017,7 @@ StreamlineInputScope::StreamlineInputScope(uint64_t object, UINT sync, UINT flag
     // stays current, so calls inside it are masked as before, but it takes neither marker, claims nothing, records no
     // admission and rejects no binding: it leaves everything to the Present that presents.
     if (flags & DXGI_PRESENT_TEST) {
+        is_test_present = true;
         test_presents.fetch_add(1, std::memory_order_relaxed);
         SetLastError(error); return;
     }
@@ -1168,10 +1181,18 @@ StreamlineFenceCall StreamlineHandoff_BeforeFence(ID3D12CommandQueue* queue, ID3
             worker_scope = {route.epoch, cycle->input.transaction, queue, cycle->input.native, cycle->input.swapchain};
             route.draining = false;
             role = 3;
-        } else if (signal && fence == route.back && value == cycle->back) {
+        } else if (signal && fence == route.back &&
+            (value == cycle->back ||
+             (cycle == &route.cycle && cycle->back == 0 && !(cycle->begun & 2) && (cycle->begun & 4) &&
+              value != 0 && value != UINT64_MAX &&
+              value > route.previous_back && (!route.late_count || value > route.late[route.late_count - 1].back)))) {
+            // The worker thread can execute Wait(forward) + work + Signal(back) before the source thread reaches
+            // Wait(back) inside its still-open proxy Present scope. Accept a strictly monotonic back Signal for the
+            // active cycle once WorkerWait has run; SourceWait then verifies exact equality with cycle->back.
             cycle->executions = worker_scope.executed;
             cycle->callbacks = worker_scope.presented;
             if (const auto* reason = WorkerSignalRejection(queue, site, *cycle)) { RejectRoute(reason, *cycle); return {}; }
+            if (cycle->back == 0) cycle->back = value;
             // Only this transaction's worker may clear the separate-presenter evidence.
             if (worker_scope.presented) separate.evident.store(false, std::memory_order_relaxed);
             worker_scope.signaling = true; // the Present boundary, unlike Execute, is not behind the queue recursion guard
@@ -1199,11 +1220,25 @@ StreamlineFenceCall StreamlineHandoff_BeforeFence(ID3D12CommandQueue* queue, ID3
 // qualification (site, forward fence, plugin) is the gate's demand and is not required.
 void StreamlineHandoff_ProbeSourceSignal(ID3D12CommandQueue* queue) noexcept {
     auto* scope = StreamlineInputScope::Current();
-    if (!scope || !scope->probe_pending || !queue) return;
+    if (!scope || scope->is_test_present || !queue) return;
+    if (!scope->probe_source_queue && scope->is_outermost()) scope->probe_source_queue = queue;
+    if (!scope->probe_pending) return;
     scope->probe_pending = false;
     const auto& input = scope->probe_input;
     GpuQueueProbe_OnFgInputBoundary(queue, input.swapchain,
         PacingFrameKey{PacingIdentityDomain::NvApiFrame, input.producer, input.source});
+}
+bool StreamlineHandoff_IsPostSourceSignalWait(const void* queue) noexcept {
+    if (!queue) return false;
+    const auto* scope = StreamlineInputScope::Current();
+    return scope && !scope->is_test_present && scope->probe_source_queue == queue;
+}
+void StreamlineHandoff_DownstreamQueues(uint64_t* worker_queue, uint64_t* presenter_queue) noexcept {
+    using namespace streamline_handoff;
+    const auto* worker = separate.worker_queue.load(std::memory_order_acquire);
+    const auto* presenter = chain.presenter_queue.load(std::memory_order_acquire);
+    if (worker_queue) *worker_queue = reinterpret_cast<uint64_t>(worker);
+    if (presenter_queue) *presenter_queue = reinterpret_cast<uint64_t>(presenter);
 }
 void StreamlineHandoff_AfterFence(const StreamlineFenceCall& call, HRESULT result) noexcept {
     using namespace streamline_handoff;
@@ -1239,7 +1274,16 @@ void StreamlineHandoff_Execute(ID3D12CommandQueue* queue) noexcept {
 void StreamlineHandoff_Boundary(const StreamlineBoundaryEvidence& evidence) noexcept {
     using namespace streamline_handoff;
     if (evidence.stage != StreamlineBoundaryStage::Present) {
-        if (evidence.stage == StreamlineBoundaryStage::DestroyQueue) VoidChain();
+        if (evidence.stage == StreamlineBoundaryStage::DestroyQueue) {
+            VoidChain();
+            if (evidence.queue) {
+                auto* const destroyed = reinterpret_cast<ID3D12CommandQueue*>(evidence.queue);
+                auto* expected = destroyed;
+                separate.worker_queue.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                expected = destroyed;
+                chain.presenter_queue.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            }
+        }
         if (evidence.stage == StreamlineBoundaryStage::DestroyQueue) {
             Lock lock("queue_lifecycle", "queue_lifecycle_lock_busy");
             if (!lock.held) return;
@@ -1393,12 +1437,16 @@ void StreamlineHandoff_RejectQueueMethods() noexcept {
 void StreamlineHandoff_RecordQueueFence(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value, bool signal) noexcept {
     using namespace streamline_handoff;
     using Kind = ChainRecord::Kind;
-    if (!queue || !fence) return;
+    if (!queue || !fence || !g_fg_presenting.load(std::memory_order_relaxed)) return;
     // The epoch before the queues: a match after a destroy carries the destroy's epoch.
     const uint64_t epoch = chain.epoch.load(std::memory_order_acquire);
+    const auto* worker = chain.worker_queue.load(std::memory_order_acquire);
+    const auto* presenter = chain.presenter_queue.load(std::memory_order_acquire);
+    // Fence-chain evidence is only meaningful when a separate presenter queue exists and differs from the worker queue.
+    if (!presenter || presenter == worker) return;
     ChainRecord record;
-    if (queue == chain.worker_queue.load(std::memory_order_acquire)) record.kind = signal ? Kind::WorkerSignal : Kind::WorkerWait;
-    else if (queue == chain.presenter_queue.load(std::memory_order_acquire)) record.kind = signal ? Kind::PresenterSignal : Kind::PresenterWait;
+    if (queue == worker) record.kind = signal ? Kind::WorkerSignal : Kind::WorkerWait;
+    else if (queue == presenter) record.kind = signal ? Kind::PresenterSignal : Kind::PresenterWait;
     else return;
     record.queue = queue;
     record.fence = fence;

@@ -3330,6 +3330,7 @@ uint64_t SwapMgr_PresentingDeviceIdentity(uint64_t* sequence) noexcept {
 ActiveAPI SwapMgr_GetActiveAPI() { return s_test_api; } // default None: native calls bootstrap feedback
 // The trail (startup_breadcrumb.h): the Reflex Sleep and latency marker hooks mark their first call; nothing records it here.
 void Breadcrumb_Trail(TrailKind, uint8_t, uint32_t, uint16_t) noexcept {}
+bool Log_IsEnabled(LogLevel) noexcept { return true; }
 void Log_Write(LogLevel, const char* fmt, ...) {
 #ifdef _WIN64
     if (fmt && std::strncmp(fmt, "NvAPI: SetFlipConfig", 20) == 0) ++s_flip_config_log_writes;

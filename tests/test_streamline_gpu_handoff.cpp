@@ -55,6 +55,7 @@ HookInstallGuard::HookInstallGuard() noexcept { admitted_ = !stopping; }
 HookInstallGuard::~HookInstallGuard() {}
 bool Hooks_PinTargetModule(void*) noexcept { return pin_ok; }
 void Breadcrumb_Trail(TrailKind, uint8_t, uint32_t, uint16_t) noexcept {}  // the trail marks of streamline_queue_hooks.cpp
+bool Log_IsEnabled(LogLevel) noexcept { return true; }
 void Log_Write(LogLevel, const char*, ...) {
     if (check_log_unlocked) {
         CHECK(TryAcquireSRWLockExclusive(&h::mutex));
@@ -80,6 +81,7 @@ unsigned GpuQueueProbe_WaitBeginActive(void*, void*, uint64_t, int64_t) noexcept
 void GpuQueueProbe_WaitEndActive(unsigned) noexcept {}
 void GpuQueueProbe_DependencyExecuteActive(void*, unsigned) noexcept {}
 void GpuQueueProbe_DependencySignalActive(void*, void*, uint64_t, int64_t) noexcept {}
+void GpuQueueProbe_DependencyBoundarySignalActive(void*, void*, uint64_t) noexcept {}
 void GpuQueueProbe_DependencyWaitActive(void*, void*, uint64_t, int64_t) noexcept {}
 void GpuQueueProbe_BorrowSignalActive(void*, void*, uint64_t, int64_t) noexcept {}
 void GpuQueueProbe_BorrowInterruptActive(void*) noexcept {}
@@ -903,6 +905,107 @@ static void TestTestPresentLeavesMarker() {
 // proxy Present and both source fence calls) runs on a thread of its own, and each thread stays alive to the end so no
 // two cycles share a thread id. The binding qualifies after four cycles as on one thread, is never invalidated, and the
 // later cycles reach the gate.
+// Worker thread executes Wait(forward) + work + Signal(back) BEFORE the source thread reaches Wait(back)
+// inside its still-open proxy Present scope: must preserve the qualified binding when SourceWait matches,
+// and reject when SourceWait carries a different value or the worker signals a non-monotonic back value.
+static void TestWorkerBackSignalBeforeSourceWait() {
+    for (const bool complete_via_service : {true, false}) {
+        Warm();
+        const auto binding = h::epoch.load();
+        const auto prior_begins = begins;
+        Marker(); const auto value = frame;
+        {
+            StreamlineInputScope scope(reinterpret_cast<uint64_t>(&proxy), source_sync, 0);
+            CHECK(Fence(&a, &forward_fence, value, 0x110, true) == S_OK);
+            // Worker finishes entire cycle (including back Signal) while source has not called Wait(back) yet.
+            std::thread worker([=] { Worker(value); });
+            worker.join();
+            CHECK(h::epoch == binding && h::route.cycle.back == value + 10000);
+            CHECK((h::route.cycle.finished & 13u) == 13u && !h::route.cycle.complete);
+            // Source now calls Wait(back) with the matching value and exits the scope.
+            CHECK(Fence(&a, &back_fence, value + 10000, 0x120, false) == S_OK);
+            scope.Complete(S_OK);
+        }
+        CHECK(StreamlineHandoff_IsCurrent(binding) && begins == prior_begins + 1);
+        if (complete_via_service) {
+            StreamlineHandoff_Service();
+            CHECK(h::route.cycle.complete && h::route.previous_frame == value && StreamlineHandoff_IsCurrent(binding));
+        } else {
+            const auto next = Source();
+            CHECK(h::route.previous_frame == value && StreamlineHandoff_IsCurrent(binding));
+            std::thread worker([=] { Worker(next); });
+            worker.join();
+            CHECK(h::route.cycle.complete && h::route.previous_frame == next && StreamlineHandoff_IsCurrent(binding));
+        }
+        Reset();
+    }
+
+    // Mismatched SourceWait value after WorkerSignal pre-recorded cycle->back must reject.
+    Warm();
+    const auto mismatch_binding = h::epoch.load();
+    Marker(); const auto value = frame;
+    {
+        StreamlineInputScope scope(reinterpret_cast<uint64_t>(&proxy), source_sync, 0);
+        CHECK(Fence(&a, &forward_fence, value, 0x110, true) == S_OK);
+        std::thread worker([=] { Worker(value); });
+        worker.join();
+        CHECK(Fence(&a, &back_fence, value + 10001, 0x120, false) == S_OK);
+        CHECK(scope.invalid && h::epoch != mismatch_binding &&
+              std::strcmp(h::rejection.load(), "back_wait_value_mismatch") == 0);
+        scope.Complete(S_OK);
+    }
+    Reset();
+
+    // Stale (non-monotonic) back Signal before SourceWait must still reject as back_signal_value_mismatch.
+    Warm();
+    const auto stale_binding = h::epoch.load();
+    const auto stale_back = h::route.previous_back;
+    Marker(); const auto next = frame;
+    {
+        StreamlineInputScope scope(reinterpret_cast<uint64_t>(&proxy), source_sync, 0);
+        CHECK(Fence(&a, &forward_fence, next, 0x110, true) == S_OK);
+        std::thread worker([=] {
+            CHECK(Fence(&b, &forward_fence, next, 0x130, false) == S_OK);
+            WorkerEvidence();
+            CHECK(Fence(&b, &back_fence, stale_back, 0x140, true) == S_OK);
+        });
+        worker.join();
+        CHECK(h::epoch != stale_binding && std::strcmp(h::rejection.load(), "back_signal_value_mismatch") == 0);
+        scope.Complete(S_OK);
+    }
+    Reset();
+}
+
+// Post-source-Signal Wait detection (for gpu_queue_dependency exclusion) and downstream queue reporting/clearing.
+static void TestPostSourceSignalWaitAndDownstreamQueues() {
+    CHECK(!StreamlineHandoff_IsPostSourceSignalWait(&a));
+    Marker();
+    {
+        StreamlineInputScope scope(reinterpret_cast<uint64_t>(&proxy), source_sync, 0);
+        CHECK(!StreamlineHandoff_IsPostSourceSignalWait(&a));
+        StreamlineHandoff_ProbeSourceSignal(As<ID3D12CommandQueue>(&a));
+        CHECK(StreamlineHandoff_IsPostSourceSignalWait(&a));
+        CHECK(!StreamlineHandoff_IsPostSourceSignalWait(&b));
+        scope.Complete(S_OK);
+    }
+    CHECK(!StreamlineHandoff_IsPostSourceSignalWait(&a));
+    // DXGI_PRESENT_TEST scope never marks post-source-Signal Waits.
+    {
+        StreamlineInputScope test(reinterpret_cast<uint64_t>(&proxy), source_sync, DXGI_PRESENT_TEST);
+        StreamlineHandoff_ProbeSourceSignal(As<ID3D12CommandQueue>(&a));
+        CHECK(!StreamlineHandoff_IsPostSourceSignalWait(&a));
+    }
+    // Downstream worker queue is reported once learned and cleared synchronously on DestroyQueue.
+    Warm();
+    uint64_t worker_q = 0, presenter_q = 0;
+    StreamlineHandoff_DownstreamQueues(&worker_q, &presenter_q);
+    CHECK(worker_q == reinterpret_cast<uint64_t>(&b));
+    StreamlineHandoff_Boundary({StreamlineBoundaryStage::DestroyQueue, 0, reinterpret_cast<uint64_t>(&b)});
+    StreamlineHandoff_DownstreamQueues(&worker_q, &presenter_q);
+    CHECK(worker_q == 0);
+    Reset();
+}
+
 static void TestSourceThreadRotates() {
     const auto prior_begins = begins;
     std::promise<void> finish;
@@ -1032,6 +1135,8 @@ int main() {
     TestMaintenanceInvalidationInFlight();
     TestInbandFrameClaim();
     TestTestPresentLeavesMarker();
+    TestWorkerBackSignalBeforeSourceWait();
+    TestPostSourceSignalWaitAndDownstreamQueues();
     TestSourceThreadRotates();
     // Diagnostic snapshots and opportunistic maintenance never revoke a healthy
     // binding merely because they cannot acquire its observation lock.

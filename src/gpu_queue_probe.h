@@ -176,21 +176,30 @@ inline void GpuQueueProbe_BorrowInterrupt(void* queue) noexcept {
 // A dependency winner delimits its frames at its Signal of the dependency fence. A root Wait receives
 // the frame identity from its Present scope, or under FG from the input closing its thread's Wait scope.
 // With the source key at 0, recording is one relaxed load and a not-taken branch at each call site.
+inline std::atomic<bool> g_gpu_queue_probe_dep_recording{true};
 void GpuQueueProbe_DependencyScopeBeginActive(void* presenting_queue) noexcept;
 void GpuQueueProbe_DependencyScopeEndActive() noexcept;
 void GpuQueueProbe_DependencyExecuteActive(void* queue, unsigned lists) noexcept;
 void GpuQueueProbe_DependencySignalActive(void* queue, void* fence, uint64_t value, int64_t now) noexcept;
+void GpuQueueProbe_DependencyBoundarySignalActive(void* queue, void* fence, uint64_t value) noexcept;
 void GpuQueueProbe_DependencyWaitActive(void* queue, void* fence, uint64_t value, int64_t now) noexcept;
 inline void GpuQueueProbe_DependencyScopeEnd() noexcept {
     gpu_queue_probe_detail::t_present_queue = nullptr; // no readiness callback consumed it on an FG Present
     if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0) GpuQueueProbe_DependencyScopeEndActive();
 }
 inline void GpuQueueProbe_DependencyExecute(void* queue, unsigned lists) noexcept {
-    if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0) GpuQueueProbe_DependencyExecuteActive(queue, lists);
+    if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 &&
+        g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed))
+        GpuQueueProbe_DependencyExecuteActive(queue, lists);
 }
 inline void GpuQueueProbe_DependencySignal(void* queue, void* fence, uint64_t value, int64_t now) noexcept {
     if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0)
         GpuQueueProbe_DependencySignalActive(queue, fence, value, now);
+}
+inline void GpuQueueProbe_DependencyBoundarySignal(void* queue, void* fence, uint64_t value) noexcept {
+    if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 &&
+        g_gpu_queue_probe.load(std::memory_order_relaxed))
+        GpuQueueProbe_DependencyBoundarySignalActive(queue, fence, value);
 }
 inline void GpuQueueProbe_DependencyWait(void* queue, void* fence, uint64_t value, int64_t now) noexcept {
     if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0)

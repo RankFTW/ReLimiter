@@ -292,6 +292,7 @@ public:
     // stage keeps the defaults. Turning the key off sets the law's options back to the defaults;
     // a toggle off then on starts with the snapshot's values at the first keyed invocation.
     // hold_share: key unified_hold_share (0 = off, the default; [0, 0.25]).
+    // service_bound: key unified_service_bound (the last argument; default on, the law's own).
     // queue_law, queue_rank, queue_allow_us, queue_need_frames: keys unified_queue_law,
     // unified_queue_rank, unified_queue_allow_us, unified_queue_need_frames (the omitted
     // arguments: law off, 2, 4000, 4; the configuration's defaults arrive through the snapshot; the law clamps the numbers).
@@ -300,7 +301,8 @@ public:
         bool queue_law = false,
         int queue_rank = kPacingUnifiedQueueRankDefault,
         int queue_allow_us = kPacingUnifiedQueueAllowDefaultUs,
-        int queue_need_frames = kPacingUnifiedQueueNeedFramesDefault) noexcept;
+        int queue_need_frames = kPacingUnifiedQueueNeedFramesDefault,
+        bool service_bound = kPacingUnifiedServiceBoundDefault) noexcept;
     // A finished frame of the presenting queue probe (the scheduler drains the feed, in arrival
     // order, before it plans): forwarded to the law while unified is enabled and the key
     // unified_queue_law is on (the law ignores it otherwise).

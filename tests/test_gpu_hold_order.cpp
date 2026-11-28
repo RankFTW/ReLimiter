@@ -190,6 +190,8 @@ void FollowDependency() {
     track.fence.store(kDependency, std::memory_order_relaxed);
     track.queue.store(kRender, std::memory_order_relaxed);
     track.device.store(kDevice, std::memory_order_relaxed);
+    track.executes.store(0, std::memory_order_relaxed);
+    track.base_executes = 0;
     track.history.Reset();
     track.history.Signal(1, 0);
     ReleaseSRWLockExclusive(&unit::track_lock);
@@ -208,6 +210,8 @@ void Unbind() {
         track.fence.store(nullptr, std::memory_order_relaxed);
         track.queue.store(nullptr, std::memory_order_relaxed);
         track.device.store(nullptr, std::memory_order_relaxed);
+        track.executes.store(0, std::memory_order_relaxed);
+        track.base_executes = 0;
         track.history.Reset();
     }
     ReleaseSRWLockExclusive(&unit::track_lock);

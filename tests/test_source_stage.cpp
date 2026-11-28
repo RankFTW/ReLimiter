@@ -2176,6 +2176,13 @@ void TestUnifiedOptionsPlumbed()
     g_stage.SetUnifiedEnabled(false, 1);
     g_stage.SetUnifiedEnabled(true, 1);
     CHECK(g_stage.Unified().Options().every_frame_service && g_stage.Unified().Options().queue_target_us == 2'000.0);
+    // The service bound (key unified_service_bound) is the last argument: on by default, the law's own.
+    CHECK(g_stage.Unified().Options().service_bound && kPacingUnifiedServiceBoundDefault);
+    g_stage.SetUnifiedOptions(true, 2'000.0, kPacingUnifiedHoldShareDefault, false, kPacingUnifiedQueueRankDefault,
+        kPacingUnifiedQueueAllowDefaultUs, kPacingUnifiedQueueNeedFramesDefault, false);
+    CHECK(!g_stage.Unified().Options().service_bound);
+    g_stage.SetUnifiedOptions(true, 2'000.0);
+    CHECK(g_stage.Unified().Options().service_bound);
 
     // The newest used report's service sample and GPU wait: a report with z_raw = -2 ms says the GPU
     // waited 2 ms for work; the sample is G_k less that wait (12 ms - 2 ms), the plan after it sees both.

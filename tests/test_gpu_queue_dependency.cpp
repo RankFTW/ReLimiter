@@ -1776,6 +1776,73 @@ void TestFgInputRootWindows() {
     }
 }
 
+// Reproduces the Spider-Man 3x FG topology: source_queue (kA, 7 lists/frame) signals forward (kG) to downstream
+// worker_queue (kP, 11 lists/frame), and kA also waits on back (kF) signalled by kP, plus a low-work unkeyed aux queue
+// (kB, 1 list/frame, multi-signal). Excluding downstream kP keeps kA as FrameGenerationSource (hops 0, adoptable),
+// prevents kP from winning or blocking as a partial, keeps winner diagnostics clean (0 missing/multi-signal), and still
+// allows a genuine upstream render queue (kM, 40 lists/frame) to win as FgRenderQueueByDependency.
+void TestFgDownstreamExcludedFromCandidates() {
+    enum class Case { UnexcludedRepro, ExcludedRootWins, ExcludedPartialDoesNotBlock, ExcludedWithUpstreamRender };
+    for (Case c : {Case::UnexcludedRepro, Case::ExcludedRootWins, Case::ExcludedPartialDoesNotBlock,
+                   Case::ExcludedWithUpstreamRender}) {
+        Tables tables;
+        FrameFeed feed;
+        CollectSink sink;
+        const auto boundary = [&](uint32_t frame) {
+            BoundaryInput in;
+            in.presenting_queue = kA;
+            in.scope = FgInputScope(1, frame);
+            in.qpc = static_cast<int64_t>(frame) * 1000 + 999;
+            in.keyed = true;
+            in.frame_counter = frame + 1;
+            in.mode = 2;
+            if (c != Case::UnexcludedRepro) in.excluded_queues[0] = kP;
+            feed.OnBoundary(tables, in);
+            feed.Evaluate(tables, sink);
+        };
+        boundary(0);
+        for (uint32_t f = 1; f <= kWindowFrames + 2; ++f) {
+            const int64_t t = static_cast<int64_t>(f) * 1000;
+            const uint64_t v = 500 + f;
+            CHECK(tables.NoteExecute(kA, 7));   // source_queue (game render in Spider-Man)
+            CHECK(tables.NoteExecute(kP, 11));  // downstream DLSS-G worker/presenter (more lists than kA)
+            CHECK(tables.NoteExecute(kB, 1));   // unrelated low-work aux queue
+            // Streamline forward + back handoff between kA and downstream kP.
+            CHECK(tables.RecordSignal(E(kA, kG, v, t + 700, 0, f)));
+            CHECK(tables.RecordWait(E(kP, kG, v, t + 750, 0, f)));
+            CHECK(tables.RecordSignal(E(kP, kF, v, t + 800, 0, f)));
+            // In ExcludedPartialDoesNotBlock, kA waits on kP only on half the frames (would otherwise block as partial).
+            if (c != Case::ExcludedPartialDoesNotBlock || (f % 2 == 0))
+                CHECK(tables.RecordWait(E(kA, kF, v, t + 850, 0, f)));
+            // Unkeyed (other thread) + multi-signal low-work aux queue kB.
+            CHECK(tables.RecordSignal(E(kB, kH, v * 2 - 1, t + 200, 0, f)));
+            CHECK(tables.RecordSignal(E(kB, kH, v * 2, t + 250, 0, f)));
+            Entry aux_wait = E(kA, kH, v * 2, t + 300, 0, f);
+            aux_wait.thread = 2;
+            CHECK(tables.RecordWait(aux_wait));
+            if (c == Case::ExcludedWithUpstreamRender) {
+                CHECK(tables.NoteExecute(kM, 40)); // genuine upstream render queue (Darktide shape)
+                CHECK(tables.RecordSignal(E(kM, kI, v, t + 400, 0, f)));
+                CHECK(tables.RecordWait(E(kA, kI, v, t + 500, 0, f)));
+            }
+            boundary(f);
+        }
+        CHECK(sink.decisions.size() == 1);
+        const Decision& d = sink.decisions[0];
+        if (c == Case::UnexcludedRepro) {
+            CHECK(d.adoptable && d.role == Role::FgRenderQueueByDependency && d.queue == kP);
+        } else if (c == Case::ExcludedRootWins || c == Case::ExcludedPartialDoesNotBlock) {
+            CHECK(d.adoptable && d.role == Role::FrameGenerationSource && d.queue == kA && d.hops == 0);
+            CHECK(d.missing_join_frames == 0 && d.multi_signal_frames == 0);
+            for (uint32_t i = 0; i < d.candidate_count; ++i) CHECK(d.candidates[i].queue != kP);
+        } else {
+            CHECK(d.adoptable && d.role == Role::FgRenderQueueByDependency && d.queue == kM && d.fence == kI);
+            CHECK(d.missing_join_frames == 0 && d.multi_signal_frames == 0);
+            for (uint32_t i = 0; i < d.candidate_count; ++i) CHECK(d.candidates[i].queue != kP);
+        }
+    }
+}
+
 void TestFgInputWaitTag() {
     FgWaitTag tag;
     Entry wait = E(kA, kF, 7, 50, 0, 20);
@@ -2358,6 +2425,7 @@ int main() {
     TestNeededForCoversHeldAndOpenFrames();
     TestResolveJoinEqualsPairwiseScan();
     TestFgInputRootWindows();
+    TestFgDownstreamExcludedFromCandidates();
     TestFgInputWaitTag();
     TestFgInputAdmittedOncePerInput();
     TestResolveMatchesFenceAndValue();

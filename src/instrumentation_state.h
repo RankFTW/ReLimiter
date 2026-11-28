@@ -66,6 +66,11 @@ inline std::atomic<bool> g_lead_queue_correction{false};
 // input wait's lead samples leave out what the GPU's serial chain did to a frame, and its queue-order verdict stands
 // through a few concurrent pairs. Published and read as the switch above; initial value false for the same reason.
 inline std::atomic<bool> g_fg_lead_chain{false};
+// Developer key unified_service_bound (default on, kPacingUnifiedServiceBoundDefault; unified_pacer.h, the service
+// bound). Published by Config_ApplyPacingPipeline; read by the scheduler owner with each invocation's law options.
+// Its initial value is the law's own default, so a law that runs before the configuration is published runs as
+// shipped.
+inline std::atomic<bool> g_unified_service_bound{true};
 // Developer switch gpu_wait_present_first (default on, kPacingGpuWaitPresentFirstDefault; gpu_hold_order.h): in a
 // game whose render queue is not its presenting queue, the render queue's next frame waits until a held frame's
 // Present has become runnable, and the collision guard stands aside for the frames so ordered

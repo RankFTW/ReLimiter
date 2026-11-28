@@ -571,7 +571,7 @@ void UnifiedPacer::Reset(uint64_t lifecycle_base, uint32_t controller_generation
 // ── Evidence ──
 
 void UnifiedPacer::OnPlan(uint64_t grid_index, const PacingPlanKey& key, int64_t release_qpc,
-    bool gpu_paced, double start_wait_us) noexcept
+    bool gpu_paced, double start_wait_us, int presented_frames) noexcept
 {
     Entry* entry = Touch(grid_index);
     if (!entry)
@@ -581,6 +581,7 @@ void UnifiedPacer::OnPlan(uint64_t grid_index, const PacingPlanKey& key, int64_t
     entry->key_valid = true;
     entry->gpu_paced = gpu_paced;
     entry->gpu_paced_wait_us = gpu_paced && start_wait_us > 0.0 ? start_wait_us : 0.0;
+    entry->presented = static_cast<uint8_t>(std::min(std::max(presented_frames, 1), 255));
     if (release_qpc != 0)
         entry->release_qpc = release_qpc;
     if (key.identity_domain != PacingIdentityDomain::Unknown && key.producer_epoch != 0 &&
@@ -949,7 +950,8 @@ void UnifiedPacer::SetOptions(const UnifiedOptions& options) noexcept
         next.queue_law == options_.queue_law &&
         next.queue_rank == options_.queue_rank &&
         next.queue_allow_us == options_.queue_allow_us &&
-        next.queue_need_frames == options_.queue_need_frames)
+        next.queue_need_frames == options_.queue_need_frames &&
+        next.service_bound == options_.service_bound)
         return;
     if (options_.queue_law && !next.queue_law) {
         // Law off: the law grants outstanding in the ring will get no probe record any more. Each one with a
@@ -1099,7 +1101,13 @@ UnifiedStatus UnifiedPacer::Status(uint64_t next_index, double display_interval_
     // time, then G_k); without it only frames with z_used above the saturation
     // threshold do, and the sample is G_k. The refusal exists because an estimate
     // too small starts frames faster than the GPU can finish them.
+    // The service bound (kUnifiedServiceBoundFraction, kUnifiedServiceBoundFloorUs, unified_pacer.h): the samples of
+    // the frames whose report gave the GPU's active time are summed apart, with those times, and cut together below.
     double sum_us = 0.0;
+    double certified_sum_us = 0.0;
+    double active_sum_us = 0.0;
+    uint32_t certified_pairs = 0;
+    uint32_t certified_presented = 0; // the frames those frames presented (1 each without frame generation)
     uint32_t pairs = 0;
     if (used_any_) {
         const uint64_t floor_index = std::max<uint64_t>(lifecycle_base_, 1);
@@ -1127,13 +1135,30 @@ UnifiedStatus UnifiedPacer::Status(uint64_t next_index, double display_interval_
                 continue; // not a service time once the hold is out
             if (service_prev_us_ > 0.0)
                 sample_us = std::min(sample_us, 2.0 * service_prev_us_);
-            sum_us += sample_us;
+            if (options_.service_bound && entry->gpu_active_us > 0.0) {
+                certified_sum_us += sample_us;
+                active_sum_us += entry->gpu_active_us;
+                ++certified_pairs;
+                certified_presented += entry->presented;
+            } else {
+                sum_us += sample_us;
+            }
             ++pairs;
         }
     }
     status.valid_pairs = pairs;
     status.service_valid = pairs >= kUnifiedMinPairs;
-    status.service_us = pairs > 0 ? sum_us / static_cast<double>(pairs) : 0.0;
+    status.service_spacing_us = pairs > 0 ? (sum_us + certified_sum_us) / static_cast<double>(pairs) : 0.0;
+    status.service_unbound_pairs = pairs - certified_pairs;
+    // Those frames certify their active time plus the allowance for the GPU time the report does not count: the
+    // larger of a fraction of the active time and a floor for each frame they presented.
+    const double certified_limit_us = active_sum_us + std::max(active_sum_us * kUnifiedServiceBoundFraction,
+        static_cast<double>(certified_presented) * kUnifiedServiceBoundFloorUs);
+    if (certified_sum_us > certified_limit_us) {
+        certified_sum_us = certified_limit_us;
+        status.service_bounded = true;
+    }
+    status.service_us = pairs > 0 ? (sum_us + certified_sum_us) / static_cast<double>(pairs) : 0.0;
     if (status.service_valid)
         service_prev_us_ = status.service_us;
 

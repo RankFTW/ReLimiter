@@ -1978,7 +1978,8 @@ static NvAPI_Status __cdecl Hook_SetLatencyMarker(IUnknown* dev, NV_LATENCY_MARK
         [&census_entry] {
             return MarkerClockSample{ census_entry.QuadPart, MarkerCycles_ThreadCycles(), GetCurrentThreadId() };
         });
-    const auto census_caller=reinterpret_cast<uint64_t>(_ReturnAddress());
+    void* const return_address = _ReturnAddress();
+    const auto census_caller = reinterpret_cast<uint64_t>(return_address);
     g_nvapi_marker_census.Record(static_cast<uint32_t>(marker_params.markerType),MarkerCensusStage::Entry,
         {marker_params.frameID,reinterpret_cast<uint64_t>(dev),census_caller,census_entry.QuadPart,
         GetCurrentThreadId(),0,0,0});
@@ -1987,7 +1988,6 @@ static NvAPI_Status __cdecl Hook_SetLatencyMarker(IUnknown* dev, NV_LATENCY_MARK
     if (!marker_device.presenting)
         return SafeInvokeLatencyMarker(dev, params);
 
-    void* return_address = _ReturnAddress();
     const bool from_rtss = CallerIsRTSS(return_address);
     if (!from_rtss) s_newest_app_marker_frame.store(marker_params.frameID, std::memory_order_relaxed);
     // Developer key unified_queue_upstream: the game's own SIMULATION_START, SIMULATION_END,
@@ -2618,23 +2618,30 @@ static void RecordReflexSyncCall(const NV_SET_REFLEX_SYNC_PARAMS& seen) noexcept
     const int32_t low_us = window.queue_min.exchange(INT32_MAX, std::memory_order_relaxed);
     const int32_t high_us = window.queue_max.exchange(INT32_MIN, std::memory_order_relaxed);
     if (calls == 0) return;
+    static std::atomic<bool> s_first_sync_summary{true};
+    const bool first_summary = s_first_sync_summary.exchange(false, std::memory_order_relaxed);
+    const LogLevel summary_level = (first_summary || samples != 0 || enables != 0 || disables != 0)
+        ? LogLevel::Info : LogLevel::Debug;
+    if (!Log_IsEnabled(summary_level)) return;
     if (samples != 0) {
-        LOG_INFO("Reflex observe: SetReflexSync summary calls=%llu enable=%llu disable=%llu "
-                 "time_in_queue_us min=%d mean=%.1f max=%d (n=%llu) target=%u us vblank_interval=%u us "
-                 "fg_multiplier=%u",
-                 static_cast<unsigned long long>(calls), static_cast<unsigned long long>(enables),
-                 static_cast<unsigned long long>(disables), low_us,
-                 static_cast<double>(sum) / static_cast<double>(samples), high_us,
-                 static_cast<unsigned long long>(samples), window.target_us.load(std::memory_order_relaxed),
-                 window.vblank_us.load(std::memory_order_relaxed),
-                 static_cast<unsigned>(window.fg_multiplier.load(std::memory_order_relaxed)));
+        Log_Write(summary_level,
+                  "Reflex observe: SetReflexSync summary calls=%llu enable=%llu disable=%llu "
+                  "time_in_queue_us min=%d mean=%.1f max=%d (n=%llu) target=%u us vblank_interval=%u us "
+                  "fg_multiplier=%u",
+                  static_cast<unsigned long long>(calls), static_cast<unsigned long long>(enables),
+                  static_cast<unsigned long long>(disables), low_us,
+                  static_cast<double>(sum) / static_cast<double>(samples), high_us,
+                  static_cast<unsigned long long>(samples), window.target_us.load(std::memory_order_relaxed),
+                  window.vblank_us.load(std::memory_order_relaxed),
+                  static_cast<unsigned>(window.fg_multiplier.load(std::memory_order_relaxed)));
     } else {
-        LOG_INFO("Reflex observe: SetReflexSync summary calls=%llu enable=%llu disable=%llu "
-                 "time_in_queue_us none (no enable call) target=%u us vblank_interval=%u us fg_multiplier=%u",
-                 static_cast<unsigned long long>(calls), static_cast<unsigned long long>(enables),
-                 static_cast<unsigned long long>(disables), window.target_us.load(std::memory_order_relaxed),
-                 window.vblank_us.load(std::memory_order_relaxed),
-                 static_cast<unsigned>(window.fg_multiplier.load(std::memory_order_relaxed)));
+        Log_Write(summary_level,
+                  "Reflex observe: SetReflexSync summary calls=%llu enable=%llu disable=%llu "
+                  "time_in_queue_us none (no enable call) target=%u us vblank_interval=%u us fg_multiplier=%u",
+                  static_cast<unsigned long long>(calls), static_cast<unsigned long long>(enables),
+                  static_cast<unsigned long long>(disables), window.target_us.load(std::memory_order_relaxed),
+                  window.vblank_us.load(std::memory_order_relaxed),
+                  static_cast<unsigned>(window.fg_multiplier.load(std::memory_order_relaxed)));
     }
 }
 

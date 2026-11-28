@@ -43,12 +43,13 @@ public:
     StreamlineInputScope(const StreamlineInputScope&) = delete;
     StreamlineInputScope& operator=(const StreamlineInputScope&) = delete;
     static StreamlineInputScope* Current() noexcept { return current_; }
+    bool is_outermost() const noexcept { return !previous_; }
     GpuPresentFgInput input{};
     uint64_t proxy = 0;
     int multiplier = 0;
     uint64_t config = 0;
     const UINT sync_interval;
-    bool owns_cycle = false, handoff = false, invalid = false;
+    bool owns_cycle = false, handoff = false, invalid = false, is_test_present = false;
     // An outermost Present with no marker of its own on this thread (Gears sends PRESENT_START on another thread)
     // is pending until the in-band frame id of this thread (StreamlineHandoff_RecordInbandFrame) names its marker,
     // or until it is resolved as failed. `claimed_frame` is the frame id of the marker an outermost scope claimed, its
@@ -57,6 +58,7 @@ public:
     uint64_t claimed_frame = 0;
     GpuPresentFgInput probe_input{};      // gpu_queue_probe: this Present's real-frame input (marker of this thread)
     bool probe_pending = false;           // ... until the first queue Signal of the scope delivers its boundary
+    void* probe_source_queue = nullptr;   // ... the source queue of this outermost scope's first Signal (post-Signal Waits are downstream FG sync)
     unsigned successful_source_fences = 0; // owning thread only; Signal/Wait results
     void* order_queue = nullptr;          // fg_present_order: the queue of this scope's first outermost Signal
     bool order_done = false;              // ... and whether its Wait on that queue has been followed
@@ -88,6 +90,12 @@ void StreamlineHandoff_ChainCallFailed(ID3D12CommandQueue*) noexcept;
 // gpu_queue_probe: called by the queue hooks for a Signal (key on): the first Signal of an outermost
 // proxy Present scope that has a probe input delivers the real frame's boundary on its queue.
 void StreamlineHandoff_ProbeSourceSignal(ID3D12CommandQueue*) noexcept;
+// gpu_queue_probe: true when this thread is inside an outermost proxy Present scope AFTER its first Signal
+// on `queue` (Streamline's post-handoff Wait on the downstream FG worker's back fence, never an upstream render edge).
+bool StreamlineHandoff_IsPostSourceSignalWait(const void* queue) noexcept;
+// gpu_queue_probe: downstream FG queues (worker, separate presenter) currently known to the handoff; never upstream
+// render-queue candidates of the FG input source queue. Either output may be 0 when unknown.
+void StreamlineHandoff_DownstreamQueues(uint64_t* worker_queue, uint64_t* presenter_queue) noexcept;
 #else
 inline void StreamlineHandoff_Invalidate(const char* = "explicit_invalidation", uint64_t = 0) noexcept {}
 inline StreamlineHandoffStatus StreamlineHandoff_ReadStatus() noexcept { return {}; }
@@ -97,4 +105,9 @@ inline void StreamlineHandoff_RecordInbandFrame(uint32_t, uint64_t) noexcept {}
 inline void StreamlineHandoff_Boundary(const StreamlineBoundaryEvidence&) noexcept {}
 inline void StreamlineHandoff_Service(bool = false) noexcept {}
 inline bool StreamlineHandoff_ReleaseAfterRundown() noexcept { return true; }
+inline bool StreamlineHandoff_IsPostSourceSignalWait(const void*) noexcept { return false; }
+inline void StreamlineHandoff_DownstreamQueues(uint64_t* worker_queue, uint64_t* presenter_queue) noexcept {
+    if (worker_queue) *worker_queue = 0;
+    if (presenter_queue) *presenter_queue = 0;
+}
 #endif

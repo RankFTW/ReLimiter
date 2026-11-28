@@ -66,6 +66,7 @@ constexpr size_t kLogCapacity = 4096;
 constexpr size_t kPullChunk = 512;
 constexpr size_t kQueueSlots = 8;    // queues with command list counters
 constexpr size_t kMaxNodes = 8;      // candidates of one frame (the presenting queue included)
+constexpr size_t kMaxExcluded = 2;   // downstream FG queues (worker, separate presenter) excluded from upstream candidates
 constexpr uint32_t kMaxHops = 3;
 constexpr uint32_t kWindowFrames = 64;
 constexpr uint32_t kAgeWindows = 2;
@@ -379,6 +380,7 @@ struct FrameInput {
     bool fg_input = false;        // scope is the FG input's (thread, closing frame counter), not a ReShade Present scope
     PreviousEdge previous[kMaxNodes]; // the first-hop edges of the previous evaluated frame (Evaluator::FillPrevious)
     uint32_t previous_count = 0;
+    uint64_t excluded_queues[kMaxExcluded] = {}; // fg_input only: downstream FG queues never eligible as upstream candidates
 };
 // The resolver's working memory, owned by the caller (FrameFeed keeps one under its evaluator guard, a test its own):
 // the frame's candidate Waits in slot order, each one's match among the Signals, and a hash of the candidates by
@@ -651,6 +653,7 @@ struct BoundaryInput {
     uint32_t frame_counter = 0; // Entry::epoch now
     uint8_t mode = 1;         // 1 presenting root, 2 FG input root; both apply the strict join
     bool restart = false;     // the tables were cleared or the lifetime changed (a reset was pending)
+    uint64_t excluded_queues[kMaxExcluded] = {}; // mode 2 only: known downstream FG queues excluded as upstream candidates
 };
 struct PendingFrame {
     uint64_t scope = 0, presenting_queue = 0, generation = 0, epoch = 0, lost = 0;
@@ -661,6 +664,7 @@ struct PendingFrame {
     bool keyed = false, rows_exact = false;
     uint8_t row_count = 0;
     Row rows[kQueueSlots];
+    uint64_t excluded_queues[kMaxExcluded] = {};
 };
 // What the mirror must keep for the frames not resolved yet (Reader::SetNeeded): `held` the pending frames, `open` the
 // frame the next boundary will push (its window begin and frame counter; none: open_valid false), and

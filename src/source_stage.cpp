@@ -24,6 +24,8 @@ static_assert(static_cast<double>(kPacingUnifiedQueueAllowDefaultUs) == UnifiedO
 static_assert(kPacingUnifiedQueueNeedFramesDefault == UnifiedOptions{}.queue_need_frames &&
     kPacingUnifiedQueueNeedFramesMax == kUnifiedQueueNeedFramesMax,
     "unified_queue_need_frames default and maximum must equal the law's");
+static_assert(kPacingUnifiedServiceBoundDefault == UnifiedOptions{}.service_bound,
+    "unified_service_bound default must equal the law's UnifiedOptions default");
 
 namespace {
 // Waits to target_qpc in chunks of at most chunk_ticks, so a wait the production waiter would
@@ -360,7 +362,8 @@ void SourceStage::FillSourceRecord(
 // ── Unified pacer (unified owner; unified_pacer.h) ──
 
 void SourceStage::SetUnifiedOptions(bool every_frame_service, double queue_target_us,
-    double hold_share, bool queue_law, int queue_rank, int queue_allow_us, int queue_need_frames) noexcept
+    double hold_share, bool queue_law, int queue_rank, int queue_allow_us, int queue_need_frames,
+    bool service_bound) noexcept
 {
     if (!unified_enabled_) return;
     UnifiedOptions options{};
@@ -371,6 +374,7 @@ void SourceStage::SetUnifiedOptions(bool every_frame_service, double queue_targe
     options.queue_rank = queue_rank;
     options.queue_allow_us = static_cast<double>(queue_allow_us);
     options.queue_need_frames = queue_need_frames;
+    options.service_bound = service_bound;
     unified_.SetOptions(options);
 }
 
@@ -680,7 +684,7 @@ SourceStageFrame SourceStage::RunUnifiedFrame(
         std::max<int64_t>(0, frame.wait_end_qpc - frame.wait_start_qpc);
     const double start_wait_us = gpu_paced && qpc_frequency_ > 0
         ? static_cast<double>(held_ticks) * 1'000'000.0 / static_cast<double>(qpc_frequency_) : 0.0;
-    unified_.OnPlan(n, plan.key, release_qpc, gpu_paced, start_wait_us);
+    unified_.OnPlan(n, plan.key, release_qpc, gpu_paced, start_wait_us, raw_fg);
 
     frame.unified.valid = true;
     frame.unified.kind = resolution.kind;

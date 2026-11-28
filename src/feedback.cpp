@@ -712,63 +712,60 @@ static bool TryIngestReflexLatency(double effective_interval_us) {
 
     s_reflex_call_count++;
 
-    // Diagnostic: scan the ring buffer
-    int non_zero_frames = 0;
-    int non_zero_gpu_ft = 0;
-    uint64_t newest_frame_id = 0;
-    uint32_t newest_gpu_ft = 0;
-    uint32_t newest_active_rt = 0;
-    for (int i = 0; i < 64; i++) {
-        const auto& r = params.frameReport[i];
-        if (r.frameID != 0) {
-            non_zero_frames++;
-            if (r.gpuFrameTimeUs != 0) non_zero_gpu_ft++;
-            if (r.frameID > newest_frame_id) {
-                newest_frame_id = r.frameID;
-                newest_gpu_ft = r.gpuFrameTimeUs;
-                newest_active_rt = r.gpuActiveRenderTimeUs;
+    // Verbose diagnostic ring scan: log the first poll at Info for startup health, then every 300 calls at Debug
+    // only (avoiding an extra 64-slot scan on the 299 non-logging calls and preventing Info log spam).
+    const LogLevel scan_level = (s_reflex_call_count == 1) ? LogLevel::Info : LogLevel::Debug;
+    if (s_reflex_call_count % 300 == 1 && Log_IsEnabled(scan_level)) {
+        int non_zero_frames = 0;
+        int non_zero_gpu_ft = 0;
+        uint64_t newest_frame_id = 0;
+        uint32_t newest_gpu_ft = 0;
+        uint32_t newest_active_rt = 0;
+        for (int i = 0; i < 64; i++) {
+            const auto& r = params.frameReport[i];
+            if (r.frameID != 0) {
+                non_zero_frames++;
+                if (r.gpuFrameTimeUs != 0) non_zero_gpu_ft++;
+                if (r.frameID > newest_frame_id) {
+                    newest_frame_id = r.frameID;
+                    newest_gpu_ft = r.gpuFrameTimeUs;
+                    newest_active_rt = r.gpuActiveRenderTimeUs;
+                }
             }
         }
-    }
-
-    // Verbose log every 300 calls (~5 seconds at 60fps)
-    if (s_reflex_call_count % 300 == 1) {
-        LOG_INFO("Feedback: Reflex ring scan — calls=%d, found=%d, "
-                 "non_zero_frames=%d, non_zero_gpu_ft=%d, "
-                 "newest_fid=%llu, newest_gpu_ft=%u, newest_active_rt=%u, "
-                 "last_processed_fid=%llu",
-                 s_reflex_call_count, s_reflex_found_count,
-                 non_zero_frames, non_zero_gpu_ft,
-                 newest_frame_id, newest_gpu_ft, newest_active_rt,
-                 s_last_reflex_frame_id);
+        Log_Write(scan_level,
+                  "Feedback: Reflex ring scan — calls=%d, found=%d, "
+                  "non_zero_frames=%d, non_zero_gpu_ft=%d, "
+                  "newest_fid=%llu, newest_gpu_ft=%u, newest_active_rt=%u, "
+                  "last_processed_fid=%llu",
+                  s_reflex_call_count, s_reflex_found_count,
+                  non_zero_frames, non_zero_gpu_ft,
+                  newest_frame_id, newest_gpu_ft, newest_active_rt,
+                  s_last_reflex_frame_id);
 
         // Dump the newest report's full timing chain
         for (int i = 63; i >= 0; i--) {
             const auto& r = params.frameReport[i];
             if (r.frameID == 0) continue;
-            LOG_INFO("Feedback: Reflex report fid=%llu — "
-                     "simStart=%llu, simEnd=%llu, "
-                     "renderSubmitStart=%llu, renderSubmitEnd=%llu, "
-                     "presentStart=%llu, presentEnd=%llu, "
-                     "driverStart=%llu, driverEnd=%llu, "
-                     "gpuRenderStart=%llu, gpuRenderEnd=%llu, "
-                     "gpuActiveRenderTimeUs=%u, gpuFrameTimeUs=%u, "
-                     "aiFrameTimeUs=%u",
-                     r.frameID,
-                     r.simStartTime, r.simEndTime,
-                     r.renderSubmitStartTime, r.renderSubmitEndTime,
-                     r.presentStartTime, r.presentEndTime,
-                     r.driverStartTime, r.driverEndTime,
-                     r.gpuRenderStartTime, r.gpuRenderEndTime,
-                     r.gpuActiveRenderTimeUs, r.gpuFrameTimeUs,
-                     r.aiFrameTimeUs);
+            Log_Write(scan_level,
+                      "Feedback: Reflex report fid=%llu — "
+                      "simStart=%llu, simEnd=%llu, "
+                      "renderSubmitStart=%llu, renderSubmitEnd=%llu, "
+                      "presentStart=%llu, presentEnd=%llu, "
+                      "driverStart=%llu, driverEnd=%llu, "
+                      "gpuRenderStart=%llu, gpuRenderEnd=%llu, "
+                      "gpuActiveRenderTimeUs=%u, gpuFrameTimeUs=%u, "
+                      "aiFrameTimeUs=%u",
+                      r.frameID,
+                      r.simStartTime, r.simEndTime,
+                      r.renderSubmitStartTime, r.renderSubmitEndTime,
+                      r.presentStartTime, r.presentEndTime,
+                      r.driverStartTime, r.driverEndTime,
+                      r.gpuRenderStartTime, r.gpuRenderEndTime,
+                      r.gpuActiveRenderTimeUs, r.gpuFrameTimeUs,
+                      r.aiFrameTimeUs);
             break; // just the newest
         }
-    }
-
-    if (non_zero_frames == 0) {
-        s_reflex_empty_ring++;
-        return false;
     }
 
     const uint32_t sample_producer_epoch =
@@ -800,6 +797,23 @@ static bool TryIngestReflexLatency(double effective_interval_us) {
         64,
         sizeof(NV_LATENCY_FRAME_REPORT),
         s_last_reflex_frame_id);
+    if (first_report_index < 0) {
+        bool any_non_zero = false;
+        bool any_non_zero_gpu_ft = false;
+        for (int i = 0; i < 64; i++) {
+            if (params.frameReport[i].frameID != 0) {
+                any_non_zero = true;
+                if (params.frameReport[i].gpuFrameTimeUs != 0) {
+                    any_non_zero_gpu_ft = true;
+                    break;
+                }
+            }
+        }
+        if (!any_non_zero) s_reflex_empty_ring++;
+        else if (!any_non_zero_gpu_ft) s_reflex_all_zero_gpu++;
+        else s_reflex_all_stale++;
+        return false;
+    }
     const int report_index_step = bootstrap_report ? -1 : 1;
     for (int i = first_report_index;
          i >= 0 && i < 64;
@@ -1137,7 +1151,14 @@ static bool TryIngestReflexLatency(double effective_interval_us) {
     }
 
     if (!report_ingested) {
-        if (non_zero_gpu_ft == 0)
+        bool any_non_zero_gpu_ft = false;
+        for (int i = 0; i < 64; i++) {
+            if (params.frameReport[i].frameID != 0 && params.frameReport[i].gpuFrameTimeUs != 0) {
+                any_non_zero_gpu_ft = true;
+                break;
+            }
+        }
+        if (!any_non_zero_gpu_ft)
             s_reflex_all_zero_gpu++;
         else
             s_reflex_all_stale++;

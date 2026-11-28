@@ -376,6 +376,12 @@ void ResolveFrame(const FrameInput& input, const Entry* waits, size_t wait_count
                 if (current.hops == 0) ++out->ambiguous_signals_presenting;
                 continue;
             }
+            if (input.fg_input && m.signaller != input.presenting_queue) {
+                bool excluded = false;
+                for (uint64_t q : input.excluded_queues)
+                    if (q != 0 && q == m.signaller) { excluded = true; break; }
+                if (excluded) continue;
+            }
             if (Node* known = FindNode(out, m.signaller)) {
                 // A cycle (the dependent queue waits on the presenting queue) or a second path: it adds no
                 // candidate. A second distinct (fence, value) from the same parent makes the edge ambiguous.
@@ -716,11 +722,15 @@ void Evaluator::Decide(const Row* counters, size_t counter_count, uint64_t loss_
         d.role = fg_input_ ? Role::FrameGenerationSource : Role::Presenting;
         d.adoptable = true;
         d.hops = 0;
+        d.missing_join_frames = 0;
+        d.multi_signal_frames = 0;
         d.reason = d.candidate_count > 1 ? Reason::PresentingMostWork : Reason::PresentingNoDependency;
     } else {
         d.role = dependency_role;
         d.hops = winner->hops_min;
         d.fence = winner->fence;
+        d.missing_join_frames = winner->reached >= winner->keyed ? winner->reached - winner->keyed : 0;
+        d.multi_signal_frames = winner->signal_frames >= winner->signal_once ? winner->signal_frames - winner->signal_once : 0;
         if (winner->hops_min != 1 || winner->hops_max != 1) d.reason = Reason::NotQualifiedHops;
         else if (winner->edge1 != frames_) d.reason = Reason::NotQualifiedAmbiguous;
         else if (winner->keyed != frames_) d.reason = Reason::NotQualifiedMissingJoin;
@@ -748,6 +758,8 @@ void Evaluator::Decide(const Row* counters, size_t counter_count, uint64_t loss_
         d.role = dependency_role;
         d.hops = partial->hops_min;
         d.fence = partial->fence;
+        d.missing_join_frames = partial->reached >= partial->keyed ? partial->reached - partial->keyed : 0;
+        d.multi_signal_frames = partial->signal_frames >= partial->signal_once ? partial->signal_frames - partial->signal_once : 0;
         d.adoptable = false;
         d.reason = Reason::NotQualifiedPartial;
     }
@@ -863,6 +875,7 @@ void FrameFeed::OnBoundary(Tables& tables, const BoundaryInput& in) noexcept {
             f.rows_exact = prev_valid_;
             f.row_count = static_cast<uint8_t>(prev_valid_ ? prev_row_count_ : 0);
             for (size_t i = 0; i < f.row_count; ++i) f.rows[i] = prev_rows_[i];
+            for (size_t i = 0; i < kMaxExcluded; ++i) f.excluded_queues[i] = in.excluded_queues[i];
             head_.store(head + 1, std::memory_order_release);
         }
     }
@@ -993,6 +1006,7 @@ void FrameFeed::Step(Tables& tables, FeedSink& sink) noexcept {
         input.current_epoch = f.current_epoch;
         input.keyed = f.keyed;
         input.fg_input = f.mode == 2;
+        for (size_t i = 0; i < kMaxExcluded; ++i) input.excluded_queues[i] = f.excluded_queues[i];
         evaluator_.FillPrevious(&input, reader_.epoch()); // the previous frame's first-hop edges: Signals of the fence since them
         FrameResult frame;
         ResolveFrame(input, reader_.waits(), reader_.wait_count(), reader_.signals(), reader_.signal_count(), &scratch_,

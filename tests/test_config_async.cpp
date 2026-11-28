@@ -1385,6 +1385,13 @@ void TestPacingPreference() {
     CHECK(g_config.fg_lead_chain && kPacingFgLeadChainDefault && g_fg_lead_chain.load());
     CHECK(Config_SetLiveKey("fg_lead_chain", "false", error, sizeof(error)) && !g_config.fg_lead_chain && !g_fg_lead_chain.load());
     CHECK(Config_SetLiveKey("fg_lead_chain", "true", error, sizeof(error)) && g_config.fg_lead_chain && g_fg_lead_chain.load());
+    // The service bound of the unified pacer's report-based GPU term: published on by default, a live key like the
+    // one above.
+    CHECK(g_config.unified_service_bound && kPacingUnifiedServiceBoundDefault && g_unified_service_bound.load());
+    CHECK(Config_SetLiveKey("unified_service_bound", "false", error, sizeof(error)) && !g_config.unified_service_bound &&
+          !g_unified_service_bound.load());
+    CHECK(Config_SetLiveKey("unified_service_bound", "true", error, sizeof(error)) && g_config.unified_service_bound &&
+          g_unified_service_bound.load());
     // The coverage and floor developer keys reach the pipeline, clamped, in any position, and 0 gives the position's
     // own (balanced here: the pipeline's coverage with the floor).
     CHECK(Config_SetLiveKey("fg_lead_coverage", "90", error, sizeof(error)) && PacingPipeline_GetConfig().fg_lead_coverage == 90);

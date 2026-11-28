@@ -597,6 +597,11 @@ void StreamlineHandoff_RejectQueueMethods() noexcept {}
 void StreamlineHandoff_RecordQueueFence(ID3D12CommandQueue*, ID3D12Fence*, uint64_t, bool) noexcept {}
 void StreamlineHandoff_ChainCallFailed(ID3D12CommandQueue*) noexcept {}
 void StreamlineHandoff_ProbeSourceSignal(ID3D12CommandQueue*) noexcept {}
+bool StreamlineHandoff_IsPostSourceSignalWait(const void*) noexcept { return false; }
+void StreamlineHandoff_DownstreamQueues(uint64_t* worker_queue, uint64_t* presenter_queue) noexcept {
+    if (worker_queue) *worker_queue = 0;
+    if (presenter_queue) *presenter_queue = 0;
+}
 
 bool GpuReadinessQueue_Retain(ID3D12CommandQueue* queue) noexcept {
     queue->AddRef();

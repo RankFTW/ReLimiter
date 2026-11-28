@@ -286,9 +286,10 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
     if (api == reshade::api::device_api::d3d9) {
         const int vsync_mode = VSync_GetDXGISyncInterval();
         if (vsync_mode == 0 && desc.sync_interval != 0) {
+            const uint32_t previous_sync = desc.sync_interval;
             desc.sync_interval = 0;
             modified = true;
-            LOG_INFO("DX9 VSync override: forced IMMEDIATE (was %u)", desc.sync_interval);
+            LOG_INFO("DX9 VSync override: forced IMMEDIATE (was %u)", previous_sync);
         } else if (vsync_mode == 1 && desc.sync_interval != 1) {
             desc.sync_interval = 1;
             modified = true;

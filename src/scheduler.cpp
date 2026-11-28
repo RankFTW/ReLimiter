@@ -356,6 +356,12 @@ bool s_logged_lead_queue = false;
 // The serial chain's counts (lead_controller.h) are logged when they first appear and each time they have grown
 // fourfold since, so a capture's log tells how often the rule acted without a line per frame.
 uint64_t s_logged_lead_chain_next = 1;
+// The service bound (unified_pacer.h): the plans whose report-based service estimate it cut, for the process (those
+// where that estimate decided the GPU term, and those where the queue law did and the cut changed nothing), and the
+// count the next line is written at (the first such plan, then each fourfold growth).
+uint64_t s_service_bound_plans = 0;
+uint64_t s_service_bound_law_plans = 0;
+uint64_t s_logged_service_bound_next = 1;
 // The queue-order verdicts last logged (lead_controller.h): the next frame's
 // GPU work runs behind the GPU queue wait or behind the FG input wait (the
 // lead samples leave out the frame's wait for the previous frame).
@@ -1251,6 +1257,29 @@ static bool ReadUnifiedStats(uint32_t token, UnifiedStatsSnapshot* out) noexcept
     return slot.sequence.load(std::memory_order_relaxed) == before;
 }
 
+// Owner: the service bound (unified_pacer.h) cut this plan's report-based service estimate. A line at the first such
+// plan and each time their count has grown fourfold, so a log without telemetry tells that the frames' completions
+// were spaced by something other than the GPU, how far, how many of the window's frames gave no active time (those
+// are never cut), and on how many plans the estimate decided the GPU term (the others: the queue law did).
+static void ObserveServiceBound(const SourceStageFrame& frame) noexcept
+{
+    if (!frame.planned || !frame.unified.valid) return;
+    const UnifiedStatus& status = frame.unified.status;
+    if (!status.service_valid || !status.service_bounded) return;
+    if ((status.flags & kUpQueueLaw) != 0) ++s_service_bound_law_plans;
+    else ++s_service_bound_plans;
+    const uint64_t total = s_service_bound_plans + s_service_bound_law_plans;
+    if (total < s_logged_service_bound_next) return;
+    s_logged_service_bound_next = total * 4;
+    LOG_INFO("Unified pacer: service bound: the frames' completions are %.0f us apart, the report-based service "
+             "estimate is held to %.0f us (the GPU's reported active time and its allowance; %u of the window's %u "
+             "frames gave no active time); %llu plans so far where this estimate decided the GPU term, %llu where "
+             "the queue law did",
+             status.service_spacing_us, status.service_us, status.service_unbound_pairs, status.valid_pairs,
+             static_cast<unsigned long long>(s_service_bound_plans),
+             static_cast<unsigned long long>(s_service_bound_law_plans));
+}
+
 // The unified columns of the frame's source record; empty cells stay unset.
 static void FillUnifiedRecord(const SourceStageFrame& frame, PacingSourceRecord* record) noexcept
 {
@@ -1466,6 +1495,7 @@ static SourceStageFrame RunPlanned(
 
     ObserveCollisionGuard(unified && frame.planned ? frame.plan.fg_divisor : input.fg_divisor,
         frame.planned && frame.plan.ordered, frame.planned && frame.plan.rung == PacingRung::GpuQueueWait);
+    if (unified) ObserveServiceBound(frame);
 
     if (PacingTelemetry_Active()) {
         PacingSourceRecord source{};
@@ -1753,7 +1783,7 @@ void OnMarker(
             s_source_stage.SetUnifiedOptions(kPacingUnifiedEveryFrameServiceDefault,
                 kPacingUnifiedQueueTargetDefaultUs, snapshot.unified_hold_share,
                 snapshot.unified_queue_law, snapshot.unified_queue_rank, snapshot.unified_queue_allow_us,
-                snapshot.unified_queue_need_frames);
+                snapshot.unified_queue_need_frames, g_unified_service_bound.load(std::memory_order_relaxed));
             DrainQueueLawFeed(snapshot.unified_queue_law);
             s_source_stage.DrainStageEventsUnderKey(s_up_key, FrameTimeline_CurrentControllerGeneration());
             return snapshot;

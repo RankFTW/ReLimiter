@@ -64,6 +64,53 @@ constexpr double kUnifiedGapResetUs = 250000.0;
 constexpr double kUnifiedLateReleaseUs = 100.0;  // flag 0x0001 threshold
 constexpr size_t kUnifiedRingSize = 64;
 
+// The service bound (UnifiedOptions::service_bound, developer key unified_service_bound, default on). The report-based
+// service estimate Ĝ is the spacing of the frames' completions, and a spacing says how long the GPU needed only while
+// the GPU is what spaces them. Where the game's own pipeline spaces them (a frame's Present waits for the next frame's
+// start, so every completion follows the start the pacer itself timed), the spacing is the commanded interval: Ĝ
+// returned I, the queue term added to it, and the interval rose without end at (z̃ − target) × gain per pass of the
+// window, because in that pipeline a frame's first submission waits behind the previous frame's remaining work
+// whatever the interval is. Measured: Phantom Blade Zero with frame generation 4×, I 49 → 191 ms in 240 s while the
+// GPU's active time was 37 to 53% of it (user capture, 2026-11-26); Marvel's Spider-Man Remastered with 3×, 9.3 →
+// 79 ms in 71 s (user log, 2026-11-28). The Reflex report carries a measure of the GPU's work that the spacing of
+// the starts does not enter: its active render time for the frame (the frame generation time is inside it; it does
+// rise with the interval where the GPU clocks down, 0.04 to 0.15 ms per ms measured, which leaves the loop's gain far
+// below 1). So the frames of the window whose reports give an active time certify together at most the sum of those
+// times plus an allowance; what their spacing shows beyond that is time the GPU did not work, which is never service.
+// The bound is on the window's sums, not on single frames: single frames stand above it in every game.
+// The allowance is for the GPU time the report does not count for the frame (the present, the driver, other
+// processes, and with frame generation sometimes the generation itself), which makes the completions of a saturated
+// GPU stand wider than its active time. Measured on GPU-bound rows of 263 capture groups from six games (frames of
+// 7 to 34 ms of active time, 2026-11), as the median per group of the window's mean:
+//  - without frame generation 0.1 to 1.4 ms a frame where the GPU was the limit (the groups above that have the GPU
+//    idle inside the frame: Phantom Blade Zero scenes limited by the CPU or the render thread);
+//  - with frame generation the report usually counts the generation inside the active time (0.25 to 1.6 ms beyond it:
+//    Phantom Blade Zero 2× on an RTX PRO 6000 until 2026-11-18 and 3× and 4× on an RTX 4090, Gears of War: E-Day 2×,
+//    Resident Evil Requiem 2×, Cronos 4×, Veilguard 2×) but not always: Phantom Blade Zero on the RTX PRO 6000 from
+//    2026-11-23 on, 2.2 to 3.1 ms beyond the active time at 2× and 4.4 to 4.7 ms at 3× with the queue never empty,
+//    the reported AI time 0.2 to 0.45 ms where it was 1.6 to 1.8 (what changed is not established).
+// It does NOT grow with the active time (correlation −0.3; an eighth of the active time alone stood 0.12 ms above
+// the largest at 12 ms frames and would be below it at shorter ones), and in every configuration it stayed below
+// 1.6 ms for each frame PRESENTED. So the allowance is the larger of kUnifiedServiceBoundFloorUs for each presented
+// frame (OnPlan's presented_frames: the frame generation multiplier, 1 without) and kUnifiedServiceBoundFraction of
+// the active time (for what does grow with the frame's length, another process's work; the reach the queue term
+// has, kUnifiedClampFraction). Both are envelopes of what was measured, not derived: no saturated GPU was measured
+// below 11 ms of active time, and the measured replacement is the occupancy of the queue itself (the queue law has
+// it from the queue probe in DirectX 12). Replayed, the bound changes the estimate by more than 0.01 ms in 18 of the
+// 263 groups, all Phantom Blade Zero with the GPU idle inside the frame: 17 without frame generation and one 2×
+// group, in which the queue law decided the term. Limits:
+//  - On a saturated GPU whose uncounted work exceeds the allowance the estimate is short by the excess and the queue
+//    term makes it up with a standing queue of the excess / gain, up to its clamp; beyond that the term is too small
+//    to hold the queue.
+//  - Where the pipeline spaces the frames and the active time plus the allowance and the queue term exceed the cap,
+//    the interval settles there, though the GPU could do less: 2 ms and the queue term above the active time
+//    without frame generation, 2 ms for each presented frame with it (on the two user cases 13 to 14 ms where the
+//    cap is 9.3, and 27 ms where the queue law holds 19). The bound ends the unbounded rise; it does not make this
+//    estimate right where only the queue's occupancy can tell.
+// Off: the estimate as built before.
+constexpr double kUnifiedServiceBoundFraction = 0.125;
+constexpr double kUnifiedServiceBoundFloorUs = 2000.0;
+
 // The VRR cap with the cap off, and the driver's ceiling: floor(Hz − Hz²/3600).
 // 0 for a non-positive or non-finite Hz.
 double UnifiedPacer_VrrCapFps(double hz) noexcept;
@@ -331,8 +378,15 @@ struct UnifiedStatus {
     uint32_t valid_pairs = 0;
     uint32_t age = 0;                  // (n − 1) − grid index of the newest used report
     bool has_used = false;             // a report used since reset
-    double service_us = 0.0;           // Ĝ, valid with valid_pairs ≥ 16
+    double service_us = 0.0;           // Ĝ, valid with valid_pairs ≥ 16 (after the service bound)
     bool service_valid = false;
+    // The service bound (kUnifiedServiceBoundFraction, kUnifiedServiceBoundFloorUs): service_spacing_us is the mean
+    // of the window's samples as their spacing gave them, service_bounded says the reported active time cut it
+    // (service_us is then smaller), service_unbound_pairs counts the window's samples whose report gave no active
+    // time (never cut).
+    double service_spacing_us = 0.0;
+    bool service_bounded = false;
+    uint32_t service_unbound_pairs = 0;
     // The ONE definition of a usable Ĝ: service_valid, a report used since the
     // reset and age ≤ kUnifiedExpireAge (a frozen, stale value stays usable
     // until it expires). The hardware term (bindable) uses it.
@@ -383,10 +437,13 @@ struct UnifiedStatus {
 //     whose predecessor resolves, minus the GPU's wait for the frame's work
 //     (key unified_every_frame_service); false: only frames that waited count;
 //   queue_target_us: the target of the queue term P = (z̃ − target) × gain
-//     (key unified_queue_target_us).
+//     (key unified_queue_target_us);
+//   service_bound: Ĝ is at most the GPU active time the window's reports give plus an allowance (the service bound,
+//     above; key unified_service_bound); false: the completions' spacing alone, as built before.
 struct UnifiedOptions {
     bool every_frame_service = true;
     double queue_target_us = kUnifiedQueueTargetUs;
+    bool service_bound = true;
     // Hold share (key unified_hold_share), in [0, kUnifiedHoldShareMax]; 0 = off.
     // The credit's refill of a used report is the signed J − active, except where no
     // cap gives room (J − median active < a, a = min(share × C, A), C the median
@@ -553,9 +610,11 @@ public:
     // cannot have emptied the queue for longer, so what the game's own threads added (a simulation
     // spike on a paced frame) stays out of the base. Both are stored in the frame's entry. The
     // default counts the whole starvation (a caller that knows only that the frame was paced).
+    // presented_frames: the frames presented for this rendered frame (the frame generation multiplier; 1 without):
+    // the service bound's allowance counts its floor once for each (kUnifiedServiceBoundFloorUs).
     static constexpr double kStartWaitWhole = 1e18;
     void OnPlan(uint64_t grid_index, const PacingPlanKey& key, int64_t release_qpc, bool gpu_paced = false,
-        double start_wait_us = kStartWaitWhole) noexcept;
+        double start_wait_us = kStartWaitWhole, int presented_frames = 1) noexcept;
 
     // ── Evidence (stage events and reports) ──
 
@@ -695,6 +754,7 @@ private:
         uint32_t unpaid_counted_epoch = 0; // summary_epoch_ at the time it was counted as never debited
         double gpu_active_us = 0.0;  // the report's gpuActiveRenderTimeUs, 0 = unknown
         double ai_frame_us = 0.0;    // the report's frame-generation (AI frame) time, 0 = none
+        uint8_t presented = 1;       // frames presented for this rendered frame (OnPlan): the frame generation multiplier, 1 without
         // QueueCarriesFrame: the bounds of this frame's record (its last completion and cycle), until judged.
         int64_t queue_done_lo_qpc = 0;  // the earliest possible last completion of the frame (0 = none, or judged)
         int64_t queue_done_hi_qpc = 0;  // the latest possible

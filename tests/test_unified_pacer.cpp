@@ -576,12 +576,14 @@ namespace
         }
     };
 
-    Driver OptionDriver(bool every_frame_service, double queue_target_us = kUnifiedQueueTargetUs)
+    Driver OptionDriver(bool every_frame_service, double queue_target_us = kUnifiedQueueTargetUs,
+        bool service_bound = true)
     {
         Driver driver(CapFps(120.0));
         UnifiedOptions options{};
         options.every_frame_service = every_frame_service;
         options.queue_target_us = queue_target_us;
+        options.service_bound = service_bound;
         driver.law.SetOptions(options);
         return driver;
     }
@@ -708,7 +710,9 @@ namespace
 
     void TestServiceCorrectionRefusedBelowActiveTime()
     {
-        // A corrected sample is never accepted below the GPU's own active time.
+        // A corrected sample is never accepted below the GPU's own active time. The service bound is off here:
+        // these estimates pin the sample rule alone (the bound's cut of them is in
+        // TestServiceBoundOnTheWindowsSums).
         struct Case {
             double wait_us;
             double active_us;
@@ -723,7 +727,7 @@ namespace
             {0.0, 20000.0, 10000.0, false},   // no wait: never refuses
         };
         for (const Case& c : cases) {
-            Driver driver = OptionDriver(true);
+            Driver driver = OptionDriver(true, kUnifiedQueueTargetUs, false);
             SpacedFeed feed;
             for (int i = 0; i < 40; ++i)
                 feed.Frame(&driver, 10000.0, -c.wait_us, 0.0, c.active_us);
@@ -761,7 +765,7 @@ namespace
         }
         // The bit follows the NEWEST used report: a refused frame followed by an accepted one.
         {
-            Driver driver = OptionDriver(true);
+            Driver driver = OptionDriver(true, kUnifiedQueueTargetUs, false);
             SpacedFeed feed;
             for (int i = 0; i < 39; ++i)
                 feed.Frame(&driver, 10000.0, -3000.0, 0.0, 8000.0);
@@ -770,6 +774,155 @@ namespace
             // Mixed estimate: 31 refused (10000) and one accepted (7000) among the newest 32.
             CHECK(Near(driver.law.Status(driver.grid).service_us, (31.0 * 10000.0 + 7000.0) / 32.0));
         }
+    }
+
+    // ── 3c. The service bound (kUnifiedServiceBoundFraction, kUnifiedServiceBoundFloorUs) ──
+
+    // The report-based service estimate is at most the GPU active time the same reports give plus the allowance (the
+    // larger of 2 ms a frame and an eighth of the active time), on the window's sums.
+    void TestServiceBoundOnTheWindowsSums()
+    {
+        const auto run = [](bool bound, const std::function<double(int)>& spacing_of,
+                             const std::function<double(int)>& active_of, double z_raw_us, int presented = 1) {
+            Driver driver = OptionDriver(true, kUnifiedQueueTargetUs, bound);
+            SpacedFeed feed;
+            for (int i = 0; i < 40; ++i) {
+                const FrameResult frame = feed.Frame(&driver, spacing_of(i), z_raw_us, 0.0, active_of(i));
+                // The plan's count of presented frames (the frame generation multiplier), as the source stage gives it.
+                if (presented != 1)
+                    driver.law.OnPlan(frame.grid, frame.key, frame.release, false, UnifiedPacer::kStartWaitWhole, presented);
+            }
+            return driver.law.Status(driver.grid);
+        };
+        const auto fixed = [](double value) { return [value](int) { return value; }; };
+
+        // Completions 16 ms apart, the GPU active 8 ms of each frame, every frame's work waiting 7 ms in the queue:
+        // something other than the GPU spaces the frames. The estimate is 8 + 2 ms, not 16, and the queue term is
+        // added to that: P = (7000 − 2000) × 0.1.
+        {
+            const UnifiedStatus status = run(true, fixed(16000.0), fixed(8000.0), 7000.0);
+            CHECK(status.valid_pairs == 32 && status.service_valid && status.service_bounded);
+            CHECK(status.service_unbound_pairs == 0);
+            CHECKF(Near(status.service_spacing_us, 16000.0), "%.3f", status.service_spacing_us);
+            CHECKF(Near(status.service_us, 10000.0), "%.3f", status.service_us);
+            CHECKF(Near(status.gpu_interval_us, 10500.0), "%.3f", status.gpu_interval_us);
+            // The newest sample's telemetry is the sample as the spacing gave it.
+            CHECK(status.service_sample_valid && Near(status.service_sample_us, 16000.0));
+        }
+        // Key off: the estimate as built before.
+        {
+            const UnifiedStatus status = run(false, fixed(16000.0), fixed(8000.0), 7000.0);
+            CHECK(!status.service_bounded && Near(status.service_us, 16000.0) && Near(status.service_spacing_us, 16000.0));
+            CHECK(Near(status.gpu_interval_us, 16500.0));
+        }
+        // A saturated GPU: completions 8.5 ms apart with 8 ms active (6% above it, as the GPU-bound captures show).
+        // Nothing is cut.
+        {
+            const UnifiedStatus status = run(true, fixed(8500.0), fixed(8000.0), 2000.0);
+            CHECK(!status.service_bounded && Near(status.service_us, 8500.0) && Near(status.gpu_interval_us, 8500.0));
+        }
+        // On the window's sums, not on single frames: spacings of 8.5 and 11 ms in turn with 8 ms active are
+        // 9.75 ms on average, inside the bound of 10 ms although every other frame alone stands above it.
+        {
+            const UnifiedStatus status =
+                run(true, [](int i) { return (i % 2) == 0 ? 8500.0 : 11000.0; }, fixed(8000.0), 2000.0);
+            CHECKF(!status.service_bounded && Near(status.service_us, 9750.0), "%.3f", status.service_us);
+        }
+        // Long frames: an eighth of the active time is the larger allowance. 60 ms apart with 32 ms active: 36 ms.
+        {
+            const UnifiedStatus status = run(true, fixed(60000.0), fixed(32000.0), 2000.0);
+            CHECKF(status.service_bounded && Near(status.service_us, 36000.0), "%.3f", status.service_us);
+        }
+        // Frame generation 3×: the floor counts once for each presented frame. 16 ms apart with 8 ms active is
+        // 8 + 6 ms; a GPU whose generation the report does not count (12.5 ms apart, 8 ms active) is not cut.
+        {
+            const UnifiedStatus cut = run(true, fixed(16000.0), fixed(8000.0), 2000.0, 3);
+            CHECKF(cut.service_bounded && Near(cut.service_us, 14000.0), "%.3f", cut.service_us);
+            const UnifiedStatus kept = run(true, fixed(12500.0), fixed(8000.0), 2000.0, 3);
+            CHECKF(!kept.service_bounded && Near(kept.service_us, 12500.0), "%.3f", kept.service_us);
+        }
+        // Reports without an active time are not bound.
+        {
+            const UnifiedStatus status = run(true, fixed(16000.0), fixed(0.0), 7000.0);
+            CHECK(!status.service_bounded && Near(status.service_us, 16000.0));
+        }
+        // Every other report gives an active time: those 16 frames certify 16 × 10 ms together, the other 16 keep
+        // their spacing and are counted.
+        {
+            const UnifiedStatus status =
+                run(true, fixed(16000.0), [](int i) { return (i % 2) == 0 ? 8000.0 : 0.0; }, 7000.0);
+            CHECK(status.service_bounded && Near(status.service_spacing_us, 16000.0));
+            CHECK(status.service_unbound_pairs == 16);
+            CHECKF(Near(status.service_us, (16.0 * 10000.0 + 16.0 * 16000.0) / 32.0), "%.3f", status.service_us);
+        }
+        // With a refused wait correction (the GPU waited 3 ms for work, 10 ms spacing, 7.6 ms active): the sample
+        // stays the uncorrected 10 ms and is reported so, the estimate is the active time plus the allowance.
+        {
+            const UnifiedStatus status = run(true, fixed(10000.0), fixed(7600.0), -3000.0);
+            CHECK(status.service_correction_refused && Near(status.service_sample_us, 10000.0));
+            CHECKF(status.service_bounded && Near(status.service_us, 9600.0), "%.3f", status.service_us);
+        }
+    }
+
+    // The loop the bound opens. The game's own pipeline spaces the frames: every frame completes a fixed time after
+    // its start, so the completions are as far apart as the starts the pacer timed, whatever the GPU needs; the GPU
+    // works `active_of(I)` of each frame and a frame's first submission waits `z_of(I)` behind the previous frame's
+    // remaining work. The evidence of a frame arrives four frames later. Returns the last frame's interval.
+    double RunPipelineSpacedFrames(bool bound, int frames, const std::function<double(double)>& active_of,
+        const std::function<double(double)>& z_of, double* peak_us = nullptr)
+    {
+        Driver driver = OptionDriver(true, kUnifiedQueueTargetUs, bound); // cap 120 fps: 8333 us
+        std::vector<FrameResult> planned;
+        std::vector<double> intervals;
+        double interval_us = 0.0;
+        for (int i = 0; i < frames; ++i) {
+            const FrameResult frame = driver.Frame();
+            interval_us = frame.start.interval_us;
+            if (peak_us != nullptr) *peak_us = std::max(*peak_us, interval_us);
+            planned.push_back(frame);
+            intervals.push_back(interval_us);
+            if (i >= 4) {
+                const FrameResult& done = planned[static_cast<size_t>(i - 4)];
+                const double done_interval_us = intervals[static_cast<size_t>(i - 4)];
+                const int64_t ready = done.release + Ticks(12000.0);
+                driver.law.OnReady(done.grid, done.key, ready);
+                driver.law.OnOutput(done.grid, done.key, ready, false);
+                driver.law.OnReport(done.key, z_of(done_interval_us), active_of(done_interval_us));
+            }
+        }
+        return interval_us;
+    }
+
+    void TestServiceBoundOpensTheSelfFollowingLoop()
+    {
+        const double cap_us = 1e6 / 120.0;
+        // The GPU works 8 ms of every frame and every frame's first submission waits 7 ms, at any interval.
+        const auto active = [](double) { return 8000.0; };
+        const auto wait = [](double) { return 7000.0; };
+        // Without the bound the estimate returns the interval the pacer commanded and the queue term (+500 us) is
+        // added to it once per pass of the window: the interval rises without end.
+        const double off_1000 = RunPipelineSpacedFrames(false, 1000, active, wait);
+        const double off_2000 = RunPipelineSpacedFrames(false, 2000, active, wait);
+        CHECKF(off_1000 > 2.0 * cap_us && off_2000 > off_1000 + 10000.0, "off: %.0f then %.0f us", off_1000, off_2000);
+        // With it the interval settles at the active time plus the allowance and the queue term and never passes it.
+        double peak_us = 0.0;
+        const double on_2000 = RunPipelineSpacedFrames(true, 2000, active, wait, &peak_us);
+        CHECKF(Near(on_2000, 10500.0, 0.5) && peak_us <= 10500.5, "on: %.1f us, peak %.1f", on_2000, peak_us);
+        CHECK(Near(RunPipelineSpacedFrames(true, 4000, active, wait), on_2000, 0.5));
+
+        // As measured, the GPU's active time and the queue wait both rise with the interval (the GPU clocks down:
+        // about 0.15 ms of each per ms of interval). The loop still has one fixed point:
+        // I = A(I) + 2000 + (z(I) − 2000) × 0.1 with A = 8000 + 0.15 x, z = 7000 + 0.15 x, x = I − cap, which is
+        // x = (10500 − cap) / (1 − 0.15 − 0.1 × 0.15).
+        const auto active_rising = [cap_us](double interval_us) { return 8000.0 + 0.15 * (interval_us - cap_us); };
+        const auto wait_rising = [cap_us](double interval_us) { return 7000.0 + 0.15 * (interval_us - cap_us); };
+        const double fixed_point_us = cap_us + (10500.0 - cap_us) / (1.0 - 0.15 - 0.1 * 0.15);
+        const double rising_2000 = RunPipelineSpacedFrames(true, 2000, active_rising, wait_rising);
+        const double rising_4000 = RunPipelineSpacedFrames(true, 4000, active_rising, wait_rising);
+        CHECKF(Near(rising_4000, fixed_point_us, 5.0) && Near(rising_2000, rising_4000, 5.0),
+            "rising: %.1f then %.1f us, fixed point %.1f", rising_2000, rising_4000, fixed_point_us);
+        // The same plant without the bound runs away as the constant one does.
+        CHECK(RunPipelineSpacedFrames(false, 2000, active_rising, wait_rising) > 4.0 * cap_us);
     }
 
     void TestStatusServiceSampleAndWait()
@@ -3265,6 +3418,8 @@ int main()
     TestEveryFrameServiceCycleInMiniature();
     TestEveryFrameServiceExcludesNonPositiveSamples();
     TestServiceCorrectionRefusedBelowActiveTime();
+    TestServiceBoundOnTheWindowsSums();
+    TestServiceBoundOpensTheSelfFollowingLoop();
     TestStatusServiceSampleAndWait();
     TestQueueTargetOption();
     TestShippedDefaults();

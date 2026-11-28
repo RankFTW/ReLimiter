@@ -529,6 +529,8 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     set_tests_properties(gpu_queue_glue_lose_word_lap PROPERTIES TIMEOUT 120)
     add_test(NAME gpu_queue_glue_tail_consumed COMMAND test_gpu_queue_glue --tail-consumed)
     set_tests_properties(gpu_queue_glue_tail_consumed PROPERTIES TIMEOUT 120)
+    add_test(NAME gpu_queue_glue_same_fence_boundary COMMAND test_gpu_queue_glue --same-fence-boundary)
+    set_tests_properties(gpu_queue_glue_same_fence_boundary PROPERTIES TIMEOUT 120)
 endif()
 
 ## ── Marker stamps tests ──

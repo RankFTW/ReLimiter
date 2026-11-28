@@ -211,6 +211,11 @@ struct Track {
     std::atomic<const void*> fence{nullptr};
     std::atomic<const void*> queue{nullptr};
     std::atomic<const void*> device{nullptr};
+    // Monotonic Execute counter incremented lock-free on every render-queue ExecuteCommandLists.
+    // Never reset to 0: ResetTrackLocked snapshots it into `base_executes` so concurrent increments
+    // remain strictly conservative (never under-counting Executes behind a Signal).
+    std::atomic<uint64_t> executes{0};
+    uint64_t base_executes = 0;
     History history;
 };
 Track tracks[kTracks];
@@ -221,7 +226,7 @@ std::atomic<const void*> present_hint{nullptr};    // P, as the gate last told i
 Track* FindTrack(const void* fence) noexcept {
     if (!fence) return nullptr;
     for (Track& track : tracks)
-        if (track.fence.load(relaxed) == fence) return &track;
+        if (track.fence.load(acquire) == fence) return &track;
     return nullptr;
 }
 bool Pinned(const void* fence) noexcept {
@@ -232,9 +237,11 @@ bool Pinned(const void* fence) noexcept {
 }
 // track_lock held.
 void ResetTrackLocked(Track& track) noexcept {
-    track.queue.store(nullptr, relaxed);
+    track.queue.store(nullptr, release);
     track.device.store(nullptr, relaxed);
     track.history.Reset();
+    track.base_executes = track.executes.load(acquire);
+    track.history.executes = track.base_executes;
 }
 // The fence is followed from now on. False when every track belongs to the newest edge: that edge is judged by them
 // and a game that waits on more fences than are followed must not lose the one a frame is about to be judged by.
@@ -251,7 +258,7 @@ bool NoteTrack(const void* fence) noexcept {
             Track& track = tracks[(start + i) % kTracks];
             if (Pinned(track.fence.load(relaxed))) continue;
             ResetTrackLocked(track);
-            track.fence.store(fence, relaxed);
+            track.fence.store(fence, release);
             track_next.store(start + i + 1, relaxed);
             noted = true;
         }
@@ -266,15 +273,10 @@ void ClearTracksOf(const void* queue) noexcept {
     ReleaseSRWLockExclusive(&track_lock);
 }
 // An Execute on `queue` is about to go to the driver (the judgement in front of it, if any, is done): every fence the
-// queue signals counts it. A queue that signals no followed fence, the common case, takes no lock.
+// queue signals counts it atomically with no lock on this hot path.
 void CountExecute(const void* queue) noexcept {
-    bool followed = false;
-    for (const Track& track : tracks) followed = followed || track.queue.load(relaxed) == queue;
-    if (!followed) return;
-    AcquireSRWLockExclusive(&track_lock);
     for (Track& track : tracks)
-        if (track.queue.load(relaxed) == queue) track.history.CountExecute();
-    ReleaseSRWLockExclusive(&track_lock);
+        if (track.queue.load(acquire) == queue) track.executes.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // ── The Present thread's own record ──
@@ -1192,8 +1194,9 @@ Evidence EvidenceOf(const Edge& edge, const void* queue, uint64_t* since, const 
     bool lost = false;
     AcquireSRWLockExclusive(&track_lock);
     for (unsigned i = 0; i < edge.dep_count && !lost; ++i) {
-        const Track* track = FindTrack(edge.deps[i].fence);
+        Track* track = FindTrack(edge.deps[i].fence);
         if (!track || track->queue.load(relaxed) != queue) { lost = true; continue; }
+        track->history.executes = track->executes.load(acquire);
         uint64_t executes = 0;
         const History::Seen seen = track->history.FirstSince(edge.deps[i].value, &executes);
         found.Add(seen, executes);
@@ -1221,7 +1224,7 @@ void CheckRaced(uint64_t value, uint64_t generation, const void* queue, const vo
     bool moved = true;   // a track that is gone cannot show that nothing passed
     AcquireSRWLockExclusive(&track_lock);
     const Track* track = FindTrack(witness);
-    if (track && track->queue.load(relaxed) == queue) moved = track->history.executes != witness_executes;
+    if (track && track->queue.load(relaxed) == queue) moved = track->executes.load(acquire) != witness_executes;
     ReleaseSRWLockExclusive(&track_lock);
     if (!moved) {
         AcquireSRWLockExclusive(&lock);
@@ -1399,13 +1402,10 @@ void GpuHoldOrder_AfterNativePresentActive(bool presented, uint64_t gate_ticket)
 uint64_t GpuHoldOrder_BeforeSignalActive(const void* queue, const void* fence) noexcept {
     using namespace gpu_hold_order;
     if (queue == present_hint.load(relaxed)) return History::kNoMark;
-    Track* track = FindTrack(fence);
-    if (!track || track->queue.load(relaxed) != queue) return History::kNoMark;
-    uint64_t mark = History::kNoMark;
-    AcquireSRWLockExclusive(&track_lock);
-    if (track->fence.load(relaxed) == fence && track->queue.load(relaxed) == queue) mark = track->history.executes;
-    ReleaseSRWLockExclusive(&track_lock);
-    return mark;
+    const Track* track = FindTrack(fence);
+    if (!track || track->queue.load(acquire) != queue) return History::kNoMark;
+    const uint64_t mark = track->executes.load(acquire);
+    return track->fence.load(acquire) == fence && track->queue.load(acquire) == queue ? mark : History::kNoMark;
 }
 
 void GpuHoldOrder_AfterSignalActive(const void* queue, const void* fence, uint64_t value, uint64_t mark) noexcept {
@@ -1415,17 +1415,22 @@ void GpuHoldOrder_AfterSignalActive(const void* queue, const void* fence, uint64
     if (!track) return;
     // The device is a COM call: read before the lock, and only for a queue that is new for the fence.
     const void* device = nullptr;
-    if (track->queue.load(relaxed) != queue)
+    if (track->queue.load(acquire) != queue)
         device = DeviceOf(static_cast<ID3D12CommandQueue*>(const_cast<void*>(queue)));
     AcquireSRWLockExclusive(&track_lock);
     if (track->fence.load(relaxed) == fence) {   // the slot may have been given to another fence meanwhile
         if (track->queue.load(relaxed) != queue) {
             // Another queue signals the fence now: the Executes and Signals counted so far were not this queue's.
             track->history.Reset();
+            track->base_executes = track->executes.load(acquire);
             track->device.store(device, relaxed);
-            track->queue.store(queue, relaxed);
+            track->queue.store(queue, release);
         }
-        track->history.Signal(value, mark);
+        const uint64_t now_executes = track->executes.load(acquire);
+        track->history.executes = now_executes;
+        const uint64_t effective_mark =
+            (mark != History::kNoMark && mark >= track->base_executes && mark <= now_executes) ? mark : History::kNoMark;
+        track->history.Signal(value, effective_mark);
     }
     ReleaseSRWLockExclusive(&track_lock);
 }

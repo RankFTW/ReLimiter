@@ -440,6 +440,7 @@ void LoadConfig(HMODULE hModule) {
     g_config.fg_flip_batch_percent=ReadINIInt(S,"fg_flip_batch_percent",0,P);
     g_config.fg_flip_batch_frames=ReadINIInt(S,"fg_flip_batch_frames",0,P);
     g_config.fg_lead_chain=ReadINIBool(S,"fg_lead_chain",kPacingFgLeadChainDefault,P);
+    g_config.unified_service_bound=ReadINIBool(S,"unified_service_bound",kPacingUnifiedServiceBoundDefault,P);
     g_config.fg_lead_coverage=ReadINIInt(S,"fg_lead_coverage",kPacingFgLeadCoverageDefault,P);
     g_config.fg_lead_floor=ReadINIInt(S,"fg_lead_floor",kPacingFgLeadFloorDefault,P);
     g_config.unified_hold_share=ReadINIDouble(S,"unified_hold_share",kPacingUnifiedHoldShareDefault,P);
@@ -974,6 +975,7 @@ void Config_ApplyPacingPipeline() {
     g_fg_flip_batch_percent.store(percent, std::memory_order_relaxed);
     g_fg_flip_batch_frames.store(frames, std::memory_order_relaxed);
     g_fg_lead_chain.store(g_config.fg_lead_chain, std::memory_order_relaxed);
+    g_unified_service_bound.store(g_config.unified_service_bound, std::memory_order_relaxed);
     // Report effective transitions here (including turning both keys off), not on each driver's batch.
     static std::atomic<int> last_flip_batch_keys{0};
     const int keys = (percent << 4) | frames; // frames is 0–8
@@ -1055,6 +1057,7 @@ constexpr Key kKeys[] = {
     {"fg_flip_batch_percent", &SetInt<&Config::fg_flip_batch_percent>, Publish::Pipeline},
     {"fg_flip_batch_frames", &SetInt<&Config::fg_flip_batch_frames>, Publish::Pipeline},
     {"fg_lead_chain", &SetBool<&Config::fg_lead_chain>, Publish::Pipeline},
+    {"unified_service_bound", &SetBool<&Config::unified_service_bound>, Publish::Pipeline},
     {"fg_lead_coverage", &SetInt<&Config::fg_lead_coverage>, Publish::Pipeline},
     {"fg_lead_floor", &SetInt<&Config::fg_lead_floor>, Publish::Pipeline},
     {"unified_queue_margin_end", &SetInt<&Config::unified_queue_margin_end>, Publish::Pipeline},
@@ -1256,6 +1259,11 @@ void ApplyConfig() {
         LOG_WARN("Diagnostic FG lead chain off: the FG input wait's lead samples keep what the GPU's serial chain "
                  "did to a frame, and one early GPU start ends the queue-order verdict "
                  "(fg_lead_chain=false; 64-bit Direct3D 12)");
+    // The service bound of the unified pacer's report-based GPU term is on by default: a line only when it is off.
+    if (g_config.unified_service_bound != kPacingUnifiedServiceBoundDefault)
+        LOG_WARN("Diagnostic service bound off: the unified pacer's report-based service estimate is the spacing of "
+                 "the frames' completions alone, not held to the GPU's reported active time "
+                 "(unified_service_bound=false)");
     if (g_config.fg_lead_coverage != kPacingFgLeadCoverageDefault || g_config.fg_lead_floor != kPacingFgLeadFloorDefault)
         LOG_WARN("Diagnostic FG lead coverage: the FG input wait's lead covers %d%% of its samples (0: the pacing "
                  "preference's) with the spike floor %s, whatever the pacing preference says "

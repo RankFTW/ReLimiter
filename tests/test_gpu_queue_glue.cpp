@@ -1095,10 +1095,56 @@ void PhaseTailConsumed(Game& game) {
     std::printf("ok: tail of a consumed marker: slot never read at or below the cursor, the newest marker (k = %llu, not the consumed %llu) is the one registered, no orphaned stamp, "
                 "the frame holds its 256 borrowed Submits\n", static_cast<unsigned long long>(last_k), static_cast<unsigned long long>(old_k));
 }
+// ── Same fence as both submission marker and dependency boundary ──
+// A game that uses one per-queue timeline fence as both its per-submission completion Signal and its frame dependency
+// fence: BorrowSignal must bind the pending submission BEFORE DependencyBoundarySignal closes the frame, so borrowing
+// becomes steady with zero probe Signals and every steady frame carries its borrowed submission.
+void PhaseSameFenceBoundary(Game& game) {
+    auto play_one = [&] {
+        const uint64_t seq = game.frame + 1;
+        game.ExecuteOnly(2);
+        glue::GameSignal(game.render, game.marker, seq); // same fence serves as marker AND dependency boundary
+        game.PresentSide(seq);
+        game.frame = seq;
+    };
+    for (int i = 0; i < 6; ++i) { play_one(); Sleep(1); }
+    CHECKM(GpuQueueProbeTest_AdoptRenderQueue(static_cast<void*>(glue::Com(game.render)),
+               static_cast<uint64_t>(reinterpret_cast<uintptr_t>(glue::Com(game.marker))), game.generation, game.frame + 1),
+           "test seam adoption with dependency == marker failed");
+    for (int i = 0; i < 3000 && !GpuQueueProbeTest_Running(); ++i) { play_one(); Sleep(1); }
+    CHECKM(GpuQueueProbeTest_Running(), "session never reached Running");
+    uint64_t own = game.ProbeQueueSignals();
+    int stable = 0;
+    for (int i = 0; i < 600 && stable < 12; ++i) {
+        play_one();
+        Sleep(1);
+        const uint64_t now = game.ProbeQueueSignals();
+        stable = now == own ? stable + 1 : 0;
+        own = now;
+    }
+    CHECKM(stable >= 12, "borrowing did not become steady when dependency fence == marker fence");
+    const uint64_t first = game.frame + 1;
+    const uint64_t own0 = game.ProbeQueueSignals();
+    for (int i = 0; i < 40; ++i) { play_one(); Sleep(1); }
+    const uint64_t last = game.frame;
+    CHECKM(game.ProbeQueueSignals() == own0, "probe added %llu own Signals when dependency fence == marker fence",
+        static_cast<unsigned long long>(game.ProbeQueueSignals() - own0));
+    WaitRecords(last - 4, "same-fence boundary steady state");
+    const std::vector<Record> valid = ValidIn(first + 4, last - 4);
+    CHECKM(valid.size() >= 16, "only %zu valid records for same-fence boundary steady state", valid.size());
+    for (const Record& r : valid) {
+        CheckIdentity(game, r);
+        CHECKM(r.submits == 1 && r.borrowed_submits == 1,
+            "frame %llu had submits=%u borrowed=%u (expected 1/1)", static_cast<unsigned long long>(r.present_sequence),
+            r.submits, r.borrowed_submits);
+    }
+    CHECK(GpuQueueProbe_Shutdown(8000));
+    std::printf("ok: same-fence boundary: borrowing steady with 0 probe Signals, %zu valid 1/1 borrowed frames\n", valid.size());
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    bool by_rule = false, rundown = false, covered = false, clock_gate = false, lost_take = false, lost_take_covered = false, lose_word = false, tail_consumed = false;
+    bool by_rule = false, rundown = false, covered = false, clock_gate = false, lost_take = false, lost_take_covered = false, lose_word = false, tail_consumed = false, same_fence = false;
     unsigned covered_point = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--rule") == 0) by_rule = true;
@@ -1111,6 +1157,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--bind-race-covered-3") == 0) covered_point = 3;
         else if (std::strcmp(argv[i], "--lose-word-lap") == 0) lose_word = true;
         else if (std::strcmp(argv[i], "--tail-consumed") == 0) tail_consumed = true;
+        else if (std::strcmp(argv[i], "--same-fence-boundary") == 0) same_fence = true;
         else { std::fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     {
@@ -1122,6 +1169,13 @@ int main(int argc, char** argv) {
     std::string how;
     if (clock_gate) { // no session: the keys are toggled, which would end one
         PhaseDependencyClock(game);
+        std::printf("ALL OK\n");
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+    if (same_fence) {
+        game.dependency = game.marker;
+        PhaseSameFenceBoundary(game);
         std::printf("ALL OK\n");
         std::fflush(stdout);
         std::_Exit(0);
