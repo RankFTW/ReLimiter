@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.8
+
+### OSD and telemetry
+
+- **Fixed inflated OSD jitter readings with DLSS Frame Generation on systems without NVIDIA FrameView installed.** When hardware flip metering spaced generated frames, Windows ETW could not decode driver flip-delay timestamps without FrameView's registered `NVIDIA-DD-External` manifest, making generated batches look back-to-back and driving the Jitter readout far too high. ReLimiter now supplies the flip-delay event metadata in-process when the system manifest is absent (keeping Windows TDH when installed) and logs a warning while falling back the OSD jitter display to in-process FG input timing if flip-delay decoding ever fails under active flip metering.
+
 ## 4.1.7
 
 ### Frame generation
