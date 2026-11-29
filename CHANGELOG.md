@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.1.10
+
+### Status and diagnostics
+
+- **Clear reasons when ReLimiter cannot hold frames instead of staying on "Getting ready...".** Incompatible configurations — including fixed-refresh (VRR / G-Sync off), non-DX12 APIs, Reflex Injection, Streamline PCL markers, NVIDIA Smooth Motion, and other mods or overlays wrapping DirectX 12 or Streamline — now display a plain-language reason immediately instead of remaining open-ended.
+- **Timed diagnosis for frame generation qualification.** If frame generation pacing does not qualify within 5 seconds (or hits a permanent DirectX 12 error), the status switches from `Getting ready...` to `Capped: frame generation didn't qualify (frames are not held)` with a specific `Cause:` line explaining what is blocking it, while continuing to watch in the background so pacing resumes automatically if the cause clears. The live status also appears immediately under **Details** as `FG status:`.
+- **RTSS Reflex latency marker detection.** ReLimiter now detects active RivaTuner Statistics Server (`RTSSHooks64.dll` / RTSS-tagged) Reflex markers, displays an amber `RTSS Reflex markers are active` warning with guidance to disable them, names RTSS when it blocks frame generation qualification, and logs RTSS marker activity cleanly.
+
 ## 4.1.9
 
 ### Performance and efficiency
