@@ -116,7 +116,8 @@ namespace
     // (never in the image) and kept, so a retained worker keeps its storage.
     struct WorkerStorage {
         PacingJoiner joiner;
-        PacingChainSet chains;
+        PacingChainSet chains;        // ETW and DXGI joined rows
+        PacingChainSet sample_chains; // in-process FlipGate and FgInput samples
         PacingMetricWindow window;
         // One cycle's readiness records, taken off their queue before the gate queue is drained (DrainProducerQueues).
         std::array<PacingReadyRecord, kRecordQueueCapacity> ready_batch;
@@ -125,6 +126,7 @@ namespace
 
     PacingJoiner& Joiner() noexcept { return s_storage->joiner; }
     PacingChainSet& Chains() noexcept { return s_storage->chains; }
+    PacingChainSet& SampleChains() noexcept { return s_storage->sample_chains; }
     PacingMetricWindow& Window() noexcept { return s_storage->window; }
 
     struct KnownValue {
@@ -203,6 +205,7 @@ namespace
         double source_fg_divisor = 1.0;
         uint64_t flip_samples = 0, flip_gaps = 0, fg_input_samples = 0, fg_input_gaps = 0;
         uint64_t logged_samples = 0;
+        bool flip_delay_fallback_logged = false;
         PacingTelemetrySnapshot snapshot{}; // the newest publication, for the log line
     };
     SampleSourceState s_samples;
@@ -453,6 +456,30 @@ namespace
     constexpr uint32_t kFgInputObserverEpoch = 0x90000000u;
     constexpr uint64_t kNoPresentSwapchain = 1; // the samples' chain while no Present has been recorded
 
+    // Hardware flip metering spaces the displayed frames: within the last half second the driver accepted a batch
+    // of two or more frames with no obstacle in its feedback (NvAPI_D3D12_SetFlipConfig, once per real frame;
+    // instrumentation_state.h). A refused call does not count, and neither does a batch of one, which a game
+    // without frame generation sends in every frame.
+    bool FlipMeteringFlowing(int64_t now_qpc) noexcept
+    {
+        const int64_t accepted_qpc = g_flip_metering_accepted_qpc.load(std::memory_order_relaxed);
+        return accepted_qpc != 0 &&
+            now_qpc - accepted_qpc <= MillisecondsToTicks(kFlipMeteringFlowingMilliseconds);
+    }
+
+    bool EtwFlipDelayBrokenForWindow(int64_t now_qpc) noexcept
+    {
+        return PacingSampleSources_SuppressEtwWindow(
+            NativePcl_IsFlipDelayDecodeBroken(),
+            g_resolved_fg_divisor.load(std::memory_order_relaxed) > 1,
+            FlipMeteringFlowing(now_qpc));
+    }
+
+    bool EtwFeedsWindow(int64_t now_qpc) noexcept
+    {
+        return EtwDisplayFlowing(now_qpc) && !EtwFlipDelayBrokenForWindow(now_qpc);
+    }
+
     void SwitchWindowSource(PacingDisplaySource source, int64_t now_qpc) noexcept
     {
         if (s_samples.window_source == source) return;
@@ -462,7 +489,7 @@ namespace
 
     bool InProcessSourcesFeed(int64_t now_qpc) noexcept
     {
-        return !EtwDisplayFlowing(now_qpc) && !s_dxgi.active;
+        return !EtwFeedsWindow(now_qpc) && !s_dxgi.active;
     }
 
     // interval_us / divisor is the sample's target interval; none where interval_us is not positive.
@@ -476,7 +503,7 @@ namespace
         const PacingMetricInput input = PacingSampleSources_MetricInput(s_qpc_frequency, native_swapchain,
             observer_epoch, sample_qpc, follows, interval_us, divisor);
         // The window names its samples by row sequence; a sample is no row and takes the newest row's.
-        Window().Add(now_qpc, s_state.row_sequence, native_swapchain, Chains().Process(input));
+        Window().Add(now_qpc, s_state.row_sequence, native_swapchain, SampleChains().Process(input));
     }
 
     void AddFlipSample(const PacingFlipSample& sample, int64_t now_qpc) noexcept
@@ -498,17 +525,6 @@ namespace
             sample.flip_qpc, follows, interval_us, static_cast<double>(sample.outputs), now_qpc);
     }
 
-    // Hardware flip metering spaces the displayed frames: within the last half second the driver accepted a batch
-    // of two or more frames with no obstacle in its feedback (NvAPI_D3D12_SetFlipConfig, once per real frame;
-    // instrumentation_state.h). A refused call does not count, and neither does a batch of one, which a game
-    // without frame generation sends in every frame.
-    bool FlipMeteringFlowing(int64_t now_qpc) noexcept
-    {
-        const int64_t accepted_qpc = g_flip_metering_accepted_qpc.load(std::memory_order_relaxed);
-        return accepted_qpc != 0 &&
-            now_qpc - accepted_qpc <= MillisecondsToTicks(kFlipMeteringFlowingMilliseconds);
-    }
-
     // ETW display samples flow or DXGI statistics are active again: the in-process samples leave the window at
     // once, so the snapshot never shows them under the other source's name.
     void RetireInProcessWindow(int64_t now_qpc) noexcept
@@ -519,6 +535,31 @@ namespace
         SwitchWindowSource(PacingDisplaySource::None, now_qpc);
         s_samples.flips.Reset();
         s_samples.fg_input_feeding = false;
+    }
+
+    // When FlipRequest decoding fails under active flip metering, drop any stale ETW
+    // samples from the OSD window immediately so FgInput (or an empty readout) replaces
+    // them instead of showing unspaced batch jitter.
+    void SyncWindowSourceForFlipDelayGuard(int64_t now_qpc) noexcept
+    {
+        if (EtwFlipDelayBrokenForWindow(now_qpc)) {
+            if (s_samples.window_source == PacingDisplaySource::Etw) {
+                SwitchWindowSource(PacingDisplaySource::None, now_qpc);
+            }
+            if (!s_samples.flip_delay_fallback_logged && EtwDisplayFlowing(now_qpc)) {
+                s_samples.flip_delay_fallback_logged = true;
+                LOG_WARN(
+                    "Pacing telemetry: suppressing ETW display jitter under flip metering "
+                    "because NVIDIA-DD-External FlipRequest decoding failed; "
+                    "falling back to in-process FG input timing");
+            }
+        }
+        else if (s_samples.flip_delay_fallback_logged && !NativePcl_IsFlipDelayDecodeBroken()) {
+            s_samples.flip_delay_fallback_logged = false;
+            LOG_INFO(
+                "Pacing telemetry: NVIDIA-DD-External FlipRequest decoding recovered; "
+                "resuming ETW display jitter");
+        }
     }
 
     void AddFgInputReady(const PacingReadyRecord& record, int64_t now_qpc) noexcept
@@ -602,11 +643,15 @@ namespace
         // One sequence for the window and the CSV row: snapshot events name
         // their window by row-sequence range.
         const uint64_t row_sequence = ++s_state.row_sequence;
-        if (row.has_display && row.display.display_qpc != 0 && row.display_source != PACING_ROW_DISPLAY_SOURCE_NONE)
+        const bool suppress_window = EtwFlipDelayBrokenForWindow(now_qpc);
+        if (!suppress_window &&
+            row.has_display && row.display.display_qpc != 0 && row.display_source != PACING_ROW_DISPLAY_SOURCE_NONE)
             SwitchWindowSource(static_cast<PacingDisplaySource>(row.display_source), now_qpc);
         const PacingMetricInput input = PacingJoin_MetricInput(row, s_qpc_frequency);
         const PacingDerivedMetrics derived = Chains().Process(input);
-        Window().Add(now_qpc, row_sequence, input.native_swapchain, derived);
+        if (!suppress_window) {
+            Window().Add(now_qpc, row_sequence, input.native_swapchain, derived);
+        }
         if (s_state.capture_epoch) {
             FillMarkerStamps(&row);
             CSV_PushPacingRow(s_state.capture_epoch, row_sequence, row, derived);
@@ -713,6 +758,7 @@ namespace
                 AddFlipSample(sample, now_qpc);
             });
         RetireInProcessWindow(now_qpc);
+        SyncWindowSourceForFlipDelayGuard(now_qpc);
     }
 
     // ── DXGI display source (Windows adapter; matching in dxgi_display_source.*) ──
@@ -898,34 +944,32 @@ namespace
     {
         const int64_t window_ticks = MillisecondsToTicks(kWindowMilliseconds);
         Window().EvictBefore(now_qpc - window_ticks);
+        SyncWindowSourceForFlipDelayGuard(now_qpc);
 
         PacingTelemetrySnapshot snapshot{};
         snapshot.sequence = ++s_state.snapshot_sequence;
         snapshot.publication_qpc = now_qpc;
         snapshot.window_start_qpc = s_state.window_start_qpc;
         snapshot.window_ms = static_cast<uint32_t>(kWindowMilliseconds);
-        // Etw while ETW display samples flow (the other sources are idle then). Else what the window holds: an
-        // in-process source only while it is the window's source and fed it within the window (a change of source
-        // empties the window, so DXGI samples that stopped when frame generation began do not name its frames),
-        // else Dxgi when it produced samples in the window, else Etw for a window of ETW samples without display
-        // times.
-        const bool etw_recent = s_state.last_display_received_qpc != 0 &&
+        // Etw while ETW display samples flow (the other sources are idle then), unless FlipRequest
+        // decode failed under active flip metering. Else what the window holds: an in-process source
+        // only while it is the window's source and fed it within the window (a change of source
+        // empties the window, so DXGI samples that stopped when frame generation began do not name
+        // its frames), else Dxgi when it produced samples in the window, else Etw for a window of
+        // ETW samples without display times.
+        PacingWindowSourceInputs source_inputs{};
+        source_inputs.etw_flowing = EtwDisplayFlowing(now_qpc);
+        source_inputs.etw_recent = s_state.last_display_received_qpc != 0 &&
             now_qpc - s_state.last_display_received_qpc <= window_ticks;
-        const bool dxgi_recent = s_state.last_dxgi_display_received_qpc != 0 &&
+        source_inputs.etw_suppressed = EtwFlipDelayBrokenForWindow(now_qpc);
+        source_inputs.dxgi_recent = s_state.last_dxgi_display_received_qpc != 0 &&
             now_qpc - s_state.last_dxgi_display_received_qpc <= window_ticks;
-        if (EtwDisplayFlowing(now_qpc)) {
-            snapshot.display_source = PacingDisplaySource::Etw;
-        } else if (s_samples.window_source == PacingDisplaySource::FlipGate) {
-            if (s_samples.last_flip_qpc != 0 && now_qpc - s_samples.last_flip_qpc <= window_ticks)
-                snapshot.display_source = PacingDisplaySource::FlipGate;
-        } else if (s_samples.window_source == PacingDisplaySource::FgInput) {
-            if (s_samples.last_fg_input_qpc != 0 && now_qpc - s_samples.last_fg_input_qpc <= window_ticks)
-                snapshot.display_source = PacingDisplaySource::FgInput;
-        } else if (dxgi_recent) {
-            snapshot.display_source = PacingDisplaySource::Dxgi;
-        } else if (etw_recent) {
-            snapshot.display_source = PacingDisplaySource::Etw;
-        }
+        source_inputs.window_source = s_samples.window_source;
+        source_inputs.flip_recent = s_samples.last_flip_qpc != 0 &&
+            now_qpc - s_samples.last_flip_qpc <= window_ticks;
+        source_inputs.fg_input_recent = s_samples.last_fg_input_qpc != 0 &&
+            now_qpc - s_samples.last_fg_input_qpc <= window_ticks;
+        snapshot.display_source = PacingSampleSources_SelectSnapshotDisplaySource(source_inputs);
         if (snapshot.display_source == PacingDisplaySource::FgInput && std::isfinite(s_samples.source_fg_divisor) &&
             s_samples.source_fg_divisor > 1.0 && s_samples.source_fg_divisor < 16.0) {
             snapshot.frames_per_sample = static_cast<uint32_t>(s_samples.source_fg_divisor + 0.5);
@@ -940,7 +984,12 @@ namespace
         selection.swapchain_selected = SelectSwapchain(now_qpc, window_ticks, &native_swapchain);
         if (selection.swapchain_selected) {
             selection.summary = Window().Summarize(native_swapchain);
-            selection.target_output_interval = Chains().TargetOutputInterval(native_swapchain);
+            const bool sample_window =
+                snapshot.display_source == PacingDisplaySource::FlipGate ||
+                snapshot.display_source == PacingDisplaySource::FgInput;
+            selection.target_output_interval = sample_window
+                ? SampleChains().TargetOutputInterval(native_swapchain)
+                : Chains().TargetOutputInterval(native_swapchain);
             const PacingWindowSummary& summary = selection.summary;
             const PacingMetricValue& target = selection.target_output_interval;
             if (target.valid) snapshot.target_output_interval_us = target.us;
@@ -1063,6 +1112,7 @@ namespace
             SetDxgiActive(false, "new readout", birth);
             Joiner().RestartReadout(birth); // ETW evidence awaiting its grace must survive
             Chains().Reset();
+            SampleChains().Reset();
             Window().Reset();
             s_dxgi.Reset(s_qpc_frequency);
             s_samples = SampleSourceState{};
@@ -1309,6 +1359,7 @@ bool PacingTelemetry_Start() noexcept
     DiscardQueuedRecords();
     Joiner().Reset(s_qpc_frequency);
     Chains().Reset();
+    SampleChains().Reset();
     Window().Reset();
     s_state = WorkerState{};
     s_dxgi.Reset(s_qpc_frequency);

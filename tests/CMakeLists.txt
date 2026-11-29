@@ -1023,6 +1023,24 @@ if(MSVC)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(test_native_pcl_display_latency PRIVATE /W4 /utf-8 /permissive-)
 endif()
+# Directly tests the embedded NVIDIA-DD-External::FlipRequest metadata builder
+# and callback safeguard against PresentMon's real EventMetadata and
+# NVTraceConsumer (via presentmon_presentdata, which requires C++23 for
+# PresentMon's CommonUtilities headers).
+add_executable(test_native_pcl_nvidia_dd_metadata
+    test_native_pcl_nvidia_dd_metadata.cpp)
+target_compile_features(test_native_pcl_nvidia_dd_metadata PRIVATE cxx_std_23)
+target_include_directories(test_native_pcl_nvidia_dd_metadata PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_native_pcl_nvidia_dd_metadata PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE PMLOG_BUILD_LEVEL=None)
+target_link_libraries(test_native_pcl_nvidia_dd_metadata PRIVATE
+    presentmon_presentdata tdh advapi32)
+if(MSVC)
+    set_property(TARGET test_native_pcl_nvidia_dd_metadata PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_native_pcl_nvidia_dd_metadata PRIVATE /W4 /utf-8 /permissive-)
+endif()
 # Production CSV writer with stub logger and native PCL snapshot.
 add_executable(test_pacing_csv test_pacing_csv.cpp
     ${CMAKE_SOURCE_DIR}/src/csv_writer.cpp
@@ -1121,6 +1139,7 @@ add_test(NAME pacing_join COMMAND test_pacing_join)
 add_test(NAME reflex_clock_map COMMAND test_reflex_clock_map)
 add_test(NAME native_pcl_loss_window COMMAND test_native_pcl_loss_window)
 add_test(NAME native_pcl_display_latency COMMAND test_native_pcl_display_latency)
+add_test(NAME native_pcl_nvidia_dd_metadata COMMAND test_native_pcl_nvidia_dd_metadata)
 add_test(NAME pacing_csv COMMAND test_pacing_csv)
 add_test(NAME pacing_schema COMMAND test_pacing_schema)
 add_test(NAME addon_exports

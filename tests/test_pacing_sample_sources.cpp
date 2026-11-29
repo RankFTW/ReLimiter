@@ -323,6 +323,65 @@ namespace
         CHECK(summary.hitches == 1);
         CHECK(Near(summary.adjacent_jitter.mean_us, 30'000.0 / 5.0)); // 0 0 15 15 0
     }
+
+    // ── FlipRequest decode-failure safety guard ──
+
+    void TestFlipDelayGuardWindowSuppressionAndSnapshotSource()
+    {
+        // Only suppress ETW when all three hold: decode actually failed, FG is active,
+        // and hardware flip metering is flowing. Healthy decode stays on ETW even under
+        // flip metering (e.g. setups where flip metering is accepted with zero real delay).
+        CHECK(!PacingSampleSources_SuppressEtwWindow(false, false, false));
+        CHECK(!PacingSampleSources_SuppressEtwWindow(false, true, true));
+        CHECK(!PacingSampleSources_SuppressEtwWindow(true, false, false));
+        CHECK(!PacingSampleSources_SuppressEtwWindow(true, true, false));
+        CHECK(!PacingSampleSources_SuppressEtwWindow(true, false, true));
+        CHECK(PacingSampleSources_SuppressEtwWindow(true, true, true));
+
+        // Healthy ETW flowing: ETW wins over every in-process source.
+        PacingWindowSourceInputs healthy{};
+        healthy.etw_flowing = true;
+        healthy.etw_recent = true;
+        healthy.window_source = PacingDisplaySource::FgInput;
+        healthy.fg_input_recent = true;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(healthy) == PacingDisplaySource::Etw);
+
+        // Suppressed ETW under flip metering: falls back to FgInput when recent.
+        PacingWindowSourceInputs fallback = healthy;
+        fallback.etw_suppressed = true;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(fallback) == PacingDisplaySource::FgInput);
+
+        // Suppressed ETW before FgInput populates the window: reports None, never broken ETW.
+        PacingWindowSourceInputs warming = fallback;
+        warming.window_source = PacingDisplaySource::None;
+        warming.fg_input_recent = false;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(warming) == PacingDisplaySource::None);
+
+        // Suppressed ETW with stale FgInput samples: reports None, never falls through to ETW or DXGI.
+        PacingWindowSourceInputs stale_fg = fallback;
+        stale_fg.fg_input_recent = false;
+        stale_fg.dxgi_recent = true;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(stale_fg) == PacingDisplaySource::None);
+
+        // Recovery (etw_suppressed returns false): ETW resumes immediately.
+        fallback.etw_suppressed = false;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(fallback) == PacingDisplaySource::Etw);
+
+        // Normal non-suppressed fallbacks remain unchanged.
+        PacingWindowSourceInputs flip_gate{};
+        flip_gate.window_source = PacingDisplaySource::FlipGate;
+        flip_gate.flip_recent = true;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(flip_gate) == PacingDisplaySource::FlipGate);
+
+        PacingWindowSourceInputs dxgi{};
+        dxgi.dxgi_recent = true;
+        dxgi.etw_recent = true;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(dxgi) == PacingDisplaySource::Dxgi);
+
+        PacingWindowSourceInputs etw_only{};
+        etw_only.etw_recent = true;
+        CHECK(PacingSampleSources_SelectSnapshotDisplaySource(etw_only) == PacingDisplaySource::Etw);
+    }
 }
 
 int main()
@@ -339,6 +398,7 @@ int main()
     TestWindowMeanJitterAndHitches();
     TestAGapIsNoIntervalAndNoHitch();
     TestHitchesNeedNoTarget();
+    TestFlipDelayGuardWindowSuppressionAndSnapshotSource();
     std::cout << "pacing sample sources: all tests passed\n";
     return 0;
 }

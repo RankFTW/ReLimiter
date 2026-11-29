@@ -59,6 +59,7 @@ void NativePcl_StartIfReady(bool latency_markers_observed) noexcept;
 bool NativePcl_Stop() noexcept;
 
 bool NativePcl_IsRunning() noexcept;
+bool NativePcl_IsFlipDelayDecodeBroken() noexcept;
 NativePclSnapshot NativePcl_GetSnapshot() noexcept;
 const char* NativePcl_StatusText(NativePclStatus status) noexcept;
 

@@ -9,6 +9,7 @@
 // gap in the chain and never a long frame.
 
 #include "pacing_metrics.h"
+#include "pacing_telemetry.h"
 #include "pacing_telemetry_types.h"
 
 #include <array>
@@ -157,3 +158,49 @@ private:
     bool emitted_valid_ = false;
     PacingFrameKey emitted_key_{};
 };
+
+// Suppresses ETW from the frame-pacing OSD window when NVIDIA-DD-External::FlipRequest
+// decoding has failed while hardware flip metering is spacing frame-generated output.
+// Without FlipRequest's FlipDelay, ETW records generated batches back-to-back instead
+// of at their metered presentation times. Outside active flip metering, or when decode
+// succeeded (including setups where flip metering is accepted with zero real spacing),
+// ETW remains authoritative.
+inline bool PacingSampleSources_SuppressEtwWindow(
+    bool flip_delay_decode_broken,
+    bool frame_generation_active,
+    bool flip_metering_flowing) noexcept
+{
+    return flip_delay_decode_broken && frame_generation_active && flip_metering_flowing;
+}
+
+struct PacingWindowSourceInputs {
+    bool etw_flowing = false;
+    bool etw_recent = false;
+    bool etw_suppressed = false;
+    bool dxgi_recent = false;
+    PacingDisplaySource window_source = PacingDisplaySource::None;
+    bool flip_recent = false;
+    bool fg_input_recent = false;
+};
+
+// Resolves which display source the published snapshot reports for the current window.
+inline PacingDisplaySource PacingSampleSources_SelectSnapshotDisplaySource(
+    const PacingWindowSourceInputs& inputs) noexcept
+{
+    if (inputs.etw_flowing && !inputs.etw_suppressed) {
+        return PacingDisplaySource::Etw;
+    }
+    if (inputs.window_source == PacingDisplaySource::FlipGate) {
+        return inputs.flip_recent ? PacingDisplaySource::FlipGate : PacingDisplaySource::None;
+    }
+    if (inputs.window_source == PacingDisplaySource::FgInput) {
+        return inputs.fg_input_recent ? PacingDisplaySource::FgInput : PacingDisplaySource::None;
+    }
+    if (inputs.dxgi_recent) {
+        return PacingDisplaySource::Dxgi;
+    }
+    if (inputs.etw_recent && !inputs.etw_suppressed) {
+        return PacingDisplaySource::Etw;
+    }
+    return PacingDisplaySource::None;
+}

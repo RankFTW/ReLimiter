@@ -104,6 +104,7 @@ bool NativePclInternal_IsEnabled() noexcept;
 bool NativePclInternal_StopRequested() noexcept;
 void NativePclInternal_RequestStopFromCallback() noexcept;
 void NativePclInternal_SetRunning(bool running) noexcept;
+void NativePclInternal_SetFlipDelayDecodeBroken(bool broken) noexcept;
 void NativePclInternal_SetDrainEvent(HANDLE event_handle) noexcept;
 
 void NativePclInternal_PublishStatus(

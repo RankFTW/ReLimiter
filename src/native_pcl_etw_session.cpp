@@ -18,6 +18,7 @@
 #include "ETW/Nvidia_PCL.h"
 #include "PresentMonTraceConsumer.hpp"
 #include "PresentMonTraceSession.hpp"
+#include "native_pcl_etw_nvidia_dd_metadata.h"
 #include "native_pcl_measurement_internal.h"
 #include "logger.h"
 
@@ -38,6 +39,11 @@ namespace
     }
 
     std::atomic<bool> s_callback_poisoned{false};
+    // Initialized in NativePclEtw_StartSession before ProcessTrace starts, then
+    // used only on the single ProcessTrace callback thread.
+    NativePclNvidiaDdDecodeState s_nvidia_dd_state{};
+    bool s_nvidia_dd_decode_broken = false;
+    bool s_nvidia_dd_failure_logged = false;
 
     bool DispatchOpaquePresentMonHandlerCpp(
         PMTraceConsumer* consumer,
@@ -58,8 +64,43 @@ namespace
             consumer->HandleProcessEvent(event_record);
         else if (IsProvider(provider_guid, Microsoft_Windows_EventMetadata::GUID))
             consumer->HandleMetadataEvent(event_record);
-        else if (IsProvider(provider_guid, NvidiaDisplayDriver_Events::GUID))
-            consumer->HandleNvidiaDisplayDriverEvent(event_record);
+        else if (IsProvider(provider_guid, NvidiaDisplayDriver_Events::GUID)) {
+            const NativePclNvidiaDdEventStatus status =
+                NativePclEtw_PrepareNvidiaDdEvent(
+                    &consumer->mMetadata,
+                    *event_record,
+                    &s_nvidia_dd_state);
+            if (status == NativePclNvidiaDdEventStatus::Ready) {
+                if (s_nvidia_dd_decode_broken) {
+                    s_nvidia_dd_decode_broken = false;
+                    NativePclInternal_SetFlipDelayDecodeBroken(false);
+                }
+                consumer->HandleNvidiaDisplayDriverEvent(event_record);
+            }
+            else if (status == NativePclNvidiaDdEventStatus::MetadataMissing ||
+                     status == NativePclNvidiaDdEventStatus::PayloadTruncated) {
+                if (!s_nvidia_dd_decode_broken) {
+                    s_nvidia_dd_decode_broken = true;
+                    NativePclInternal_SetFlipDelayDecodeBroken(true);
+                }
+                if (!s_nvidia_dd_failure_logged) {
+                    s_nvidia_dd_failure_logged = true;
+                    const EVENT_DESCRIPTOR& descriptor =
+                        event_record->EventHeader.EventDescriptor;
+                    LOG_WARN(
+                        "Native PCL: NVIDIA-DD-External FlipRequest decode failed "
+                        "(reason=%s, id=%u, version=%u, channel=%u, payload_bytes=%u); "
+                        "skipping event and falling back from flip-metered ETW jitter",
+                        status == NativePclNvidiaDdEventStatus::PayloadTruncated
+                            ? "payload_truncated"
+                            : "metadata_missing",
+                        static_cast<unsigned>(descriptor.Id),
+                        static_cast<unsigned>(descriptor.Version),
+                        static_cast<unsigned>(descriptor.Channel),
+                        static_cast<unsigned>(event_record->UserDataLength));
+                }
+            }
+        }
         else if (IsProvider(provider_guid, Intel_PresentMon::GUID))
             consumer->HandleIntelPresentMonEvent(event_record);
         else if (IsProvider(provider_guid, Nvidia_PCL::GUID))
@@ -186,6 +227,10 @@ ULONG NativePclEtw_StartSession(
     const wchar_t* session_name) noexcept
 {
     s_callback_poisoned.store(false, std::memory_order_release);
+    s_nvidia_dd_state = {};
+    s_nvidia_dd_decode_broken = false;
+    s_nvidia_dd_failure_logged = false;
+    NativePclInternal_SetFlipDelayDecodeBroken(false);
     if (session.mPMConsumer == nullptr || session_name == nullptr ||
         session_name[0] == L'\0' ||
         std::wcslen(session_name) >= MAX_PATH ||
@@ -243,6 +288,25 @@ ULONG NativePclEtw_StartSession(
     }
 
     InitializeRealtimeTimestampState(session, trace_properties);
+    const NativePclNvidiaDdMetadataSource nvidia_dd_metadata_source =
+        NativePclEtw_InitNvidiaDdDecodeState(
+            &s_nvidia_dd_state,
+            &session.mPMConsumer->mMetadata);
+    s_nvidia_dd_decode_broken =
+        nvidia_dd_metadata_source == NativePclNvidiaDdMetadataSource::Unavailable;
+    NativePclInternal_SetFlipDelayDecodeBroken(s_nvidia_dd_decode_broken);
+    if (nvidia_dd_metadata_source == NativePclNvidiaDdMetadataSource::Unavailable) {
+        LOG_WARN(
+            "Native PCL: NVIDIA-DD-External FlipRequest metadata unavailable; "
+            "flip-metered ETW jitter will fall back to in-process FG input timing");
+    }
+    else {
+        LOG_INFO(
+            "Native PCL: NVIDIA-DD-External FlipRequest metadata active (source=%s)",
+            nvidia_dd_metadata_source == NativePclNvidiaDdMetadataSource::SystemTdh
+                ? "system_tdh"
+                : "embedded_fallback");
+    }
     LOG_INFO(
         "Native PCL: source-owned ETW session active "
         "(buffer_kb=%lu, minimum_buffers=%lu, maximum_buffers=%lu, "

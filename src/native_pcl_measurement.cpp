@@ -71,6 +71,7 @@ namespace
     std::atomic<ULONGLONG> g_first_eligible_present_ms{ 0 };
     std::atomic<bool> g_stop_requested{ false };
     std::atomic<bool> g_running{ false };
+    std::atomic<bool> g_flip_delay_decode_broken{ false };
     std::atomic<uint32_t> g_next_observer_epoch{ 1 };
     HANDLE g_drain_event = nullptr; // owned duplicate of the consumer event
     SRWLOCK g_drain_event_lock = SRWLOCK_INIT;
@@ -141,7 +142,15 @@ void NativePclInternal_RequestStopFromCallback() noexcept
 
 void NativePclInternal_SetRunning(bool running) noexcept
 {
+    if (!running) {
+        g_flip_delay_decode_broken.store(false, std::memory_order_release);
+    }
     g_running.store(running, std::memory_order_release);
+}
+
+void NativePclInternal_SetFlipDelayDecodeBroken(bool broken) noexcept
+{
+    g_flip_delay_decode_broken.store(broken, std::memory_order_release);
 }
 
 void NativePclInternal_SetDrainEvent(HANDLE event_handle) noexcept
@@ -406,6 +415,7 @@ bool NativePcl_Stop() noexcept
     NativePclInternal_SetDrainEvent(nullptr);
 
     g_running.store(false, std::memory_order_release);
+    g_flip_delay_decode_broken.store(false, std::memory_order_release);
     NativePclInternal_PublishStatus(
         g_enabled.load(std::memory_order_relaxed)
             ? NativePclStatus::Stopped
@@ -419,6 +429,11 @@ bool NativePcl_Stop() noexcept
 bool NativePcl_IsRunning() noexcept
 {
     return g_running.load(std::memory_order_acquire);
+}
+
+bool NativePcl_IsFlipDelayDecodeBroken() noexcept
+{
+    return g_flip_delay_decode_broken.load(std::memory_order_acquire);
 }
 
 NativePclSnapshot NativePcl_GetSnapshot() noexcept

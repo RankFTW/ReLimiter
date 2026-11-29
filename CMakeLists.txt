@@ -226,6 +226,7 @@ set(PRESENTMON_PRESENTDATA_SOURCES
     src/native_pcl_collector.cpp
     src/native_pcl_etw_cleanup.cpp
     src/native_pcl_etw_diagnostics.cpp
+    src/native_pcl_etw_nvidia_dd_metadata.cpp
     src/native_pcl_etw_provider_setup.cpp
     src/native_pcl_etw_session.cpp
     src/presentmon_runtime_compat.cpp
