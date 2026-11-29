@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.1.9
+
+### Performance and efficiency
+
+- **Significantly lower CPU overhead and fewer background wake-ups.** ReLimiter's timing and frame-generation worker threads now stay in low-power hardware waits (`MWAITX` / `TPAUSE`) until needed instead of polling in short loops, avoiding redundant wake-ups and unnecessary work on game threads.
+- **Reduced lock contention and per-frame driver overhead.** DirectX 12 fence operations, timestamp calibration, queue tracking, and Reflex report polling now reuse cached state, avoid duplicate calls, and run outside shared locks so CPU-limited games and render threads keep more headroom.
+
+### Frame pacing and frame generation
+
+- **Smoother frame pacing and more consistent 1% lows.** Tighter release timing, cleaner late-frame handling, and lower background jitter reduce frame-time spikes and oscillations both with and without DLSS Frame Generation.
+- **Cleaner switching between Frame Generation modes.** Spike-protection state is now tracked separately per Frame Generation multiplier (2x, 3x, 4x) so switching modes no longer carries stale timing behavior over from another mode.
+
 ## 4.1.8
 
 ### OSD and telemetry
