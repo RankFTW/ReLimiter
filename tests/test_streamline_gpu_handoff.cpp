@@ -1488,7 +1488,10 @@ int main() {
     stopping = true; const auto prior_signals = signals;
     CHECK(Fence(&a,&forward_fence,1,0,true) == S_OK && signals == prior_signals + 1); stopping = false;
     StreamlineComEvidence methods; for (unsigned i=0;i<3;++i) methods.entries[6+i] = q::targets[i];
+    char queue_cause[160] = {};
     fail_install = 2; StreamlineQueue_Offer(methods); CHECK(installs == 3 && !q::streamline_ready && !q::hooks_installed);
+    CHECK(StreamlineProxy_Unavailable(queue_cause, sizeof(queue_cause)) &&
+        std::strstr(queue_cause, "DirectX 12 command queue") != nullptr);
     StreamlineQueue_Offer(methods); CHECK(installs == 3);
     // Shared proxy wrapper forwards exactly, preserves LastError and never QIs
     // the original parameter array. Acquisition copies only standard methods.
@@ -1570,9 +1573,16 @@ int main() {
     f::early = anchor; f::fallback_attempted = false; f::ready_attempted = false; f::attempted_ready = false;
     f::TryWorker(GetModuleHandleW(nullptr),&Factory,false);
     CHECK(!StreamlineProxy_Unavailable(cause,sizeof(cause)));
+    StreamlineFactoryStatus factory_status{};
+    StreamlineFactoryProbe_ReadStatus(&factory_status);
+    CHECK(std::strcmp(factory_status.outcome, "methods_not_interposer") == 0 && !factory_status.valid &&
+        factory_status.foreign_owner[0] != '\0');
     f::TryWorker(GetModuleHandleW(nullptr),&Factory,true);
     CHECK(f::ready_attempted && !f::Current().valid && StreamlineProxy_Unavailable(cause,sizeof(cause)) &&
         std::strcmp(cause,"ReLimiter could not hook Streamline's DXGI factory (methods_aliased)") == 0);
+    StreamlineFactoryProbe_ReadStatus(&factory_status);
+    CHECK(std::strcmp(factory_status.outcome, "methods_aliased") == 0 && !factory_status.valid &&
+        factory_status.foreign_owner[0] == '\0');
     // So does a swapchain proxy install that fails.
     p::unavailable = false; p::attempted = false; pin_ok = false;
     StreamlineProxy_Install(GetModuleHandleW(nullptr),1,methods,false);
@@ -1581,9 +1591,19 @@ int main() {
     pin_ok = true;
     proxy_table[16] = reinterpret_cast<void*>(&FactoryC);
     // Once a selected feature changes away from the publicly hooked functions,
-    // later resolver success must not revive authority from stale mode telemetry.
+    // later resolver success must not revive authority from stale mode telemetry,
+    // and the route is marked unavailable until restart.
+    p::unavailable = false;
     StreamlineQueue_BlockFeature();
+    CHECK(StreamlineProxy_Unavailable(cause, sizeof(cause)) &&
+        std::strstr(cause, "plugin changed") != nullptr);
+    StreamlineHandoffPendingDiagnostics pending_diag{};
+    StreamlineHandoff_ReadPendingDiagnostics(&pending_diag);
+    CHECK(pending_diag.marker_seen > 0 && pending_diag.present_seen > 0 && pending_diag.fence_seen > 0 &&
+        std::strcmp(pending_diag.last_rejection, "feature_implementation_blocked") == 0);
     StreamlineQueue_SetFeatureModule(reinterpret_cast<void*>(&Factory),reinterpret_cast<void*>(&FactoryA));
     CHECK(!q::plugin_ranges[0]);
+    StreamlineHandoff_ReadPendingDiagnostics(&pending_diag);
+    CHECK(std::strcmp(pending_diag.last_rejection, "feature_implementation_changed") == 0);
     std::puts("Streamline retained handoff, forwarding and acquisition tests passed");
 }

@@ -28,6 +28,9 @@ void StreamlineProxy_NoteVtableCopy(uint64_t original, uint64_t copy) noexcept;
 // A swap chain vptr of Streamline's proxy class (its class vtable or one of our VSync copies of it); false before the
 // proxy's Present hooks are installed. Any thread, lock-free.
 bool StreamlineProxy_IsProxyClass(uint64_t vptr) noexcept;
+// Diagnostic state for the OSD (any thread, lock-free).
+bool StreamlineProxy_IsInstalled() noexcept;
+bool StreamlineProxy_HasInnerQueue() noexcept;
 #else
 inline void StreamlineProxy_Install(HMODULE, uint64_t, const StreamlineComEvidence&, bool) noexcept {}
 inline void StreamlineProxy_Drain(bool = false) noexcept {}
@@ -36,4 +39,6 @@ inline bool StreamlineProxy_Unavailable(char* = nullptr, size_t = 0) noexcept { 
 inline void StreamlineProxy_MarkUnavailable(const char*) noexcept {}
 inline void StreamlineProxy_NoteVtableCopy(uint64_t, uint64_t) noexcept {}
 inline bool StreamlineProxy_IsProxyClass(uint64_t) noexcept { return false; }
+inline bool StreamlineProxy_IsInstalled() noexcept { return false; }
+inline bool StreamlineProxy_HasInnerQueue() noexcept { return false; }
 #endif

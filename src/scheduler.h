@@ -234,3 +234,7 @@ struct SchedulerPacingStatus {
 
 // Any thread, nonblocking. False when no consistent status is available.
 bool Scheduler_ReadPacingStatus(SchedulerPacingStatus* status) noexcept;
+
+// QPC timestamp when the published pacing pipeline entered (SourceOnly, FgUnqualified),
+// or 0 when not currently waiting on FG input route qualification. Any thread, lock-free.
+int64_t Scheduler_FgUnqualifiedSinceQpc() noexcept;

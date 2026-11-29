@@ -45,6 +45,24 @@ bool fallback_attempted = false, ready_attempted = false;
 // Whether Streamline was ready when the current anchor was attempted; the
 // early attempt at init_device can precede slInit.
 bool attempted_ready = false;
+// Seqlock-published snapshot for nonblocking OSD reads (single writer at a time:
+// TryEarly before `finished`, then the installer worker in TryWorker).
+std::atomic<uint32_t> status_seq{0};
+const char* published_outcome = "not_started";
+char published_owner[64] = {};
+bool published_valid = false;
+void PublishStatus(const Anchor& anchor) noexcept {
+    const uint32_t seq = status_seq.load(std::memory_order_relaxed);
+    status_seq.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    published_outcome = anchor.outcome ? anchor.outcome : "not_started";
+    published_valid = anchor.valid;
+    if ((anchor.foreign_export || anchor.foreign_slot) && anchor.foreign_owner[0])
+        std::snprintf(published_owner, sizeof(published_owner), "%s", anchor.foreign_owner);
+    else
+        published_owner[0] = '\0';
+    status_seq.store(seq + 2, std::memory_order_release);
+}
 const Anchor& Current() noexcept {
     if (ready_attempted) return ready;
     return early.absent ? fallback : early;
@@ -164,6 +182,7 @@ void TryWorker(HMODULE module, CreateFactory create, bool streamline_ready) noex
         ready = Bootstrap(module, create, true);
     }
     const auto& anchor = Current();
+    PublishStatus(anchor);
     if (anchor.valid && anchor.module == module) {
         StreamlineProxy_Install(module, anchor.table, anchor.methods, anchor.streamline_initialized);
     } else if (!anchor.valid && (ready_attempted || attempted_ready)) {
@@ -181,6 +200,7 @@ void StreamlineFactoryProbe_TryEarly() noexcept {
             early = Bootstrap(module, reinterpret_cast<CreateFactory>(GetProcAddress(module, "CreateDXGIFactory1")), false);
             FreeLibrary(module);
         } else { early.absent = true; early.outcome = "interposer_absent"; }
+        PublishStatus(early);
         finished.store(true, std::memory_order_release);
     }
     SetLastError(error);
@@ -189,6 +209,26 @@ void StreamlineFactoryProbe_TryWorker(HMODULE module, bool streamline_ready) noe
     using namespace streamline_factory_probe;
     if (!module || RuntimeLifecycle_IsStopping() || !finished.load(std::memory_order_acquire)) return;
     TryWorker(module, reinterpret_cast<CreateFactory>(GetProcAddress(module, "CreateDXGIFactory1")), streamline_ready);
+}
+void StreamlineFactoryProbe_ReadStatus(StreamlineFactoryStatus* out) noexcept {
+    using namespace streamline_factory_probe;
+    if (!out) return;
+    *out = {};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t begin = status_seq.load(std::memory_order_acquire);
+        if (begin == 0) return;
+        if ((begin & 1u) != 0) continue;
+        StreamlineFactoryStatus copy{};
+        copy.outcome = published_outcome;
+        copy.valid = published_valid;
+        std::memcpy(copy.foreign_owner, published_owner, sizeof(copy.foreign_owner));
+        copy.foreign_owner[sizeof(copy.foreign_owner) - 1] = '\0';
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (status_seq.load(std::memory_order_relaxed) == begin) {
+            *out = copy;
+            return;
+        }
+    }
 }
 void StreamlineFactoryProbe_Drain(bool) noexcept {
     using namespace streamline_factory_probe;

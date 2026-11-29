@@ -221,6 +221,24 @@ if(MSVC)
     target_compile_options(test_pacing_resolver PRIVATE /W4 /utf-8 /permissive-)
 endif()
 
+## ── FG pending diagnosis tests ──
+# Pure unit tests for src/fg_pending_diagnosis.h (blocker priority, RTSS Reflex
+# markers, foreign hook owners, developer overrides, GPU gate route diagnostics).
+
+add_executable(test_fg_pending_diagnosis test_fg_pending_diagnosis.cpp)
+set_target_properties(test_fg_pending_diagnosis PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+)
+target_include_directories(test_fg_pending_diagnosis PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+if(MSVC)
+    set_property(TARGET test_fg_pending_diagnosis PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_fg_pending_diagnosis PRIVATE /W4 /utf-8 /permissive-)
+endif()
+
 ## ── Cadence grid tests ──
 # Directly tests the production grid segments, epochs, fixed-refresh snapping
 # and seqlock publication. Executor wiring and pacing need live validation.
@@ -1154,6 +1172,7 @@ add_test(NAME frame_timeline_foundation COMMAND test_frame_timeline)
 add_test(NAME present_association COMMAND test_present_association)
 add_test(NAME frame_time_adaptation COMMAND test_frame_time_adaptation)
 add_test(NAME pacing_resolver COMMAND test_pacing_resolver)
+add_test(NAME fg_pending_diagnosis COMMAND test_fg_pending_diagnosis)
 add_test(NAME cadence_grid COMMAND test_cadence_grid)
 set_tests_properties(cadence_grid PROPERTIES TIMEOUT 60)
 add_test(NAME unified_pacer COMMAND test_unified_pacer)

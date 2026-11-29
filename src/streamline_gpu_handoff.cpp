@@ -38,6 +38,7 @@ std::atomic<const void*> authorized_proof{nullptr};
 std::atomic<unsigned> pins{0};
 std::atomic<bool> tracking{false};
 std::atomic<bool> faulted{false};
+std::atomic<bool> awaiting_chain_proof{false};
 std::atomic<const char*> rejection{"none"};
 // The retained binding's epoch and DXGI interval (0..4), published together before tracking starts.
 std::atomic<uint64_t> source_key{0}, maintenance_deferrals{0}, callback_contentions{0};
@@ -211,14 +212,19 @@ thread_local WorkerScope worker_scope;
 // Independent cumulative stage snapshots, not per-frame correlations. Producers
 // only update scalars; the existing installer worker formats at most once / 5s.
 struct AdmissionStage {
-    std::atomic<uint64_t> seen{0}, accepted{0};
+    std::atomic<uint64_t> seen{0}, accepted{0}, consecutive_failures{0};
     std::atomic<const char*> last_failure{"none"};
     std::atomic<DWORD> last_thread{0};
     void Record(const char* failure) noexcept {
         seen.fetch_add(1, std::memory_order_relaxed);
         last_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-        if (failure) last_failure.store(failure, std::memory_order_relaxed);
-        else accepted.fetch_add(1, std::memory_order_relaxed);
+        if (failure) {
+            last_failure.store(failure, std::memory_order_relaxed);
+            consecutive_failures.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            consecutive_failures.store(0, std::memory_order_relaxed);
+            accepted.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 };
 AdmissionStage marker_admission, present_admission, fence_admission;
@@ -610,6 +616,7 @@ void RecordInvalidation(const char* reason, uint64_t object, DWORD holder = 0, c
     int64_t holder_since = 0) noexcept {
     rejection.store(reason, std::memory_order_release);
     authorized.store(0, std::memory_order_release);
+    awaiting_chain_proof.store(false, std::memory_order_release);
     const auto previous = epoch.fetch_add(1, std::memory_order_acq_rel);
     if (previous == (source_key.load(std::memory_order_acquire) >> 3))
         invalidations.Push({previous, reason, Now(), GetCurrentThreadId(), object, holder, holder_site, holder_since,
@@ -815,7 +822,11 @@ const char* WorkerPresentRejection(const StreamlineBoundaryEvidence& evidence) n
 // nothing; the hold resumes when the chain is proven again.
 void Authorize() noexcept {
     if (route.successes < RequiredCycles || !route.device_checked) return;
-    if (route.separate && authorized.load(std::memory_order_acquire) != route.epoch && !ChainProven(route.source)) return;
+    if (route.separate && authorized.load(std::memory_order_acquire) != route.epoch && !ChainProven(route.source)) {
+        awaiting_chain_proof.store(true, std::memory_order_release);
+        return;
+    }
+    awaiting_chain_proof.store(false, std::memory_order_release);
     authorized_proof.store(route.separate ? route.source : nullptr, std::memory_order_release);
     authorized.store(route.epoch, std::memory_order_release);
 }
@@ -886,6 +897,42 @@ StreamlineHandoffStatus StreamlineHandoff_ReadStatus() noexcept {
     return {value, maintenance_deferrals.load(std::memory_order_relaxed),
         callback_contentions.load(std::memory_order_relaxed), StreamlineHandoff_IsCurrent(value),
         tracking.load(std::memory_order_acquire), rejection.load(std::memory_order_acquire)};
+}
+void StreamlineHandoff_ReadPendingDiagnostics(StreamlineHandoffPendingDiagnostics* out) noexcept {
+    using namespace streamline_handoff;
+    if (!out) return;
+    constexpr auto relaxed = std::memory_order_relaxed;
+    constexpr auto acquire = std::memory_order_acquire;
+    StreamlineHandoffPendingDiagnostics diag{};
+    const auto current_epoch = epoch.load(acquire);
+    const auto auth = authorized.load(acquire);
+    const void* proof = authorized_proof.load(acquire);
+    diag.qualified = StreamlineHandoff_IsCurrent(current_epoch);
+    diag.tracking = tracking.load(acquire);
+    diag.faulted = faulted.load(acquire);
+    diag.awaiting_chain_proof = awaiting_chain_proof.load(acquire) ||
+        (auth && auth == current_epoch && proof && !ChainProven(proof));
+    diag.last_rejection = rejection.load(acquire);
+    diag.marker_seen = marker_admission.seen.load(relaxed);
+    diag.marker_accepted = marker_admission.accepted.load(relaxed);
+    diag.marker_consecutive_failures = marker_admission.consecutive_failures.load(relaxed);
+    diag.marker_last_failure = marker_admission.last_failure.load(relaxed);
+    diag.present_seen = present_admission.seen.load(relaxed);
+    diag.present_accepted = present_admission.accepted.load(relaxed);
+    diag.present_consecutive_failures = present_admission.consecutive_failures.load(relaxed);
+    diag.present_last_failure = present_admission.last_failure.load(relaxed);
+    diag.fence_seen = fence_admission.seen.load(relaxed);
+    diag.fence_accepted = fence_admission.accepted.load(relaxed);
+    diag.fence_consecutive_failures = fence_admission.consecutive_failures.load(relaxed);
+    diag.fence_last_failure = fence_admission.last_failure.load(relaxed);
+    const auto fg_route = GpuPresent_FgRouteDiagnostics();
+    diag.fg_route_seen = fg_route.seen;
+    diag.fg_route_queue_missing = fg_route.queue_missing;
+    diag.fg_route_queue_unready = fg_route.queue_unready;
+    diag.fg_route_fg_unready = fg_route.fg_unready;
+    diag.fg_route_identity = fg_route.identity;
+    diag.fg_route_stale_binding = fg_route.stale_binding;
+    *out = diag;
 }
 bool StreamlineHandoff_IsCurrent(uint64_t value) noexcept {
     using namespace streamline_handoff;

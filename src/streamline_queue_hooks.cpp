@@ -1,5 +1,6 @@
 #include "streamline_queue_hooks.h"
 #include "streamline_gpu_handoff.h"
+#include "streamline_proxy_probe.h"
 #include "streamline_plugin.h"
 #include "streamline_com_evidence.h"
 #include "hooks.h"
@@ -30,6 +31,7 @@ std::atomic<bool> streamline_ready{false};
 // per call once stored.
 std::atomic<bool> first_execute{false}, first_signal{false}, first_wait{false};
 bool targets_set = false;                 // install guard only
+std::atomic<bool> targets_mismatch{false};
 std::atomic<bool> install_status_valid{false}; // the three InstallHook calls were made (statuses below are valid)
 std::array<MH_STATUS, 3> install_status{};
 // The DLSS-G plugin's images (streamline_plugin.h): filled from the front, 0 ends the list, [0] == 0 is none. Only the
@@ -240,6 +242,7 @@ static bool EnsureHooksImpl(const std::array<uint64_t, 3>& methods) noexcept {
     HookInstallGuard install;
     if (!install || RuntimeLifecycle_IsStopping()) return false;
     if (targets_set && methods != targets) {
+        targets_mismatch.store(true, std::memory_order_release);
         static bool logged = false;
         if (!logged) { logged = true; LOG_WARN("GPU queue hooks: the standard queue methods differ from the hooked ones"); }
         return false;
@@ -285,6 +288,7 @@ void StreamlineQueue_Offer(const StreamlineComEvidence& evidence) noexcept {
         // Which methods and whose: the queue ReShade presents with is another module's proxy, or the class vtable's
         // slots were rewritten, or the code pages are not execute-read (a patch in progress).
         char text[3][160];
+        char foreign[96] = {};
         for (size_t i = 0; i < 3; ++i) {
             HMODULE owner = nullptr;
             wchar_t path[MAX_PATH]{};
@@ -294,17 +298,41 @@ void StreamlineQueue_Offer(const StreamlineComEvidence& evidence) noexcept {
                 reinterpret_cast<LPCWSTR>(methods[i]), &owner) && owner && GetModuleFileNameW(owner, path, MAX_PATH);
             path[MAX_PATH - 1] = L'\0';
             const wchar_t* name = in_module ? std::wcsrchr(path, L'\\') : nullptr;
+            const wchar_t* base = in_module ? (name ? name + 1 : path) : nullptr;
+            if (!foreign[0] && base && _wcsicmp(base, L"D3D12Core.dll") != 0 && _wcsicmp(base, L"d3d12.dll") != 0)
+                std::snprintf(foreign, sizeof(foreign), "%ls", base);
             VirtualQuery(reinterpret_cast<void*>(methods[i]), &info, sizeof(info));
             std::snprintf(text[i], sizeof(text[i]), "0x%llX in %ls (protect 0x%lX)", static_cast<unsigned long long>(methods[i]),
-                in_module ? (name ? name + 1 : path) : L"no module", info.Protect);
+                base ? base : L"no module", info.Protect);
         }
         LOG_WARN("Streamline GPU: unsupported standard queue methods: ExecuteCommandLists %s, Signal %s, Wait %s (they must "
                  "be D3D12Core.dll's or d3d12.dll's own code on execute-read pages)", text[0], text[1], text[2]);
+        if (!RuntimeLifecycle_IsStopping()) {
+            char cause[160];
+            if (foreign[0]) {
+                std::snprintf(cause, sizeof(cause),
+                    "DirectX 12 command queue is wrapped by %s (another mod or overlay)", foreign);
+            } else {
+                std::snprintf(cause, sizeof(cause),
+                    "DirectX 12 command queue methods could not be verified (patched or non-standard code)");
+            }
+            StreamlineProxy_MarkUnavailable(cause);
+        }
         return;
     }
     const bool installed = StreamlineQueue_EnsureHooks(methods);
-    if (!install_status_valid.load(std::memory_order_acquire)) return; // never reached the installs (stopping, pin or validation failed)
+    if (!install_status_valid.load(std::memory_order_acquire)) {
+        if (!RuntimeLifecycle_IsStopping()) {
+            const char* cause = targets_mismatch.load(std::memory_order_acquire)
+                ? "DirectX 12 command queue methods differed from the already-hooked queue"
+                : "ReLimiter could not pin or validate DirectX 12 command queue methods";
+            StreamlineProxy_MarkUnavailable(cause);
+        }
+        return; // never reached the installs (stopping, pin or validation failed)
+    }
     streamline_ready.store(installed, std::memory_order_release);
+    if (!installed && !RuntimeLifecycle_IsStopping())
+        StreamlineProxy_MarkUnavailable("ReLimiter could not hook DirectX 12 command queue methods");
     LOG_INFO("Streamline GPU: standard queue hooks ready=%d statuses=%d,%d,%d", streamline_ready.load(),
         install_status[0], install_status[1], install_status[2]);
 }
@@ -343,4 +371,11 @@ void StreamlineQueue_BlockFeature() noexcept {
     streamline_queue::feature_blocked = true;
     streamline_queue::plugin_ranges[0].store(0, std::memory_order_release);
     StreamlineHandoff_Invalidate("feature_implementation_blocked");
+    StreamlineProxy_MarkUnavailable("Streamline frame generation plugin changed at runtime; restart the game");
+}
+bool StreamlineQueue_IsReady() noexcept {
+    return streamline_queue::streamline_ready.load(std::memory_order_acquire);
+}
+bool StreamlineQueue_HasPluginRanges() noexcept {
+    return streamline_queue::plugin_ranges[0].load(std::memory_order_acquire) != 0;
 }

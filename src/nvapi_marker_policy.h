@@ -24,6 +24,16 @@ private:
     uint32_t count_=0;
 };
 
+// RTSS tags its injected Reflex latency markers with ASCII "RTSS" (0x52545353)
+// in the upper 32 bits of frameID. Checking both caller address and this tag
+// catches RTSS markers even if another hook sits between RTSSHooks64.dll and NvAPI.
+inline constexpr uint32_t kRtssMarkerFrameIdTag = 0x52545353u;
+
+inline constexpr bool NvApiMarker_HasRtssFrameIdTag(uint64_t frame_id) noexcept
+{
+    return static_cast<uint32_t>(frame_id >> 32) == kRtssMarkerFrameIdTag;
+}
+
 // RTSS can supplement a game's partial native marker stream with
 // SIMULATION_START. Do not trust RTSS alone: only admit its nonzero-frame
 // SimulationStart after a bounded direct-marker warm-up proves that the game

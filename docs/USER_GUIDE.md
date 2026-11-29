@@ -164,7 +164,7 @@ The Present-based route is the fallback. It is retained and covered by unit test
 
 A DX11 or DX12 game moves to marker pacing once its Reflex markers arrive. When markers pause, for example in menus or loading screens, or the game does not send the marker ReLimiter paces on, Present-based pacing fills in until marker pacing resumes. The choice is made again when the game changes graphics API or creates a new swapchain; a resize keeps it.
 
-Both GPU waits need the 64-bit addon, DX12 and native Reflex markers, so they are not available on DX11, Vulkan or in the 32-bit addon. The GPU queue wait without frame generation also needs VRR; on a fixed-refresh display those games use `marker_hold`. A GPU wait holds a frame for at most 3 frame intervals (between 2 ms and 100 ms); a frame whose target is further ahead is presented without the GPU wait.
+Both GPU waits need the 64-bit addon, DX12, native Reflex markers and VRR, so they are not available on DX11, Vulkan, fixed-refresh displays or in the 32-bit addon. On a fixed-refresh display, games without frame generation use `marker_hold` and games with frame generation use `source_only`. A GPU wait holds a frame for at most 3 frame intervals (between 2 ms and 100 ms); a frame whose target is further ahead is presented without the GPU wait.
 
 Background FPS, FG-Off Cap and OLED Care run on the same cadence without an output hold (mode `idle`). Dynamic MFG passthrough keeps its own handling; see [Dynamic MFG](#dynamic-mfg-dlss-45).
 
@@ -177,11 +177,15 @@ The main view shows one plain line under the FPS controls:
 | `Smooth: frames are held on the GPU to an even cadence` | Green | A GPU wait (`gpu_queue_wait` or `fg_input_wait`) is holding frames to the cap cadence. |
 | `Smooth: frames are held to an even cadence` | Green | Another output hold (`marker_hold`) is holding frames to the cap cadence. |
 | `Learning the game's frame timing...` | Amber | A hold is active but its lead is still warming up. It clears by itself after a few moments. |
-| `Getting ready...` | Amber | Frame generation is presenting and its GPU wait (`fg_input_wait`) has not qualified yet; nothing is held. Normal for a moment after starting the game, toggling FG or changing settings. |
+| `Getting ready...` | Amber | Frame generation is presenting and its GPU wait (`fg_input_wait`) is qualifying; nothing is held yet. Normal for a moment after starting the game, toggling FG or changing settings. After 5 seconds (or immediately on a permanent gate error), it switches to the status line below with the specific cause. |
+| `Capped: frame generation didn't qualify (frames are not held)` | Amber | Frame generation is presenting, but its GPU wait did not qualify within 5 seconds. The `Cause:` line below names what is blocking it (for example RTSS Reflex latency markers, another mod or overlay intercepting Present or DirectX 12, missing Streamline, or an incompatible game flag). Your FPS cap still applies, and ReLimiter keeps watching in case the cause clears. |
 | `Capped: smooth pacing needs NVIDIA Reflex in the game` | Grey | The game is paced at Present calls without Reflex markers; the cap applies but frames are not held. |
-| `Capped: frame generation paces its own frames here (frames are not held)` | Grey | Frame generation presents its frames itself, from its own thread and queue, as DLSS Frame Generation does when hardware flip metering is not in use. ReLimiter holds the real frames there only once its own checks show that it can order the game's render queue behind the generated frame's Present, a moment after frame generation starts presenting; until then, or where it cannot, nothing is held and the cap still applies. |
+| `Capped: frame generation pacing needs VRR / G-Sync (frames are not held)` | Grey | Frame generation is presenting on a fixed-refresh display mode; holding frame generation on the GPU requires VRR / G-Sync. The cap still applies. |
+| `Capped: frame generation pacing needs DirectX 12 (frames are not held)` / `... needs native NVIDIA Reflex (frames are not held)` | Grey | Frame generation is presenting on a non-DX12 API (such as DX11 or Vulkan), through Streamline PCL markers, or with **Reflex Injection** enabled. The `Cause:` line explains what to change when applicable. The cap still applies. |
+| `Capped: NVIDIA Smooth Motion paces its own frames (frames are not held)` | Grey | Driver-level NVIDIA Smooth Motion is active; it has no Streamline handoff to hold on the GPU. The cap still applies. |
+| `Capped: frame generation paces its own frames here (frames are not held)` | Grey | Frame generation presents its frames itself, from its own thread and queue, as DLSS Frame Generation does when hardware flip metering is not in use. ReLimiter holds the real frames there only once its own checks show that it can order the game's render queue behind the generated frame's Present, a moment after frame generation starts presenting; until then, or where it cannot (or if a developer switch disables it), nothing is held and the cap still applies. |
 | `Capped: Dynamic frame generation paces its own frames (frames are not held)` | Grey | The game's Dynamic frame generation mode chooses how many frames it generates. ReLimiter caps the real frames (the game's render rate) and holds nothing after that; the displayed FPS can differ from the cap when the multiplier changes. |
-| `Capped: frame generation can't be held here (frames are not held)` | Grey | ReLimiter could not hook Streamline's DXGI factory or swap chain in this game, usually because another add-on or injector hooked them first in a way ReLimiter cannot follow. The `Cause:` line below it names the step that failed, and the module that hooked it when known; include it in a bug report. The cap still applies. |
+| `Capped: frame generation can't be held here (frames are not held)` | Grey | ReLimiter could not hook Streamline's DXGI factory, swap chain or DirectX 12 command queue in this game (or the Streamline plugin changed at runtime), usually because another add-on, mod or overlay hooked them first in a way ReLimiter cannot follow. The `Cause:` line below it names the step that failed, and the module that hooked it when known; include it in a bug report. The cap still applies. |
 | `Idle cap active (background, FG-Off Cap or OLED Care)` | Grey | An idle cap is active; frames follow the cadence without an output hold. |
 | `No FPS cap yet` | Grey | **VRR Cap** is selected and the display has not been detected yet, so there is no cap to pace at. |
 | `Not pacing right now` | Grey | A cap is set but ReLimiter is not pacing, for example during Dynamic MFG passthrough or before a presenting swapchain exists. |
@@ -191,12 +195,15 @@ If a developer setting differs from its default, an amber line `N developer sett
 
 If the NVIDIA Control Panel's or NVIDIA App's **Low Latency Mode** is on, an amber line `NVIDIA Low Latency Mode is on in the driver settings` appears under the status line, and the OSD shows `NVIDIA Low Latency Mode is on: set it to Off in the NVIDIA settings` whichever elements are enabled. The setting keeps the driver's Reflex low latency on although ReLimiter turns it off. The driver then waits on its own after ReLimiter releases each frame, which holds back the GPU and lowers the frame rate. Set Low Latency Mode to Off for the game or globally; restart the game if the message stays.
 
+If RivaTuner Statistics Server (`RTSSHooks64.dll`) is actively injecting or hooking NVIDIA Reflex latency markers, an amber line `RTSS Reflex markers are active` appears under the status line. ReLimiter ignores RTSS markers, which can prevent GPU pacing and frame generation pacing from qualifying or cause double limiting. In RTSS, disable Reflex latency markers and switch the framerate limiter away from NVIDIA Reflex (or exclude the game), then restart the game.
+
 The technical lines are under **Details**, a collapsed node below the status line. They are for troubleshooting and bug reports; the [Developer Reference](DEVELOPER_REFERENCE.md#pacing-details-lines) explains them in depth.
 
 | Details line | Meaning |
 |--------------|---------|
 | **Route** | `Reflex markers`, `Present-based`, or `waiting for a presenting swapchain`. |
 | **Mode** | `vrr` or `fixed` from the display, `idle` while an idle cap is active, or `off` when ReLimiter is not pacing. |
+| **FG status** | Shown while `Reason` is `fg_unqualified` or `fg_route_blocked`: the live diagnostic reason why frame generation has not qualified or could not be hooked. |
 | **Jitter** | The OSD's Jitter figure with what was measured, for example `Jitter: 0.26 ms (displayed frames, flip gate)`. Shown only once frames have been measured. |
 | **Output** | The output point from the table above. |
 | **Reason** | Why that output was chosen; see the reason table below. |
@@ -217,8 +224,8 @@ Below the status line itself (not under **Details**), `Dynamic frame generation:
 | `present_route` | The game is paced at Present calls (no markers); nothing is held after the source wait. |
 | `architecture` | The GPU wait needs the 64-bit addon. |
 | `api` | The GPU wait needs DX12, for example on DX11 or Vulkan with markers. With frame generation on Vulkan, nothing is held after the source wait. |
-| `fixed_refresh` | The GPU queue wait needs VRR. |
-| `no_native_route` | The GPU wait route has not qualified yet, or the markers come from Streamline PCL rather than native Reflex. |
+| `fixed_refresh` | The GPU waits (`gpu_queue_wait` and `fg_input_wait`) need VRR. |
+| `no_native_route` | The GPU wait route has not qualified yet, the markers come from Streamline PCL rather than native Reflex, or **Reflex Injection** is active. |
 | `no_gpu_queue` | The GPU queue wait is not ready yet. |
 | `fg_unqualified` | Frame generation is presenting on DX12 with native Reflex markers, but its FG input route has not qualified yet; nothing is held. |
 | `fg_dynamic` | The game uses Dynamic frame generation. ReLimiter caps real frames; Dynamic mode, not ReLimiter, spaces the generated frames. |

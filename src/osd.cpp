@@ -5,6 +5,7 @@
 #include "config.h"
 #include "scheduler.h"
 #include "pacing_resolver.h"
+#include "fg_pending_diagnosis.h"
 #include "fg_divisor.h"
 #include "display_state.h"
 #include "unified_pacer.h"
@@ -13,7 +14,10 @@
 #include "correlator.h"
 #include "streamline_hooks.h"
 #include "streamline_gpu_handoff.h"
+#include "streamline_factory_probe.h"
 #include "streamline_proxy_probe.h"
+#include "streamline_queue_hooks.h"
+#include "gpu_present_gate.h"
 #include "wake_guard.h"
 #include "csv_writer.h"
 #include "swapchain_manager.h"
@@ -45,6 +49,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <new>
 
@@ -206,6 +211,65 @@ static const char* PacingRouteLabel() {
 static const PacingTelemetrySnapshot* ReadFreshPacingSnapshot();
 static void FormatPacingSourceWhat(const PacingTelemetrySnapshot& snapshot, char* buf, size_t size);
 
+static FgPendingFacts CollectFgPendingFacts() {
+    FgPendingFacts facts{};
+    facts.gpu_gate_failed = GpuPresent_IsFailed(&facts.gpu_gate_failure);
+    facts.interposer_loaded = IsStreamlinePresent();
+    facts.proxy_installed = StreamlineProxy_IsInstalled();
+    StreamlineFactoryStatus factory{};
+    StreamlineFactoryProbe_ReadStatus(&factory);
+    facts.factory_outcome = factory.outcome;
+    std::memcpy(facts.factory_foreign_owner, factory.foreign_owner, sizeof(facts.factory_foreign_owner));
+    facts.factory_foreign_owner[sizeof(facts.factory_foreign_owner) - 1] = '\0';
+    facts.inner_queue_seen = StreamlineProxy_HasInnerQueue();
+    facts.queue_hooks_ready = StreamlineQueue_IsReady();
+    facts.has_plugin_ranges = StreamlineQueue_HasPluginRanges();
+    facts.route_rejection = Streamline_RouteRejection();
+    facts.dx12_active = SwapMgr_GetActiveAPI() == ActiveAPI::DX12;
+    facts.vrr_active = g_pacing_mode.load(std::memory_order_relaxed) == PacingMode::VRR;
+    facts.nvapi_route_active = EnfDisp_GetActivePath() == EnforcementPath::NvAPIMarkers;
+    facts.pcl_flowing = PCL_MarkersFlowing();
+    facts.reflex_inject_active = ReflexInject_IsActive();
+    facts.context_supported = !RuntimeLifecycle_IsStopping() && facts.dx12_active &&
+        facts.nvapi_route_active && !facts.pcl_flowing && !facts.reflex_inject_active && facts.vrr_active;
+    facts.streamline_compat = g_config.streamline_compat;
+    facts.rtss_markers_active = NvAPI_RtssMarkersActive();
+    facts.fg_present_order = g_config.fg_present_order;
+    facts.fg_separate_presenter_hold = g_config.fg_separate_presenter_hold;
+    StreamlineHandoffPendingDiagnostics handoff{};
+    StreamlineHandoff_ReadPendingDiagnostics(&handoff);
+    facts.handoff_qualified = handoff.qualified;
+    facts.handoff_tracking = handoff.tracking;
+    facts.handoff_faulted = handoff.faulted;
+    facts.awaiting_chain_proof = handoff.awaiting_chain_proof;
+    facts.last_rejection = handoff.last_rejection;
+    facts.marker_seen = handoff.marker_seen;
+    facts.marker_accepted = handoff.marker_accepted;
+    facts.marker_consecutive_failures = handoff.marker_consecutive_failures;
+    facts.marker_last_failure = handoff.marker_last_failure;
+    facts.present_seen = handoff.present_seen;
+    facts.present_accepted = handoff.present_accepted;
+    facts.present_consecutive_failures = handoff.present_consecutive_failures;
+    facts.present_last_failure = handoff.present_last_failure;
+    facts.fence_seen = handoff.fence_seen;
+    facts.fence_accepted = handoff.fence_accepted;
+    facts.fence_consecutive_failures = handoff.fence_consecutive_failures;
+    facts.fence_last_failure = handoff.fence_last_failure;
+    facts.fg_route_seen = handoff.fg_route_seen;
+    facts.fg_route_queue_missing = handoff.fg_route_queue_missing;
+    facts.fg_route_queue_unready = handoff.fg_route_queue_unready;
+    facts.fg_route_fg_unready = handoff.fg_route_fg_unready;
+    facts.fg_route_identity = handoff.fg_route_identity;
+    facts.fg_route_stale_binding = handoff.fg_route_stale_binding;
+    return facts;
+}
+
+static void DrawWrappedColoredLine(const ImVec4& color, const char* prefix, const char* text) {
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(color, "%s%s", prefix, text);
+    ImGui::PopTextWrapPos();
+}
+
 // Resolved pipeline (resolver publication) and the source stage's lead and grid.
 static void DrawPacingPipelineStatus() {
     const PacingPipelineSnapshot pipeline = PacingPipeline_Read();
@@ -213,6 +277,20 @@ static void DrawPacingPipelineStatus() {
     ImGui::TextDisabled("Mode: %s | Output: %s | Reason: %s",
         PacingTimingMode_Text(pipeline.mode), PacingRung_Text(pipeline.rung),
         PacingFallbackReason_Text(pipeline.reason));
+    if (pipeline.rung == PacingRung::SourceOnly && pipeline.reason == PacingFallbackReason::FgUnqualified) {
+        char cause[224];
+        FgPending_FormatCause(CollectFgPendingFacts(), cause, sizeof(cause));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("FG status: %s", cause);
+        ImGui::PopTextWrapPos();
+    } else if (pipeline.reason == PacingFallbackReason::FgRouteBlocked) {
+        char cause[160];
+        if (StreamlineProxy_Unavailable(cause, sizeof(cause))) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("FG status: %s", cause);
+            ImGui::PopTextWrapPos();
+        }
+    }
     // The Jitter the OSD shows, with what was measured; nothing while no source has samples.
     if (const PacingTelemetrySnapshot* pacing = ReadFreshPacingSnapshot()) {
         if (pacing->display_valid && pacing->jitter_samples != 0) {
@@ -311,10 +389,20 @@ static void DrawPacingSummaryLine(const PacingPipelineSnapshot& pipeline, bool h
         return;
     }
     if (const char* capped = PacingFallbackReason_CappedSummary(pipeline.reason)) {
+        if (pipeline.reason == PacingFallbackReason::FgRouteUnsupported && IsNvSmoothMotionActive()) {
+            ImGui::TextColored(gray, "Capped: NVIDIA Smooth Motion paces its own frames (frames are not held)");
+            return;
+        }
         ImGui::TextColored(gray, "%s", capped);
         char cause[160];
-        if (pipeline.reason == PacingFallbackReason::FgRouteBlocked && StreamlineProxy_Unavailable(cause, sizeof(cause)))
-            ImGui::TextColored(gray, "Cause: %s", cause);
+        if (pipeline.reason == PacingFallbackReason::FgRouteBlocked && StreamlineProxy_Unavailable(cause, sizeof(cause))) {
+            DrawWrappedColoredLine(gray, "Cause: ", cause);
+        } else if (pipeline.reason == PacingFallbackReason::FgRouteUnsupported) {
+            if (!g_config.fg_separate_presenter_hold)
+                DrawWrappedColoredLine(gray, "Cause: ", "Developer setting fg_separate_presenter_hold is off");
+            else if (!g_config.fg_present_order)
+                DrawWrappedColoredLine(gray, "Cause: ", "Developer setting fg_present_order is off");
+        }
         return;
     }
     switch (pipeline.reason) {
@@ -327,10 +415,63 @@ static void DrawPacingSummaryLine(const PacingPipelineSnapshot& pipeline, bool h
     case PacingFallbackReason::DriverLimiterUnavailable:
         ImGui::TextColored(gray, "Test mode driver_limiter: the NVIDIA limiter can't apply here (the game runs as it is)");
         return;
-    case PacingFallbackReason::FgUnqualified:
-        // Only the FG input route is ever pending; every other source-only reason is final until the setup changes.
+    case PacingFallbackReason::FixedRefresh:
         if (!holding) {
-            ImGui::TextColored(amber, "Getting ready...");
+            ImGui::TextColored(gray, "Capped: frame generation pacing needs VRR / G-Sync (frames are not held)");
+            HelpTip("Your FPS cap still applies at the source, but holding frame generation on the GPU requires "
+                "a variable-refresh (G-Sync / FreeSync / VRR) display mode.");
+            return;
+        }
+        break;
+    case PacingFallbackReason::Api:
+        if (!holding) {
+            ImGui::TextColored(gray, "Capped: frame generation pacing needs DirectX 12 (frames are not held)");
+            return;
+        }
+        break;
+    case PacingFallbackReason::Architecture:
+        if (!holding) {
+            ImGui::TextColored(gray, "Capped: frame generation pacing needs the 64-bit addon (frames are not held)");
+            return;
+        }
+        break;
+    case PacingFallbackReason::NoNativeRoute:
+        if (!holding) {
+            ImGui::TextColored(gray, "Capped: frame generation pacing needs native NVIDIA Reflex (frames are not held)");
+            if (ReflexInject_IsActive()) {
+                DrawWrappedColoredLine(gray, "Cause: ",
+                    "Turn off Reflex Injection in Advanced settings when using frame generation");
+            } else if (pipeline.route == PacingRoute::PclMarkers || PCL_MarkersFlowing()) {
+                DrawWrappedColoredLine(gray, "Cause: ",
+                    "Game is using Streamline PCL markers instead of native DirectX 12 Reflex");
+            }
+            return;
+        }
+        break;
+    case PacingFallbackReason::FgUnqualified:
+        // Only the FG input route is ever pending; once the startup grace passes (or a permanent
+        // gate/interface fault occurs), show the specific cause instead of staying on "Getting ready...".
+        if (!holding) {
+            const FgPendingFacts facts = CollectFgPendingFacts();
+            const bool immediate = FgPending_IsImmediateFailure(facts);
+            const int64_t since = Scheduler_FgUnqualifiedSinceQpc();
+            const int64_t freq = GetQPCFrequency();
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const bool past_grace = since > 0 && freq > 0 && now.QuadPart >= since &&
+                (now.QuadPart - since) >= freq * kFgPendingGraceSeconds;
+            if (!past_grace && !immediate) {
+                ImGui::TextColored(amber, "Getting ready...");
+                HelpTip("Qualifying the DirectX 12 frame generation handoff. Normally clears within a few "
+                    "seconds; if it cannot qualify, ReLimiter will show the reason here.");
+                return;
+            }
+            char cause[224];
+            FgPending_FormatCause(facts, cause, sizeof(cause));
+            ImGui::TextColored(amber, "Capped: frame generation didn't qualify (frames are not held)");
+            HelpTip("Your FPS cap still applies at the source, but frames are not held on the GPU. "
+                "ReLimiter keeps watching and will switch to Smooth automatically if the cause clears.");
+            DrawWrappedColoredLine(gray, "Cause: ", cause);
             return;
         }
         break;
@@ -360,6 +501,14 @@ static void DrawPacingSummary(reshade::api::effect_runtime* runtime, bool* confi
             "Reflex low latency on although ReLimiter turns it off. The driver then waits on its own after "
             "ReLimiter releases each frame, which holds back the GPU and lowers the frame rate. Set Low "
             "Latency Mode to Off for this game or globally; restart the game if this message stays.");
+    }
+    if (NvAPI_RtssMarkersActive()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "RTSS Reflex markers are active");
+        HelpTip("RivaTuner Statistics Server (RTSSHooks64.dll) is injecting or hooking NVIDIA Reflex "
+            "latency markers. ReLimiter ignores RTSS markers, which can prevent GPU pacing and frame "
+            "generation pacing from qualifying or cause double limiting. In RTSS, disable Reflex "
+            "latency markers and set the framerate limiter away from NVIDIA Reflex (or exclude this "
+            "game), then restart the game.");
     }
     const int overrides = Config_DeveloperOverrides();
     if (overrides > 0) {

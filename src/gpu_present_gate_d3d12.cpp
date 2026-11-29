@@ -124,6 +124,7 @@ SRWLOCK registration=SRWLOCK_INIT;
 std::atomic_flag status_busy=ATOMIC_FLAG_INIT;
 std::atomic<uint32_t> admission{kClosed};
 std::atomic<bool> stopping{true},failed{false};
+std::atomic<const char*> fail_operation{nullptr};
 std::atomic<int64_t> heartbeat{0};
 std::atomic<uint64_t> sequence{1};
 std::atomic<uint64_t> fg_epoch{1};
@@ -270,8 +271,10 @@ bool Enter() noexcept {
 void Leave() noexcept {admission.fetch_sub(1,std::memory_order_release);}
 void Fail(const char* operation,int32_t result) noexcept {
     admission.fetch_or(kClosed,std::memory_order_acq_rel);
-    if(!failed.exchange(true,std::memory_order_acq_rel))
+    if(!failed.exchange(true,std::memory_order_acq_rel)) {
+        fail_operation.store(operation,std::memory_order_release);
         LOG_WARN("GPU Present gate: %s failed (0x%08X); admission closed, outstanding time signals retained",operation,result);
+    }
 }
 void Release(IUnknown* object) noexcept {
     if(object) {__try {object->Release();} __except(EXCEPTION_EXECUTE_HANDLER) {failed=true;}}
@@ -1654,6 +1657,11 @@ GpuPresentFgRouteDiagnostics GpuPresent_FgRouteDiagnostics() noexcept {
     d.identity=fg_route_identity.load(std::memory_order_relaxed);
     d.seen=fg_route_seen.load(std::memory_order_relaxed);
     return d;
+}
+bool GpuPresent_IsFailed(const char** operation) noexcept {
+    const bool is_failed=gpu_present::failed.load(std::memory_order_acquire);
+    if(operation) *operation=is_failed?gpu_present::fail_operation.load(std::memory_order_acquire):nullptr;
+    return is_failed;
 }
 void GpuPresent_FinishFgInput(uint64_t transaction,bool valid) noexcept {
     using namespace gpu_present;

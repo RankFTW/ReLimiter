@@ -9,6 +9,32 @@ struct StreamlineHandoffStatus {
     bool qualified = false, tracking = false;
     const char* last_reason = "none";
 };
+// Lock-free diagnostic summary for explaining why FG input qualification has not completed.
+struct StreamlineHandoffPendingDiagnostics {
+    bool qualified = false;
+    bool tracking = false;
+    bool faulted = false;
+    bool awaiting_chain_proof = false;
+    const char* last_rejection = "none";
+    uint64_t marker_seen = 0;
+    uint64_t marker_accepted = 0;
+    uint64_t marker_consecutive_failures = 0;
+    const char* marker_last_failure = "none";
+    uint64_t present_seen = 0;
+    uint64_t present_accepted = 0;
+    uint64_t present_consecutive_failures = 0;
+    const char* present_last_failure = "none";
+    uint64_t fence_seen = 0;
+    uint64_t fence_accepted = 0;
+    uint64_t fence_consecutive_failures = 0;
+    const char* fence_last_failure = "none";
+    uint64_t fg_route_seen = 0;
+    uint64_t fg_route_queue_missing = 0;
+    uint64_t fg_route_queue_unready = 0;
+    uint64_t fg_route_fg_unready = 0;
+    uint64_t fg_route_identity = 0;
+    uint64_t fg_route_stale_binding = 0;
+};
 #ifdef _WIN64
 #include "gpu_present_gate.h"
 struct ID3D12CommandQueue;
@@ -19,6 +45,7 @@ struct ID3D12Fence;
 // reason must have static storage duration. No callback formatting or I/O.
 void StreamlineHandoff_Invalidate(const char* reason = "explicit_invalidation", uint64_t object = 0) noexcept;
 StreamlineHandoffStatus StreamlineHandoff_ReadStatus() noexcept;
+void StreamlineHandoff_ReadPendingDiagnostics(StreamlineHandoffPendingDiagnostics* out) noexcept;
 bool StreamlineHandoff_IsCurrent(uint64_t epoch) noexcept;
 bool StreamlineHandoff_ClaimsInput() noexcept;
 void StreamlineHandoff_SuppressInput() noexcept;
@@ -99,6 +126,7 @@ void StreamlineHandoff_DownstreamQueues(uint64_t* worker_queue, uint64_t* presen
 #else
 inline void StreamlineHandoff_Invalidate(const char* = "explicit_invalidation", uint64_t = 0) noexcept {}
 inline StreamlineHandoffStatus StreamlineHandoff_ReadStatus() noexcept { return {}; }
+inline void StreamlineHandoff_ReadPendingDiagnostics(StreamlineHandoffPendingDiagnostics* out) noexcept { if (out) *out = {}; }
 inline bool StreamlineHandoff_IsCurrent(uint64_t) noexcept { return false; }
 inline void StreamlineHandoff_RecordMarker(uint64_t, uint32_t, uint32_t, int64_t) noexcept {}
 inline void StreamlineHandoff_RecordInbandFrame(uint32_t, uint64_t) noexcept {}

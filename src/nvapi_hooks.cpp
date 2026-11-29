@@ -896,6 +896,59 @@ static bool SafeReadAsyncFrameMarker(
 // RTSS); the first SetAsyncFrameMarker call logs it to show that both use
 // one frame-ID domain.
 static std::atomic<uint64_t> s_newest_app_marker_frame{0};
+// Last QPC and totals for RTSS-originated NvAPI_D3D_SetLatencyMarker calls on
+// the presenting device (any marker, and PRESENT_START specifically).
+static std::atomic<int64_t> s_rtss_last_marker_qpc{0};
+static std::atomic<int64_t> s_rtss_last_present_start_qpc{0};
+static std::atomic<uint64_t> s_rtss_marker_count{0};
+static std::atomic<uint64_t> s_rtss_present_start_count{0};
+static std::atomic<bool> s_rtss_logged_quiet{false};
+
+static bool RtssTimestampRecent(const std::atomic<int64_t>& stamp) noexcept {
+    const int64_t last = stamp.load(std::memory_order_relaxed);
+    if (last <= 0) return false;
+    const int64_t freq = GetQPCFrequency();
+    if (freq <= 0) return false;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return now.QuadPart >= last && (now.QuadPart - last) <= freq * 5;
+}
+
+bool NvAPI_RtssMarkersActive() noexcept {
+    const bool active = RtssTimestampRecent(s_rtss_last_marker_qpc);
+    if (!active && s_rtss_last_marker_qpc.load(std::memory_order_relaxed) > 0 &&
+        !s_rtss_logged_quiet.exchange(true, std::memory_order_relaxed)) {
+        LOG_INFO("NvAPI: RTSS Reflex markers inactive for >5 s (total=%llu, present_start=%llu)",
+                 static_cast<unsigned long long>(s_rtss_marker_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(s_rtss_present_start_count.load(std::memory_order_relaxed)));
+    }
+    return active;
+}
+
+bool NvAPI_RtssPresentStartActive() noexcept {
+    return RtssTimestampRecent(s_rtss_last_present_start_qpc);
+}
+
+void NvAPI_LogRtssMarkerSummary() noexcept {
+    const uint64_t total = s_rtss_marker_count.exchange(0, std::memory_order_relaxed);
+    const uint64_t present_start = s_rtss_present_start_count.exchange(0, std::memory_order_relaxed);
+    const int64_t last = s_rtss_last_marker_qpc.exchange(0, std::memory_order_relaxed);
+    s_rtss_last_present_start_qpc.store(0, std::memory_order_relaxed);
+    s_rtss_logged_quiet.store(false, std::memory_order_relaxed);
+    if (total == 0) return;
+    double ago_s = 0.0;
+    const int64_t freq = GetQPCFrequency();
+    if (last > 0 && freq > 0) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= last)
+            ago_s = static_cast<double>(now.QuadPart - last) / static_cast<double>(freq);
+    }
+    LOG_INFO("NvAPI: RTSS Reflex markers session summary: total=%llu present_start=%llu last_seen=%.1f s before shutdown",
+             static_cast<unsigned long long>(total),
+             static_cast<unsigned long long>(present_start),
+             ago_s);
+}
 
 // ── Reflex observation (diagnostics only) ──
 // What the game and Streamline ask of Reflex and what the driver answers: the
@@ -1994,8 +2047,27 @@ static NvAPI_Status __cdecl Hook_SetLatencyMarker(IUnknown* dev, NV_LATENCY_MARK
     if (!marker_device.presenting)
         return SafeInvokeLatencyMarker(dev, params);
 
-    const bool from_rtss = CallerIsRTSS(return_address);
-    if (!from_rtss) s_newest_app_marker_frame.store(marker_params.frameID, std::memory_order_relaxed);
+    const bool caller_is_rtss = CallerIsRTSS(return_address);
+    const bool from_rtss = caller_is_rtss || NvApiMarker_HasRtssFrameIdTag(marker_params.frameID);
+    if (from_rtss) {
+        s_rtss_marker_count.fetch_add(1, std::memory_order_relaxed);
+        s_rtss_last_marker_qpc.store(census_entry.QuadPart, std::memory_order_relaxed);
+        if (marker_params.markerType == PRESENT_START) {
+            s_rtss_present_start_count.fetch_add(1, std::memory_order_relaxed);
+            s_rtss_last_present_start_qpc.store(census_entry.QuadPart, std::memory_order_relaxed);
+        }
+        if (s_rtss_logged_quiet.load(std::memory_order_relaxed))
+            s_rtss_logged_quiet.store(false, std::memory_order_relaxed);
+        static std::atomic<bool> s_rtss_marker_warned{ false };
+        if (!s_rtss_marker_warned.exchange(true, std::memory_order_relaxed)) {
+            LOG_WARN("NvAPI: RTSS (%s) is sending or hooking Reflex latency markers "
+                     "(type=%u, frameID=%llu); disable Reflex latency markers in RTSS if pacing does not qualify",
+                     caller_is_rtss ? "RTSSHooks64.dll" : "RTSS frameID tag",
+                     marker_params.markerType, marker_params.frameID);
+        }
+    } else {
+        s_newest_app_marker_frame.store(marker_params.frameID, std::memory_order_relaxed);
+    }
     // Developer key unified_queue_upstream: the game's own SIMULATION_START, SIMULATION_END,
     // RENDERSUBMIT_START and RENDERSUBMIT_END, captured at hook entry above (generation, producer
     // epoch, arrival QPC and the thread's CPU cycles and id: marker_cycles.h), on the thread that

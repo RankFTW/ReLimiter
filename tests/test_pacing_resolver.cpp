@@ -351,9 +351,28 @@ namespace
         CHECK_RESULT(result, Vrr, Marker, FgInputWait, None);
         CHECK_LEAD(result, kDefaultLeadQuantile, 500.0);
 
+        // Fixed refresh cannot qualify or hold fg_input_wait (NativeGate_GetContext requires VRR):
+        // report FixedRefresh immediately instead of staying on FgUnqualified ("Getting ready...").
         PacingRuntimeState runtime = ActiveFg();
         runtime.vrr = false;
-        CHECK_RESULT(Resolve(config, QualifiedDx12(), runtime), Fixed, Marker, FgInputWait, None);
+        result = Resolve(config, QualifiedDx12(), runtime);
+        CHECK_RESULT(result, Fixed, Marker, SourceOnly, FixedRefresh);
+        CHECK(!result.observe_fg_inputs);
+
+        // NVIDIA Smooth Motion has no Streamline handoff: unsupported immediately, no observer demand.
+        runtime = ActiveFg();
+        runtime.fg_smooth_motion = true;
+        result = Resolve(config, QualifiedDx12(), runtime);
+        CHECK_RESULT(result, Vrr, Marker, SourceOnly, FgRouteUnsupported);
+        CHECK(!result.observe_fg_inputs);
+
+        // Reflex Injection or Streamline PCL markers prevent the native DX12 GPU gate context:
+        // report NoNativeRoute immediately, no observer demand.
+        runtime = ActiveFg();
+        runtime.native_context_blocked = true;
+        result = Resolve(config, QualifiedDx12(), runtime);
+        CHECK_RESULT(result, Vrr, Marker, SourceOnly, NoNativeRoute);
+        CHECK(!result.observe_fg_inputs);
 
         PacingCapabilities capabilities = QualifiedDx12();
         // A marker route outside a 64-bit process is no route: pass-through (the Architecture blocker of the FG

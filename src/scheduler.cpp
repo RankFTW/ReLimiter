@@ -18,6 +18,8 @@
 #include "native_present_gate.h"
 #include "streamline_hooks.h"
 #include "streamline_proxy_probe.h"
+#include "pcl_hooks.h"
+#include "reflex_inject.h"
 #include "focus_lock.h"
 #include "blackout.h"
 #include "period_governor.h"
@@ -221,7 +223,15 @@ std::atomic<uint32_t> s_status_release_headroom_samples{0};
 std::atomic<uint32_t> s_status_release_headroom_late{0};
 std::atomic<uint8_t> s_status_source_placement{0};
 std::atomic<uint32_t> s_status_driver_limiter_interval_us{0};
+std::atomic<int64_t> s_fg_unqualified_since_qpc{0};
 }
+
+int64_t Scheduler_FgUnqualifiedSinceQpc() noexcept
+{
+    return s_fg_unqualified_since_qpc.load(std::memory_order_acquire);
+}
+
+static int64_t QpcNow() noexcept;
 
 static void PublishPacingStatus(const SchedulerPacingStatus& status) noexcept
 {
@@ -759,6 +769,14 @@ static PacingPipelineSnapshot ResolvePipeline(
         PacingPipeline_Resolve(config, capabilities, runtime);
     if (PacingPipeline_Publish(resolved)) {
         const PacingPipelineSnapshot published = PacingPipeline_Read();
+        const bool fg_pending = published.reason == PacingFallbackReason::FgUnqualified &&
+            published.rung == PacingRung::SourceOnly;
+        if (fg_pending) {
+            if (s_fg_unqualified_since_qpc.load(std::memory_order_relaxed) == 0)
+                s_fg_unqualified_since_qpc.store(QpcNow(), std::memory_order_release);
+        } else if (s_fg_unqualified_since_qpc.load(std::memory_order_relaxed) != 0) {
+            s_fg_unqualified_since_qpc.store(0, std::memory_order_release);
+        }
         char route_diag[1400];
         NativeGate_DiagnosticsText(route_diag, sizeof(route_diag));
         LOG_INFO("Pacing pipeline %u: mode=%s placement=%s rung=%s reason=%s native_route_diag: %s",
@@ -1874,7 +1892,10 @@ void OnMarker(
     // the native gate and GPU readiness read it.
     NativeGate_ObserveFrameGeneration(fg_divisor_raw, FrameTimeline_CurrentControllerGeneration());
     runtime.fg_presenting = fg_divisor_raw > 1;
-    runtime.fg_dynamic = runtime.fg_presenting && Streamline_RouteRejection() == FgRouteRejection::Dynamic;
+    runtime.fg_smooth_motion = runtime.fg_presenting && IsNvSmoothMotionActive();
+    runtime.native_context_blocked = PCL_MarkersFlowing() || ReflexInject_IsActive();
+    runtime.fg_dynamic = runtime.fg_presenting && !runtime.fg_smooth_motion &&
+        Streamline_RouteRejection() == FgRouteRejection::Dynamic;
 
     const int target_fps = g_user_target_fps.load(std::memory_order_relaxed);
     if (target_fps != s_last_target_fps || fg_divisor_raw != s_last_fg_divisor_raw) {

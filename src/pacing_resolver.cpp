@@ -32,14 +32,19 @@ namespace
     }
 
     // The first failing FG input wait requirement; None when all hold. The
-    // GPU gate keys FG inputs to NvAPI frames on DX12; no executor claims an
-    // FgInputWait plan elsewhere, so only a ready route on DX12 NvAPI markers
-    // can qualify.
-    PacingFallbackReason FgInputBlocker(const PacingCapabilities& capabilities) noexcept
+    // GPU gate keys FG inputs to NvAPI frames on DX12 with VRR (NativeGate_GetContext);
+    // no executor claims an FgInputWait plan elsewhere, so only a ready route on
+    // DX12 VRR native NvAPI markers can qualify.
+    PacingFallbackReason FgInputBlocker(
+        const PacingCapabilities& capabilities,
+        const PacingRuntimeState& runtime) noexcept
     {
         if (!capabilities.x64) return PacingFallbackReason::Architecture;
         if (capabilities.api != PacingApi::DX12) return PacingFallbackReason::Api;
-        if (capabilities.route != PacingRoute::NvApiMarkers) return PacingFallbackReason::NoNativeRoute;
+        if (!runtime.vrr) return PacingFallbackReason::FixedRefresh;
+        if (capabilities.route != PacingRoute::NvApiMarkers || runtime.native_context_blocked)
+            return PacingFallbackReason::NoNativeRoute;
+        if (runtime.fg_smooth_motion) return PacingFallbackReason::FgRouteUnsupported;
         if (capabilities.fg_input_route_ready) return PacingFallbackReason::None;
         // Causes that keep the route from ever qualifying come before the pending reason.
         if (capabilities.fg_route_blocked) return PacingFallbackReason::FgRouteBlocked;
@@ -74,7 +79,7 @@ namespace
         const PacingRuntimeState& runtime) noexcept
     {
         if (runtime.fg_presenting) {
-            const PacingFallbackReason fg_blocker = FgInputBlocker(capabilities);
+            const PacingFallbackReason fg_blocker = FgInputBlocker(capabilities, runtime);
             if (fg_blocker == PacingFallbackReason::None) {
                 return { PacingRung::FgInputWait, PacingFallbackReason::None };
             }
@@ -393,8 +398,9 @@ PacingPipelineSnapshot PacingPipeline_Resolve(
             } else {
                 decision = ResolveRung(capabilities, runtime);
                 // Observer demand follows the actual route, not the wording used to describe it.
+                // Smooth Motion has no Streamline handoff to observe.
                 result.observe_fg_inputs = decision.reason == PacingFallbackReason::FgUnqualified ||
-                    decision.reason == PacingFallbackReason::FgRouteUnsupported;
+                    (decision.reason == PacingFallbackReason::FgRouteUnsupported && !runtime.fg_smooth_motion);
                 if (runtime.fg_presenting && runtime.fg_dynamic && decision.rung == PacingRung::SourceOnly)
                     decision.reason = PacingFallbackReason::FgDynamic;
             }

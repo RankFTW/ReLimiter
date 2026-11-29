@@ -97,6 +97,9 @@ struct GpuPresentStatusSnapshot {
 bool GpuPresent_ReadStatusSnapshot(GpuPresentStatusSnapshot*) noexcept;
 bool GpuPresent_StatusMatches(const GpuPresentStatusSnapshot&,const NativeGateContext&,
     uint64_t observer,uint64_t prediction) noexcept;
+// True once the GPU gate permanently closed admission after a D3D12 failure.
+// Any thread, lock-free.
+bool GpuPresent_IsFailed(const char** operation = nullptr) noexcept;
 
 #ifdef _WIN64
 // Existing diagnostic worker only; caller serializes drains. No capture required.

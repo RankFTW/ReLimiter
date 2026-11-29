@@ -151,6 +151,7 @@ set(ADDON_SOURCES
     src/rung_feasibility.cpp
     src/pacing_resolver.h
     src/pacing_resolver.cpp
+    src/fg_pending_diagnosis.h
     src/frame_plan.h
     src/frame_plan.cpp
     src/source_stage.h

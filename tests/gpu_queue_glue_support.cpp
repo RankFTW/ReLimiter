@@ -587,6 +587,7 @@ MH_STATUS Hooks_FlushBatch() noexcept { return MH_OK; }
 bool Hooks_TargetEnabled(void*) noexcept { return true; }
 
 // The Streamline handoff is not part of the glue under test (streamline_ready stays false): nothing is tracked.
+void StreamlineProxy_MarkUnavailable(const char*) noexcept {}
 void StreamlineHandoff_Invalidate(const char*, uint64_t) noexcept {}
 void StreamlineHandoff_Service(bool) noexcept {}
 StreamlineFenceCall StreamlineHandoff_BeforeFence(ID3D12CommandQueue*, ID3D12Fence*, uint64_t, uint64_t, bool) noexcept { return {}; }

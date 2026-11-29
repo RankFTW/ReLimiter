@@ -188,6 +188,12 @@ void StreamlineProxy_NoteVtableCopy(uint64_t original, uint64_t copy) noexcept {
     copy_count.store(count + 1, std::memory_order_release);
 }
 bool StreamlineProxy_IsProxyClass(uint64_t vptr) noexcept { return streamline_proxy_probe::ExpectedClass(vptr); }
+bool StreamlineProxy_IsInstalled() noexcept {
+    return streamline_proxy_probe::expected_vtable.load(std::memory_order_acquire) != 0;
+}
+bool StreamlineProxy_HasInnerQueue() noexcept {
+    return streamline_proxy_probe::queue_offer_state.load(std::memory_order_acquire) >= 2u;
+}
 void StreamlineProxy_RecordInner(uint64_t swapchain, uint64_t queue, uint64_t) noexcept {
     using namespace streamline_proxy_probe;
     if (!queue || !expected_vtable.load(std::memory_order_acquire)) return;

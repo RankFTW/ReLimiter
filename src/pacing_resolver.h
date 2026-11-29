@@ -359,6 +359,10 @@ struct PacingRuntimeState {
     // driver_limiter resolves to pass-through with reason DriverLimiterUnavailable.
     bool driver_limiter_unavailable = false;
     bool fg_dynamic = false; // Streamline mode 3, not the driver's Dynamic MFG passthrough
+    // NVIDIA Smooth Motion (nvpresent64.dll): driver-level 2x FG with no Streamline handoff.
+    bool fg_smooth_motion = false;
+    // Reflex Injection or Streamline PCL markers prevent the native DX12 GPU gate context from running.
+    bool native_context_blocked = false;
 };
 
 // ── Result ──

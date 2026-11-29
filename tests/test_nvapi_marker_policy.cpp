@@ -103,6 +103,15 @@ void TestInvalidRtssMarkersStayFiltered()
     CHECK(!policy.ShouldProcess(true, RENDER_SUBMIT_START, 100));
     CHECK(!policy.ShouldProcess(true, SIMULATION_START, 0));
     CHECK(policy.RtssSimulationStartCount() == 0);
+
+    // RTSS tags injected Reflex markers with ASCII "RTSS" (0x52545353) in the upper 32 bits.
+    CHECK(NvApiMarker_HasRtssFrameIdTag(0x5254535300000000ULL));
+    CHECK(NvApiMarker_HasRtssFrameIdTag(0x5254535300000310ULL));
+    CHECK(NvApiMarker_HasRtssFrameIdTag(0x52545353FFFFFFFFULL));
+    CHECK(!NvApiMarker_HasRtssFrameIdTag(0ULL));
+    CHECK(!NvApiMarker_HasRtssFrameIdTag(1ULL));
+    CHECK(!NvApiMarker_HasRtssFrameIdTag(0x0000000052545353ULL));
+    CHECK(!NvApiMarker_HasRtssFrameIdTag(0x5254535200000000ULL));
 }
 
 // These tests directly exercise the production publication predicate, not COM

@@ -787,6 +787,7 @@ static bool StopOwnedProducers() {
     // hooks are disabled and before the telemetry worker stops.
     // The queue law's session summary (a line, only with unified_queue_law on), before the probe stops.
     Scheduler_LogQueueLawSummary();
+    NvAPI_LogRtssMarkerSummary();
     // gpu_hold_order: every Wait it enqueued on a render queue is released and its thread ends, before the probe it
     // tells the release of its holds stops. Starts again with the next bind (config publishes its key again).
     auxiliary_workers_stopped = GpuHoldOrder_Shutdown(2000) && auxiliary_workers_stopped;

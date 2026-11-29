@@ -21,6 +21,9 @@ StreamlineQueue_SignalFn StreamlineQueue_NativeSignal() noexcept;
 StreamlineQueue_SignalFn StreamlineQueue_NativeWait() noexcept;
 void StreamlineQueue_BlockFeature() noexcept;
 void StreamlineQueue_Drain(bool final = false) noexcept;
+// Diagnostic state for the OSD (any thread, lock-free).
+bool StreamlineQueue_IsReady() noexcept;
+bool StreamlineQueue_HasPluginRanges() noexcept;
 namespace streamline_queue {
 inline thread_local unsigned depth = 0;
 }
@@ -39,6 +42,8 @@ inline void StreamlineQueue_Offer(const StreamlineComEvidence&) noexcept {}
 inline void StreamlineQueue_SetFeatureModule(void*, void*) noexcept {}
 inline void StreamlineQueue_BlockFeature() noexcept {}
 inline void StreamlineQueue_Drain(bool = false) noexcept {}
+inline bool StreamlineQueue_IsReady() noexcept { return false; }
+inline bool StreamlineQueue_HasPluginRanges() noexcept { return false; }
 struct StreamlineQueueOwnedScope {
     StreamlineQueueOwnedScope() noexcept = default;
     ~StreamlineQueueOwnedScope() = default;

@@ -1,6 +1,12 @@
 #pragma once
 #include <Windows.h>
 
+struct StreamlineFactoryStatus {
+    const char* outcome = "not_started";
+    char foreign_owner[64] = {};
+    bool valid = false;
+};
+
 #ifdef _WIN64
 // D3D12 init_device callback only, outside DllMain. One early attempt per
 // retained module lifetime; creates a temporary factory, not a game swapchain.
@@ -14,8 +20,11 @@ void StreamlineFactoryProbe_TryEarly() noexcept;
 void StreamlineFactoryProbe_TryWorker(HMODULE interposer, bool streamline_ready) noexcept;
 // Existing installer worker; scalar diagnostics only.
 void StreamlineFactoryProbe_Drain(bool final = false) noexcept;
+// Latest factory probe status for the OSD (any thread, nonblocking).
+void StreamlineFactoryProbe_ReadStatus(StreamlineFactoryStatus* out) noexcept;
 #else
 inline void StreamlineFactoryProbe_TryEarly() noexcept {}
 inline void StreamlineFactoryProbe_TryWorker(HMODULE, bool) noexcept {}
 inline void StreamlineFactoryProbe_Drain(bool = false) noexcept {}
+inline void StreamlineFactoryProbe_ReadStatus(StreamlineFactoryStatus* out) noexcept { if (out) *out = {}; }
 #endif

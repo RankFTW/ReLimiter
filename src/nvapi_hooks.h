@@ -163,6 +163,14 @@ inline std::atomic<bool> g_unified_driver_pacing{false};
 // OSD and settings-panel warning.
 inline std::atomic<bool> g_driver_low_latency_override{false};
 
+// True while RTSSHooks64.dll (or RTSS-tagged 0x52545353 frame IDs) called or
+// hooked NvAPI_D3D_SetLatencyMarker on the presenting device within the last
+// 5 seconds (RTSS Reflex latency markers enabled). Any thread, lock-free.
+bool NvAPI_RtssMarkersActive() noexcept;
+bool NvAPI_RtssPresentStartActive() noexcept;
+// Logs the session RTSS marker totals once at shutdown (no-op if none arrived).
+void NvAPI_LogRtssMarkerSummary() noexcept;
+
 // The Sleep-mode tuple: one applied record {publication, owner, low latency off, interval,
 // epoch} under the forward lock, against the desired tuple (UnifiedPacer_SleepModeDesired:
 // the key, Dynamic MFG, the limiter interval and the game's captured parameters). The
