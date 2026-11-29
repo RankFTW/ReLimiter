@@ -121,8 +121,7 @@ FrameEnd Gate::OnFrameEnd(const FramePattern& p, uint64_t bound_fence) noexcept
     if (bound_fence == 0) return out; // nominated only: no reference yet, the next whole frame decides
     if (!active_.exchange(true, std::memory_order_acq_rel)) {
         out.activated = true;
-        out.first_activation = !ever_active_;
-        ever_active_ = true;
+        out.first_activation = !ever_active_.exchange(true, std::memory_order_relaxed);
     }
     return out;
 }
@@ -148,7 +147,7 @@ void Gate::Reset() noexcept
     active_.store(false, std::memory_order_relaxed);
     reason_.store(0, std::memory_order_relaxed);
     candidate_.store(0, std::memory_order_relaxed);
-    ever_active_ = false;
+    ever_active_.store(false, std::memory_order_relaxed);
 }
 
 // ── Slot mapping ──────────────────────────────────────────────────────────────────────────────

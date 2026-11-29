@@ -335,7 +335,6 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
         }
     }
 
-    unsigned wake = 0;
     uint32_t serviced_epoch = s_work_epoch.load(std::memory_order_relaxed) - 1;
     bool was_focused = true;
     OLEDCarePolicy oled_policy(GetTickCount64());
@@ -353,10 +352,6 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
             !oled_policy.WantsWindows() && oled_policy.IdleMinutes() == 0) {
             if (keys) WaitForNextTick(tick_timer);
             else WaitOnAddress(&s_work_epoch, &epoch, sizeof(epoch), INFINITE);
-            continue;
-        }
-        if (keys && (wake++ & 1u) != 0 && serviced_epoch == epoch) {
-            WaitForNextTick(tick_timer);
             continue;
         }
         serviced_epoch = epoch;
@@ -450,7 +445,7 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
             DispatchMessageW(&msg);
         }
 
-        WaitForNextTick(tick_timer, keys ? kHotkeyPollPeriodMs : 2 * kHotkeyPollPeriodMs);
+        WaitForNextTick(tick_timer, kHotkeyPollPeriodMs);
     }
     if (tick_timer) CloseHandle(tick_timer);
 

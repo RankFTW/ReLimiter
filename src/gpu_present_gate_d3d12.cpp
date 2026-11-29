@@ -49,7 +49,7 @@ struct Ticket {
     uint32_t producer=0,controller=0;
     uint64_t source=0,observer=0,prediction=0,native_swapchain=0;
     PacingPlanKey key{}; // exact plan; every stage event of this ticket carries it
-    bool signalled=false;
+    std::atomic<bool> signalled{false};
     int64_t probe_enq_qpc=0; // gpu_queue_probe: QPC at the hold Wait's enqueue (key on only); 0 = none
     bool fg=false;
     int fg_multiplier=0;
@@ -136,6 +136,12 @@ std::atomic<uint64_t> gpu_queue_capability{UINT64_MAX},fg_input_capability{UINT6
 std::atomic<uint64_t> fg_route_queue{0};
 std::atomic<int64_t> fg_route_qpc{0},fg_route_request_qpc{0};
 HANDLE thread=nullptr,work_event=nullptr,timer=nullptr;
+// Dedicated cache line for MWAITX hardware wake on new tickets, retirements, or stop.
+alignas(64) std::atomic<uint64_t> work_seq{0};
+inline bool WakeWorker() noexcept {
+    work_seq.fetch_add(1,std::memory_order_release);
+    return work_event && SetEvent(work_event)!=FALSE;
+}
 int64_t frequency=0;
 int64_t worker_wake_qpc=0; // worker-owned, last return from the OS wait
 int64_t worker_arm_before_qpc=0,worker_arm_after_qpc=0,worker_requested_wake_qpc=0;
@@ -384,7 +390,7 @@ Queue* FindOrRequest(uint64_t native,GpuPresentTrace* trace,uint64_t source=0) n
     __except(EXCEPTION_EXECUTE_HANDLER) {available->state=QueueState::Failed;trace->status=GpuPresentStatus::QueueFailed;return nullptr;}
     available->state.store(QueueState::Requested,std::memory_order_release);
     trace->status=GpuPresentStatus::QueuePending;
-    SetEvent(work_event);return nullptr;
+    WakeWorker();return nullptr;
 }
 // ── Capabilities: the resolver's generation-tagged set ──
 // Any thread; each call publishes for the current controller generation.
@@ -460,19 +466,25 @@ void FinishPostWait(Queue* queue,Ticket* ticket) noexcept {
     // the lead controller keeps u − o only when the GPU was already waiting
     // at the Signal; the PostWait gate record carries both times
     // (CSV gate_pre_wait_qpc, gate_post_wait_qpc).
+    // Both slots are already GPU-complete when FinishPostWait runs, so one
+    // GetClockCalibration call brackets both readbacks.
+    const bool read_pre=ticket->pre_slot && SUCCEEDED(ticket->pre_sample.signal_result);
+    const bool read_post=ticket->post_slot && SUCCEEDED(ticket->post_sample.signal_result);
+    GpuClockCalibration end_cal{};
+    if(read_pre || read_post)GpuReadinessQueue_Calibrate(&queue->post_queue,&end_cal);
     int64_t pre_wait_qpc=0;
     if(ticket->pre_slot) {
         auto& sample=ticket->pre_sample;
         sample.completion_upper_qpc=Qpc();
         sample.status=SUCCEEDED(sample.signal_result)?GpuReadinessStatus::Completed:GpuReadinessStatus::NativeFault;
-        if(SUCCEEDED(sample.signal_result))GpuReadinessQueue_ReadTimestamp(&queue->post_queue,ticket->pre_slot,&sample,frequency);
+        if(read_pre)GpuReadinessQueue_ReadTimestampWithCalibration(&queue->post_queue,ticket->pre_slot,&sample,frequency,end_cal);
         if(sample.timestamp.status==GpuTimestampStatus::Valid)pre_wait_qpc=sample.timestamp.mapped_qpc;
     }
     if(ticket->post_slot) {
         auto& sample=ticket->post_sample;
         sample.completion_upper_qpc=Qpc();
         sample.status=SUCCEEDED(sample.signal_result)?GpuReadinessStatus::Completed:GpuReadinessStatus::NativeFault;
-        if(SUCCEEDED(sample.signal_result))GpuReadinessQueue_ReadTimestamp(&queue->post_queue,ticket->post_slot,&sample,frequency);
+        if(read_post)GpuReadinessQueue_ReadTimestampWithCalibration(&queue->post_queue,ticket->post_slot,&sample,frequency,end_cal);
         const int64_t post_wait_qpc=sample.timestamp.status==GpuTimestampStatus::Valid?sample.timestamp.mapped_qpc:0;
         if(PacingTelemetry_Active()) {
             auto gate=GateRecord(*ticket,PacingGateEvent::PostWait);
@@ -561,9 +573,12 @@ bool Idle() noexcept;
 // fg_late_spacing (on by default), an input that reached its wait after its
 // recorded output (the Signal, or the Late decision) raises that record to
 // its readiness, where it actually passed (cadence_grid.h, output tracker).
-void DrainFgReadback(Queue& queue,int64_t* next,bool before_signal) noexcept {
+void DrainFgReadback(Queue& queue,int64_t* next,bool before_signal,bool* fg_fallback_poll=nullptr) noexcept {
     if(!queue.fg_ready.load(std::memory_order_acquire))return;
+    auto& fgq=queue.fg_queue;
     const bool late_spacing=kPacingFgLateSpacing;
+    bool calibrated=false;
+    GpuClockCalibration end_cal{};
     for(size_t pass=0;pass<kTicketsPerQueue;++pass) {
         FgMeasurement* oldest=nullptr;
         bool preparing=false;
@@ -577,17 +592,25 @@ void DrainFgReadback(Queue& queue,int64_t* next,bool before_signal) noexcept {
         auto& measurement=*oldest;
         const auto now=Qpc();
         if(!before_signal && *next && *next-now<=frequency/500)break;
-        const auto completed=GpuReadinessQueue_Completed(&queue.fg_queue);
+        const auto completed=GpuReadinessQueue_Completed(&fgq);
         if(completed==UINT64_MAX) {Fail("FG device removed",DXGI_ERROR_DEVICE_REMOVED);continue;}
         if(completed<measurement.sample.fence_value) {
-            const auto poll=now+frequency/200;
-            if(!*next || poll<*next)*next=poll;
+            // Poll on the worker's coarse OS wait (5 ms) instead of injecting
+            // now + 5 ms into `next` (which tricked Worker into high-resolution
+            // timer wakes and HWSpinUntilOr) and without per-frame KMD fence
+            // event registration. Held frames already drain readback on their
+            // existing Enqueue/Signal wakes and in FloorAfterLatePass.
+            if(!before_signal && fg_fallback_poll)*fg_fallback_poll=true;
             break;
         }
         auto& sample=measurement.sample;
         sample.completion_upper_qpc=now;
         sample.status=measurement.valid?GpuReadinessStatus::Completed:GpuReadinessStatus::InvalidScope;
-        GpuReadinessQueue_ReadTimestamp(&queue.fg_queue,measurement.slot,&sample,frequency);
+        if(!calibrated) {
+            GpuReadinessQueue_Calibrate(&fgq,&end_cal);
+            calibrated=true;
+        }
+        GpuReadinessQueue_ReadTimestampWithCalibration(&fgq,measurement.slot,&sample,frequency,end_cal);
         const bool valid=sample.status==GpuReadinessStatus::Completed && sample.timestamp.status==GpuTimestampStatus::Valid;
         if(PacingTelemetry_Active()) PacingTelemetry_PushReady(PrefixReadyRecord(measurement,valid));
         // GpuReady r of an FG input: its pre-hold prefix, only when the
@@ -598,7 +621,7 @@ void DrainFgReadback(Queue& queue,int64_t* next,bool before_signal) noexcept {
             if(late_spacing)g_cadence_output_tracker.RecordLater(measurement.key.controller_generation,measurement.grid_index,sample.timestamp.mapped_qpc);
         }
         measurement.slot->ownership.store(GpuTimestampOwnership::Retired,std::memory_order_release);
-        GpuReadinessQueue_Reclaim(&queue.fg_queue,completed);
+        GpuReadinessQueue_Reclaim(&fgq,completed);
         measurement.slot=nullptr;
         measurement.state.store(TicketState::Free,std::memory_order_release);
     }
@@ -638,14 +661,15 @@ bool FloorAfterLatePass(Queue& queue,Ticket& ticket,int64_t* next) noexcept {
     DrainFgReadback(queue,next,true);
     CadenceGridSnapshot snapshot;
     int64_t target=0;
+    bool floored=false;
     const bool key=PacingPipeline_Unified();
     if(!g_cadence_grid_publication.Read(&snapshot) ||
-        !CadenceGrid_ResolveOutputTarget(snapshot,generation,index,g_cadence_output_tracker,&target,nullptr,
+        !CadenceGrid_ResolveOutputTarget(snapshot,generation,index,g_cadence_output_tracker,&target,&floored,
             ticket.fg_divisor,key,key?ticket.hold_advance_us:0.0,FgFloorOptions()))return false;
-    if(ticket.lead_limit_qpc>0 && target>ticket.lead_limit_qpc) {
+    if(floored && ticket.lead_limit_qpc>0 && target>ticket.lead_limit_qpc) {
         int64_t nominal=0;
         CadenceGrid_TargetOf(snapshot,generation,index,&nominal);
-        target=(std::max)(ticket.lead_limit_qpc,nominal);
+        target=(std::min)(target,(std::max)(ticket.lead_limit_qpc,nominal));
     }
     if(target<=ticket.trace.target_qpc)return true;
     const double interval_us=ticket.trace.interval_qpc>0
@@ -683,7 +707,8 @@ void CheckRenderThread(Ticket& ticket,int64_t now) noexcept {
     ticket.trace.target_qpc=now;
     g_cadence_output_tracker.Record(ticket.key.controller_generation,ticket.trace.grid_index,now);
 }
-int64_t Service() noexcept {
+int64_t Service(bool* fg_fallback_poll=nullptr) noexcept {
+    if(fg_fallback_poll)*fg_fallback_poll=false;
     int64_t next=0;
     for(auto& queue:queues) {
         if(queue.state.load(std::memory_order_acquire)==QueueState::Requested && !queue.retired.load(std::memory_order_acquire) && !stopping.load()) {
@@ -736,12 +761,12 @@ int64_t Service() noexcept {
                         static std::atomic<bool> signal_marked{false};
                         if(!signal_marked.load(std::memory_order_relaxed)) {signal_marked.store(true,std::memory_order_relaxed);Breadcrumb_Mark(StartupStage::FirstGateSignal);}
                     }
-                    ticket.signalled=SUCCEEDED(ticket.trace.signal_result);
+                    ticket.signalled.store(SUCCEEDED(ticket.trace.signal_result),std::memory_order_seq_cst);
                     // A failed Signal keeps the obligation (retried every ms) unless the device was removed: the
                     // runtime has released every GPU wait then, and retrying would only spin the worker and run the
                     // stop into its timeout.
-                    if(!ticket.signalled && DeviceRemoved(ticket.time)) {
-                        ticket.signalled=true;
+                    if(!ticket.signalled.load(std::memory_order_relaxed) && DeviceRemoved(ticket.time)) {
+                        ticket.signalled.store(true,std::memory_order_seq_cst);
                         Fail("device removed",DXGI_ERROR_DEVICE_REMOVED);
                     }
                     // gpu_queue_probe (key off: one load and a branch): the release of the hold's Wait.
@@ -768,7 +793,7 @@ int64_t Service() noexcept {
                     if(!next || due<next)next=due;
                     continue; // even failed signals retain service obligation
                 }
-                if(state!=TicketState::Submitted)continue;
+                if(ticket.state.load(std::memory_order_seq_cst)!=TicketState::Submitted)continue;
                 if(FAILED(ticket.trace.wait_result) || FAILED(ticket.trace.retire_result))ticket.trace.status=GpuPresentStatus::Failed;
                 // Once per signalled time fence, with its final status.
                 if(PacingTelemetry_Active()) PacingTelemetry_PushGate(GateRecord(ticket,PacingGateEvent::Signalled));
@@ -800,7 +825,7 @@ int64_t Service() noexcept {
         ticket.state.store(TicketState::Free,std::memory_order_release);
     }
     // All due time-fence obligations above take priority over FG readback.
-    for(auto& queue:queues)DrainFgReadback(queue,&next,false);
+    for(auto& queue:queues)DrainFgReadback(queue,&next,false,fg_fallback_poll);
     ReclaimRetiredQueues();
     gpu_present_shared::outstanding.store(!Idle(),std::memory_order_release);
     heartbeat.store(Qpc(),std::memory_order_release);
@@ -918,6 +943,7 @@ DWORD WINAPI Worker(void*) noexcept {
     worker_wake_qpc=worker_arm_before_qpc=worker_arm_after_qpc=worker_requested_wake_qpc=0;
     worker_wait_result=UINT32_MAX;
     AdaptiveWakeGuard wake_guard; // private: never share scheduler history/timer
+    int64_t cached_wake_margin=static_cast<int64_t>(std::clamp(wake_guard.Get(),800.0,2000.0)*frequency/1e6);
     worker_flags=high_resolution_timer?1u:0u;
     LOG_INFO("GPU Present gate worker policy4: MMCSS HIGH request while an H3 rung is resolved or obligations exist, unchanged private adaptive guard and bounded HWSpin, high-resolution timer=%u",
         high_resolution_timer?1u:0u);
@@ -925,18 +951,25 @@ DWORD WINAPI Worker(void*) noexcept {
         // Follow H3 demand on this thread. Evaluated before the stop check,
         // so every worker lifetime applies the policy at least once.
         scheduling.SetDemand(gpu_present_shared::H3Demand());
-        const auto next=Service();
+        const uint64_t seen_seq=work_seq.load(std::memory_order_acquire);
+        bool fg_fallback_poll=false;
+        const auto next=Service(&fg_fallback_poll);
         if(stopping.load(std::memory_order_acquire) && Discharged())break;
         const auto now=Qpc();
         // Existing p99+150us guard policy, capped at 2ms of worker fine wait.
-        // Short chunks return to Service so new tickets/cancellation can drain.
-        const auto wake_margin=static_cast<int64_t>(std::clamp(wake_guard.Get(),800.0,2000.0)*frequency/1e6);
-        if(next && next-now<=wake_margin) {
-            if(next>now)HWSpin((std::min)(next,now+(std::max)(int64_t{1},frequency/20000)));
-            continue; // already due: service again, never sleep on an expired deadline
+        // HWSpinUntilOr stays in C1 (MWAITX) up to 100 us ahead of `next` (so
+        // FloorAfterLatePass runs ahead of the Signal, never behind it) and then
+        // up to `next`, waking in hardware whenever WakeWorker() advances work_seq.
+        if(next && next-now<=cached_wake_margin) {
+            if(next>now) {
+                const int64_t pre_floor=next-frequency/10000;
+                const int64_t spin_target=pre_floor>now?pre_floor:next;
+                HWSpinUntilOr(spin_target,&work_seq,seen_seq);
+            }
+            continue; // already due or woken: service again, never sleep on an expired deadline
         }
         if(next) {
-            worker_requested_wake_qpc=next-wake_margin;
+            worker_requested_wake_qpc=next-cached_wake_margin;
             worker_arm_before_qpc=Qpc();
             LARGE_INTEGER due;due.QuadPart=-(std::max)(int64_t{1},(worker_requested_wake_qpc-worker_arm_before_qpc)*10000000/frequency);
             const bool armed=SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)!=FALSE;
@@ -948,13 +981,17 @@ DWORD WINAPI Worker(void*) noexcept {
             worker_arm_before_qpc=worker_arm_after_qpc=worker_requested_wake_qpc=0;
             worker_flags&=3u;
         }
-        HANDLE events[]{work_event,timer};
+        HANDLE events[2]{work_event,timer};
         const bool idle_off=!next && !gpu_present_shared::H3Demand() && Idle();
-        const auto result=WaitForMultipleObjects(2,events,FALSE,WorkerWaitMs(stopping.load(),idle_off));
+        DWORD wait_ms=WorkerWaitMs(stopping.load(),idle_off);
+        if(fg_fallback_poll && wait_ms>5)wait_ms=5;
+        const auto result=WaitForMultipleObjects(2,events,FALSE,wait_ms);
         worker_wake_qpc=Qpc();
         worker_wait_result=result;
-        if(result==WAIT_OBJECT_0+1 && (worker_flags&4u))
+        if(result==WAIT_OBJECT_0+1 && (worker_flags&4u)) {
             wake_guard.RecordWake(worker_requested_wake_qpc,worker_wake_qpc);
+            cached_wake_margin=static_cast<int64_t>(std::clamp(wake_guard.Get(),800.0,2000.0)*frequency/1e6);
+        }
         if(result==WAIT_FAILED) {failed=true;admission.fetch_or(kClosed);stopping=true;}
     }
     return 0;
@@ -1026,7 +1063,7 @@ bool Enqueue(const EnqueueRequest& request,GpuPresentTrace* trace) noexcept {
         queue->admission.clear(std::memory_order_release);
         // An idle worker may be in its bounded idle wait. Wake it while this
         // admission still pins work_event, so the next admission sees a fresh heartbeat.
-        if(trace->status==GpuPresentStatus::WorkerStale)SetEvent(work_event);
+        if(trace->status==GpuPresentStatus::WorkerStale)WakeWorker();
         Leave();return false;
     }
     trace->queue=native;trace->swapchain=span->key.swapchain_generation;
@@ -1087,7 +1124,7 @@ bool Enqueue(const EnqueueRequest& request,GpuPresentTrace* trace) noexcept {
     if(g_gpu_queue_probe.load(std::memory_order_relaxed))ticket.probe_enq_qpc=Qpc();
     ticket.state.store(TicketState::Armed,std::memory_order_release);
     gpu_present_shared::outstanding.store(true,std::memory_order_release);
-    const bool woke=SetEvent(work_event)!=FALSE;
+    const bool woke=WakeWorker();
     trace->enqueue_before_qpc=Qpc();
     if(ticket.pre_slot) {
         prepare_sample(&ticket.pre_sample,trace->ticket*2);
@@ -1129,8 +1166,12 @@ bool Enqueue(const EnqueueRequest& request,GpuPresentTrace* trace) noexcept {
     ticket.trace.enqueue_before_qpc=trace->enqueue_before_qpc;ticket.trace.enqueue_after_qpc=trace->enqueue_after_qpc;
     ticket.trace.wait_result=trace->wait_result;ticket.trace.retire_result=trace->retire_result;
     if(trace->status==GpuPresentStatus::Failed)Fail("queue Wait/retirement",FAILED(trace->wait_result)?trace->wait_result:trace->retire_result);
-    ticket.state.store(TicketState::Submitted,std::memory_order_release);
-    queue->admission.clear(std::memory_order_release);Leave();SetEvent(work_event);
+    ticket.state.store(TicketState::Submitted,std::memory_order_seq_cst);
+    // Worker was already woken at Armed; only wake again if Worker already signalled
+    // the ticket (and skipped retirement while it was Armed) or enqueue failed.
+    const bool needs_retire_wake=ticket.signalled.load(std::memory_order_seq_cst) || trace->status==GpuPresentStatus::Failed;
+    queue->admission.clear(std::memory_order_release);Leave();
+    if(needs_retire_wake)WakeWorker();
     return true; // obligation committed: never stack the native CPU hold
 }
 // ── Executor contract ──
@@ -1173,7 +1214,8 @@ OutputDecision Decide(const PacingFramePlan& plan,int64_t now,bool displayed_sla
     // state, the start term tightening), and a hold that ends past the limit ends in the next frame's heavy GPU work or
     // makes the game late for the frame after next. Never below the nominal target.
     const auto limit=LeadLimitQpc(plan);
-    if(floored && limit>0 && decision.target>limit)decision.target=(std::max)(limit,decision.grid_target);
+    if(floored && limit>0 && decision.target>limit)
+        decision.target=(std::min)(decision.target,(std::max)(limit,decision.grid_target));
     if(now>=decision.target) {decision.status=PacingPlanStatus::Late;decision.gate=GpuPresentStatus::Late;return decision;}
     if(decision.target-now>GpuPresent_HorizonTicks(plan.interval_us,frequency)) {
         decision.status=PacingPlanStatus::Undeliverable;decision.gate=GpuPresentStatus::Budget;return decision;
@@ -1245,7 +1287,7 @@ void ObserveFgRoute(uint64_t native,const GpuPresentFgInput& input,int64_t now) 
             const auto requested=fg_route_request_qpc.load(std::memory_order_relaxed);
             if(!queue.fg_queue.queue && (!requested || now<requested || now-requested>=frequency)) {
                 fg_route_request_qpc.store(now,std::memory_order_relaxed);
-                queue.fg_requested.store(true,std::memory_order_release);SetEvent(work_event);
+                queue.fg_requested.store(true,std::memory_order_release);WakeWorker();
             }
             break;
         }
@@ -1255,7 +1297,7 @@ void ObserveFgRoute(uint64_t native,const GpuPresentFgInput& input,int64_t now) 
             fg_route_seen.fetch_add(1,std::memory_order_relaxed);
         } else {
             fg_route_identity.fetch_add(1,std::memory_order_relaxed);
-            if(!queue.fg_refresh.exchange(true,std::memory_order_acq_rel))SetEvent(work_event);
+            if(!queue.fg_refresh.exchange(true,std::memory_order_acq_rel))WakeWorker();
         }
         break;
     }
@@ -1305,7 +1347,7 @@ void GpuPresent_OnFgBindingRetired(uint64_t native_queue) noexcept {
         if(queue.identity.load(std::memory_order_acquire)==native_queue && !queue.retired.load(std::memory_order_acquire))
             queue.fg_refresh.store(true,std::memory_order_release);
     ReleaseSRWLockShared(&registration);
-    if(work_event)SetEvent(work_event);
+    WakeWorker();
 }
 
 void GpuPresent_OnQueueDestroy(uint64_t native_queue) noexcept {
@@ -1319,7 +1361,7 @@ void GpuPresent_OnQueueDestroy(uint64_t native_queue) noexcept {
     ReleaseSRWLockShared(&registration);
     // Retirement can race with an already committed Wait. The worker remains
     // its sole releaser; neither this callback nor admission frees its fences.
-    if(work_event)SetEvent(work_event);
+    WakeWorker();
     PublishGpuQueueCapability();
     PublishFgInputCapability();
 }
@@ -1349,7 +1391,7 @@ bool GpuPresent_Stop() noexcept {
     PublishGpuQueueCapability(); // stopping: GpuQueue and FgInputRoute unavailable
     PublishFgInputCapability();
     if(!thread)return !failed.load();
-    SetEvent(work_event);
+    WakeWorker();
     // On timeout retain the live releaser and all resources. It must continue
     // discharging a producer paused inside a native queue call.
     if(WaitForSingleObject(thread,5000)!=WAIT_OBJECT_0)return false;
@@ -1528,7 +1570,7 @@ bool GpuPresent_BeginFgInput(uint64_t native,const GpuPresentFgInput& input) noe
     if(!queue) {Leave();return undeliverable(trace.status);}
     const auto release=[&] {queue->pins.fetch_sub(1,std::memory_order_release);Leave();};
     if(!queue->fg_ready.load(std::memory_order_acquire) && !queue->fg_queue.queue) {
-        queue->fg_requested.store(true,std::memory_order_release);SetEvent(work_event);
+        queue->fg_requested.store(true,std::memory_order_release);WakeWorker();
     }
     if(!queue->fg_ready.load(std::memory_order_acquire) || queue->fg_native!=input.native || queue->fg_swapchain!=input.swapchain ||
         queue->retired.load(std::memory_order_acquire) || queue->fg_queue.faulted.load() ||
@@ -1597,7 +1639,6 @@ bool GpuPresent_BeginFgInput(uint64_t native,const GpuPresentFgInput& input) noe
     trace.plan_status=static_cast<uint8_t>(outcome);
     RecordOutcome(plan,PacingRung::FgInputWait,outcome,trace.target_qpc,Qpc());
     PublishStatus(trace,context,input.native,true,input.binding);
-    if(work_event)SetEvent(work_event);
     return true;
 }
 
@@ -1634,5 +1675,5 @@ void GpuPresent_FinishFgInput(uint64_t transaction,bool valid) noexcept {
     measurement->state.store(TicketState::Submitted,std::memory_order_release);
     queue->pins.fetch_sub(1,std::memory_order_release);
     fg_pending_queue=nullptr;fg_pending_measurement=nullptr;fg_pending_transaction=0;
-    if(work_event)SetEvent(work_event);
+    WakeWorker();
 }

@@ -8,6 +8,7 @@
 #include "gpu_hold_order.h"
 #include "gpu_queue_probe.h"
 #include "runtime_lifecycle.h"
+#include "hw_spin.h"
 #include "pacing_telemetry.h"
 #include "frame_timeline.h"
 #include "logger.h"
@@ -440,8 +441,12 @@ std::atomic<uint64_t> gate_unstamped{0};       // gates whose readiness stamp co
 std::atomic<uint64_t> gate_release_marker{0}, gate_work_marker{0};
 std::atomic<uint64_t> gate_handed{0}, gate_hand_us{0}, gate_kept{0};
 std::atomic<unsigned> gate_pair_lines{0};
+std::atomic<const void*> gate_verified_queue{nullptr};
+std::atomic<uint32_t> gate_verified_epoch{0};
 // Exclusive lock held: every gate Wait is let go, then the fences are released.
 void GateDropLocked() noexcept {
+    gate_verified_queue.store(nullptr, relaxed);
+    gate_verified_epoch.store(0, relaxed);
     if (gate) {
         // As the ordering's fence at a drop; a Signal that failed on a device that is not removed is counted.
         if (FAILED(CpuSignal(gate, gate_issued.load(relaxed))) && Completed(gate) != UINT64_MAX)
@@ -499,12 +504,16 @@ uint64_t GateFrameOf(uint64_t value) noexcept {
     const uint64_t frame = cycle_frame[slot].load(relaxed);
     return cycle_marker[slot].load(std::memory_order_acquire) == value ? frame : 0;
 }
+// Dedicated cache line for MWAITX hardware wake in GateSleepLater when GateNoteDone
+// publishes the next frame's generation completion or the clock stops.
+alignas(64) std::atomic<uint64_t> gate_done_seq{0};
 // The unit's thread, at its wake for a marker: frame generation has completed for the frame of marker `value`.
 void GateNoteDone(uint64_t value, int64_t qpc) noexcept {
     const unsigned slot = static_cast<unsigned>(value % kCycleRing);
     done_marker[slot].store(0, relaxed);
     done_qpc[slot].store(qpc, relaxed);
     done_marker[slot].store(value, std::memory_order_release);
+    gate_done_seq.fetch_add(1, std::memory_order_release);
 }
 int64_t GateDoneOf(uint64_t value) noexcept {
     const unsigned slot = static_cast<unsigned>(value % kCycleRing);
@@ -1482,12 +1491,12 @@ int AheadStamped(uint64_t value, int64_t* done) noexcept {
     }
 }
 // The calling thread sleeps until `target` (QPC), never past `limit`: a high-resolution timer to 0.4 ms before it, the
-// rest on the clock.
+// rest via hardware spin (MWAITX/TPAUSE C-state naps down to the final approach).
 void AheadSleepUntil(int64_t target, int64_t limit) noexcept {
     if (target > limit) target = limit;
     for (;;) {
         const int64_t left = target - Qpc();
-        if (left <= 0) return;
+        if (left <= 0 || RuntimeLifecycle_IsStopping()) return;
         const int64_t us = left * 1'000'000 / frequency;
         if (us > 600) {
             const HANDLE timer = ahead_timer.Get();
@@ -1497,7 +1506,8 @@ void AheadSleepUntil(int64_t target, int64_t limit) noexcept {
             SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
             WaitForSingleObject(timer, 100);
         } else {
-            YieldProcessor();
+            HWSpin(target);
+            return;
         }
     }
 }
@@ -1548,12 +1558,22 @@ bool GateEnqueue(ID3D12CommandQueue* queue, const GateArm& arm) noexcept {
     const StreamlineQueue_SignalFn native_wait = StreamlineQueue_NativeWait();
     const StreamlineQueue_SignalFn native_signal = StreamlineQueue_NativeSignal();
     if (!queue || !native_wait) { gate_refused[2].fetch_add(1, relaxed); return false; }
-    const void* const device = DeviceOf(queue);
+    const uint32_t cur_epoch = gate_epoch.load(std::memory_order_acquire);
+    const bool device_cached = cur_epoch != 0 &&
+        gate_verified_epoch.load(std::memory_order_acquire) == cur_epoch &&
+        gate_verified_queue.load(relaxed) == static_cast<const void*>(queue);
+    const void* const device = device_cached ? nullptr : DeviceOf(queue);
     bool done = false;
     AcquireSRWLockShared(&lock);
     const uint32_t tail = gate_tail.load(relaxed);
-    if (gate && static_cast<void*>(queue) != bound && device && device == bound_device &&
+    const uint32_t locked_epoch = gate_epoch.load(relaxed);
+    const bool device_ok = (device_cached && locked_epoch == cur_epoch) || (device && device == bound_device);
+    if (gate && static_cast<void*>(queue) != bound && device_ok &&
         tail - gate_head.load(std::memory_order_acquire) < kGateRing) {
+        if (!device_cached && locked_epoch != 0) {
+            gate_verified_queue.store(static_cast<const void*>(queue), relaxed);
+            gate_verified_epoch.store(locked_epoch, std::memory_order_release);
+        }
         GateEntry entry;
         entry.value = gate_issued.load(relaxed) + 1;
         entry.stamped = gate_ready && native_signal &&
@@ -1639,11 +1659,12 @@ int64_t GateWaitReady(HANDLE timer, HANDLE event, uint32_t epoch, uint64_t value
         if (!live) return 0;
         if (completed >= value) return now;
         if (!wait) return 0;
-        // The timer to 0.4 ms before the deadline, the rest on the clock (as AheadSleepUntil).
+        // The timer to 0.4 ms before the deadline, the rest in ~40 us hardware naps
+        // so TIME_CRITICAL GateClock does not hot-spin the shared SRWLock.
         int64_t until = deadline - frequency / 2500;
         if (!registered && until > now + frequency / 5000) until = now + frequency / 5000;
         if (until > now) WaitUntil(timer, event, nullptr, now, until);
-        else YieldProcessor();
+        else HWSpin((std::min)(deadline, now + (std::max)(int64_t{1}, frequency / 25000)));
     }
 }
 // The clock thread's newest decisions, for the lines it writes when a flip came under 4 ms behind the one before.
@@ -1721,6 +1742,7 @@ int64_t GateSleepLater(HANDLE timer, const FgFlipGateRule& rule, uint64_t next, 
     for (;;) {
         // A capture's watch of the flip's own work: at every wake from the timer, and one pass in 32 on the clock.
         if (watch && (passes++ & 31) == 0) watch->Look();
+        const uint64_t seen_done = gate_done_seq.load(std::memory_order_acquire);
         const int64_t now = Qpc();
         if (!looked) {
             if (const int64_t done = GateDoneOf(next); done != 0) {
@@ -1741,8 +1763,14 @@ int64_t GateSleepLater(HANDLE timer, const FgFlipGateRule& rule, uint64_t next, 
         if (left * 1'000'000 / frequency > 600 && timer && event) {
             WaitUntil(timer, event, watch ? watch->Waited() : nullptr, now, target - frequency / 2500);
             passes = 0;
+        } else if (!watch) {
+            if (looked) {
+                HWSpin(target);
+                return target;
+            }
+            HWSpinUntilOr(target, &gate_done_seq, seen_done);
         } else {
-            YieldProcessor();
+            HWSpin((std::min)(target, now + (std::max)(int64_t{1}, frequency / 25000)));
         }
     }
 }
@@ -2474,6 +2502,9 @@ void FgPresentOrder_OnQueueDestroy(void* native_queue) noexcept {
     if (learned_queue.compare_exchange_strong(expected, nullptr, relaxed)) learned_fence.store(nullptr, relaxed);
     expected = native_queue;
     failed_queue.compare_exchange_strong(expected, nullptr, relaxed);
+    const void* verified = native_queue;
+    if (gate_verified_queue.compare_exchange_strong(verified, nullptr, relaxed))
+        gate_verified_epoch.store(0, std::memory_order_release);
     AcquireSRWLockExclusive(&lock);
     const bool dropped = bound == native_queue;
     if (dropped) {
@@ -2506,6 +2537,7 @@ bool FgPresentOrder_Shutdown(unsigned long timeout_ms) noexcept {
     AcquireSRWLockExclusive(&gate_thread_lock);
     if (gate_thread) {
         gate_stop.store(true, relaxed);
+        gate_done_seq.fetch_add(1, std::memory_order_release);
         if (const HANDLE event = gate_event.load(relaxed)) SetEvent(event);
         clock_stopped = WaitForSingleObject(gate_thread, timeout_ms) == WAIT_OBJECT_0;
         if (clock_stopped) {

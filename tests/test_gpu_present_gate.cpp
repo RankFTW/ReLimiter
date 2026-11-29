@@ -195,8 +195,6 @@ BOOL FakeQpc(LARGE_INTEGER* value) {value->QuadPart=fake_clock;return TRUE;}
 
 bool RuntimeLifecycle_IsStopping() noexcept {return false;}
 std::atomic<int> g_fg_multiplier{1};
-StreamlineQueueOwnedScope::StreamlineQueueOwnedScope() noexcept {}
-StreamlineQueueOwnedScope::~StreamlineQueueOwnedScope() {}
 // gpu_queue_probe (the D3D12 side is not linked here; the key stays off in these tests).
 void GpuQueueProbe_OnGateEnqueue(void*) noexcept {}
 void GpuQueueProbe_OnFgInputBoundary(void*,uint64_t,const PacingFrameKey&) noexcept {}
@@ -204,6 +202,7 @@ void GpuQueueProbe_OnHoldRelease(void*,const void*,uint64_t,int64_t,int64_t,cons
 void GpuQueueProbe_OnHoldAnnounce(void*,const void*,uint64_t,int64_t,uint64_t) noexcept {}
 IUnknown* SwapMgr_AcquirePresentingDevice() noexcept {return nullptr;}
 void HWSpin(int64_t target) {fake_clock=(std::max)(fake_clock,target);}
+void HWSpinUntilOr(int64_t target, const std::atomic<uint64_t>*, uint64_t) {HWSpin(target);}
 std::atomic<double> g_effective_interval_us{11111},g_last_gate_sleep_us{0};
 void Log_Write(LogLevel,const char*,...) {}
 // Pacing telemetry sinks: Signalled records are the worker's per-ticket output.
@@ -243,7 +242,8 @@ uint64_t GpuReadinessCall::NativeQueue() const noexcept {return native_readiness
 
 class Fence final:public ID3D12Fence {
 public:
-    ULONG refs=2;uint64_t value=0;bool fail=false;unsigned signals=0;
+    ULONG refs=2;uint64_t value=0;bool fail=false,allow_event=false,fail_event=false;unsigned signals=0,event_arms=0;
+    uint64_t armed_value=0;HANDLE armed_event=nullptr;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**) override{return E_NOINTERFACE;}
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{return --refs;}
@@ -253,9 +253,18 @@ public:
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override{return S_OK;}
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID,void**) override{return E_NOTIMPL;}
     UINT64 STDMETHODCALLTYPE GetCompletedValue() override{return value;}
-    HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64,HANDLE) override{CHECK(false);return E_FAIL;}
+    HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 target,HANDLE event) override{
+        CHECK(allow_event);
+        if(!allow_event || fail_event || !event)return E_FAIL;
+        ++event_arms;
+        if(value>=target) {SetEvent(event);return S_OK;}
+        armed_value=target;armed_event=event;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE Signal(UINT64 target) override{
-        ++signals;if(fail)return E_FAIL;CHECK(target>=value);value=target;return S_OK;
+        ++signals;if(fail)return E_FAIL;CHECK(target>=value);value=target;
+        if(armed_event && value>=armed_value) {SetEvent(armed_event);armed_event=nullptr;armed_value=0;}
+        return S_OK;
     }
 };
 class FakeQueue final:public ID3D12CommandQueue {
@@ -1223,6 +1232,91 @@ void TestOrderPassed() {
     ExpectStage(11,11,PacingStageEventKind::OrderPassed,fake_clock+3);
     ExpectNoStage();
 }
+// Coarse-poll FG prefix readback: incomplete FG measurements request the worker's
+// coarse OS wait (`fg_fallback_poll`) without injecting a synthetic 5 ms time-fence
+// deadline into `next` (avoiding high-res timer/HWSpin wakes) and without calling
+// per-frame SetEventOnCompletion on the FG readiness fence.
+void TestFgReadbackCoarsePoll() {
+    using namespace gpu_present;
+    frequency=1000000;fake_clock=500000;stopping=false;failed=false;admission=0;heartbeat=fake_clock;
+    FakeQueue driver;Fence prefix;prefix.allow_event=true;
+    uint64_t mapped_ts[kGpuTimestampCapacity]{};
+    auto& queue=queues[0];
+    queue.state=QueueState::Ready;queue.identity=reinterpret_cast<uint64_t>(&driver);queue.native=&driver;
+    queue.fg_ready=true;
+    queue.fg_queue.queue=&driver;queue.fg_queue.fence=&prefix;queue.fg_queue.mapped=mapped_ts;
+    queue.fg_queue.completion_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    CHECK(queue.fg_queue.completion_event!=nullptr);
+    queue.fg_queue.armed_value=0;queue.fg_queue.notification_failed=false;
+    auto& slot=queue.fg_queue.timestamps[0];
+    slot.ownership=GpuTimestampOwnership::CpuOwned;slot.retire_value=1;
+    auto& m=queue.fg_measurements[0];
+    m.sample={};m.sample.fence_value=1;m.slot=&slot;m.valid=true;
+    m.state.store(TicketState::Submitted,std::memory_order_release);
+    bool fallback_poll=false;
+    const auto next=Service(&fallback_poll);
+    CHECK(next==0);              // no 5 ms synthetic time-fence deadline (no high-res timer / HWSpin)
+    CHECK(fallback_poll);        // uses coarse OS wait instead of per-frame SetEventOnCompletion
+    CHECK(prefix.event_arms==0 && queue.fg_queue.armed_value==0);
+    // Complete fence -> next Service drains the slot and clears fallback_poll.
+    CHECK(SUCCEEDED(prefix.Signal(1)));
+    CHECK(Service(&fallback_poll)==0 && !fallback_poll);
+    CHECK(m.state.load()==TicketState::Free);
+    CHECK(slot.ownership.load()==GpuTimestampOwnership::Free);
+    // Clean up fixture state.
+    m.state.store(TicketState::Free,std::memory_order_release);m.slot=nullptr;
+    slot.ownership=GpuTimestampOwnership::Free;slot.retire_value=0;
+    CloseHandle(queue.fg_queue.completion_event);
+    queue.fg_queue.completion_event=nullptr;queue.fg_queue.fence=nullptr;queue.fg_queue.queue=nullptr;
+    queue.fg_queue.mapped=nullptr;queue.fg_queue.notification_failed=false;queue.fg_queue.armed_value=0;
+    queue.fg_ready=false;queue.native=nullptr;queue.identity=0;queue.state=QueueState::Empty;
+    stopping=true;admission=kClosed;
+}
+// Decide and FloorAfterLatePass: when hold_advance_us reduces the target below the nominal
+// grid target, clamping to lead_limit_qpc must never raise target back up to nominal.
+void TestLeadLimitDoesNotRaiseAdvancedTarget() {
+    using namespace gpu_present;
+    const auto saved_pipeline=PacingPipeline_GetConfig();
+    PacingPipelineConfig unified_cfg=saved_pipeline;
+    unified_cfg.unified=true;unified_cfg.test_mode=PacingTestMode::Off;
+    PacingPipeline_SetConfig(unified_cfg);
+    CHECK(PacingPipeline_Unified());
+    frequency=1000000;
+    grid_origin=1000000;
+    const auto gen=FrameTimeline_BeginControllerGeneration();
+    const auto epoch=FrameTimeline_BeginProducerEpoch(FrameIdentityDomain::NvApiFrame);
+    PublishGrid(true);
+    const int64_t nominal=GridTarget(10);
+    // Previous output 9 passed late (+1500 us) so the spacing floor fires (floored == true,
+    // floor = nominal + 111 us), and hold_advance_us = 2000 reduces target to ~nominal - 1889 (< nominal).
+    g_cadence_output_tracker.Record(gen,9,GridTarget(9)+1500);
+    PacingFramePlan plan{};
+    plan.key={PacingIdentityDomain::NvApiFrame,epoch,gen,10};
+    plan.grid_index=10;plan.interval_us=kInterval;plan.fg_divisor=1.0;
+    plan.rung=PacingRung::GpuQueueWait;plan.mode=PacingTimingMode::Vrr;
+    plan.output_target_qpc=nominal;plan.hold_advance_us=2000.0f;
+    plan.source_wake_qpc=nominal-10000;
+    plan.lead_limit_us=8000.0f; // limit = nominal - 2000 (< floored advanced target < nominal)
+    const auto decision=Decide(plan,nominal-10000,false);
+    CHECK(decision.status==PacingPlanStatus::Held);
+    CHECK(decision.grid_target==nominal);
+    // Must not have been raised back up to nominal; must stay strictly below nominal.
+    CHECK(decision.target<decision.grid_target);
+    // FloorAfterLatePass with unfloored advanced target and limit < target < nominal must not move Signal later.
+    auto& queue=queues[0];
+    Ticket& ticket=queue.tickets[0];
+    ticket.key=plan.key;ticket.trace={};ticket.trace.grid_index=10;ticket.trace.interval_qpc=static_cast<int64_t>(kInterval);
+    ticket.fg=true;ticket.fg_divisor=2.0;ticket.hold_advance_us=2000.0f;
+    ticket.lead_limit_qpc=nominal-3000; // below advanced target (nominal - 2000) and below nominal
+    g_cadence_output_tracker.Record(gen,9,GridTarget(9)-5000); // early prev output -> floor does NOT fire
+    g_cadence_output_tracker.Record(gen,10,nominal-2000);
+    ticket.trace.target_qpc=nominal-2000;
+    int64_t next=0;
+    CHECK(FloorAfterLatePass(queue,ticket,&next));
+    CHECK(ticket.trace.target_qpc==nominal-2000); // not raised to nominal!
+    ticket.trace={};ticket.key={};ticket.fg=false;ticket.fg_divisor=1.0;ticket.hold_advance_us=0.0f;ticket.lead_limit_qpc=0;
+    PacingPipeline_SetConfig(saved_pipeline);
+}
 #endif
 int main() {
     TestHorizon();
@@ -1238,6 +1332,8 @@ int main() {
     TestWorkerModeLifecycle();
     TestQueueReclamation();
     TestExecutor();
+    TestFgReadbackCoarsePoll();
+    TestLeadLimitDoesNotRaiseAdvancedTarget();
     TestPresentProcessed();
     TestOrderPassed();
     TestQueueDiscoveryAfterCleanup();

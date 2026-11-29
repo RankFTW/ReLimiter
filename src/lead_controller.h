@@ -1180,6 +1180,7 @@ public:
     // and for a rung that is not a GPU wait.
     double SpikeFloorUs(PacingRung rung, double fg_divisor) const noexcept;
     double SpikeTailUs(PacingRung rung) const noexcept;
+    double SpikeTailUs(PacingRung rung, double fg_divisor) const noexcept;
     // Median sample X of a warm bucket (release to output point); 0 when the
     // bucket is cold or unknown. The source slack of a plan is L minus this
     // value.
@@ -1647,7 +1648,9 @@ private:
     };
     // Closes the open block of LEAD_SPIKE_BLOCK_FRAMES decided frames and sets the tail.
     static void CloseSpikeBlock(SpikeMemory* memory) noexcept;
-    std::array<SpikeMemory, 2> spike_memory_{};
+    // Per GPU output (StartOutput) and per FG divisor bucket so switching FG
+    // 2x/3x/4x never leaks one divisor's anchor-shifted spike floor into another.
+    std::array<std::array<SpikeMemory, LEAD_DIVISOR_BUCKETS>, 2> spike_memory_{};
     int64_t qpc_frequency_ = 0;
     bool lifecycle_known_ = false;
     // Saturation rule (SetQueueWaitMode / SetQueueWaitLive).

@@ -3355,7 +3355,7 @@ namespace
             const double ready = gpu_start + gpu_us;
             const bool held = ready <= target;
             const double release = held ? target : ready;
-            LeadFrameStart start = Start(n, request.rung, source, kInterval, 2.0);
+            LeadFrameStart start = Start(n, request.rung, source, kInterval, request.fg_divisor);
             SetLead(&start, lead);
             start.paced_start = paced;
             controller->OnSourceRelease(start);
@@ -3518,6 +3518,29 @@ void TestSpikeFloorPerOutput()
     CHECK(loop.controller->SpikeTailUs(PacingRung::MarkerHold) == 0.0);
     loop.controller->ResetBuckets();
     CHECK(loop.controller->SpikeTailUs(gpu) == 0.0 && loop.controller->SpikeTailUs(fg) == 0.0);
+}
+
+// Spike floor memories per FG divisor bucket: FG 3x frames with a 16,000 µs
+// simulation set the 3x floor (23,510), while switching to FG 2x starts with an
+// isolated 2x memory (0 until warmed, then 17,510 for 10,000 µs simulations) so
+// a higher divisor's anchor-shifted floor never leaks into a lower divisor.
+void TestSpikeFloorPerDivisor()
+{
+    const PacingRung fg = PacingRung::FgInputWait;
+    SpikeLoop loop;
+    loop.request.rung = fg;
+    loop.request.fg_divisor = 3.0;
+    while (loop.n < 400) loop.Frame((loop.n + 1) % 64 == 10 ? 16000.0 : 2000.0);
+    CHECK_NEAR(loop.controller->SpikeTailUs(fg, 3.0), 23510.0);
+    CHECK(loop.controller->SpikeTailUs(fg, 2.0) == 0.0);
+    CHECK(loop.controller->SpikeFloorUs(fg, 2.0) == 0.0);
+    loop.request.fg_divisor = 2.0;
+    while (loop.n < 400 + 4 * 64) loop.Frame((loop.n + 1) % 64 == 10 ? 10000.0 : 2000.0);
+    CHECK_NEAR(loop.controller->SpikeTailUs(fg, 2.0), 17510.0);
+    CHECK_NEAR(loop.controller->SpikeTailUs(fg, 3.0), 23510.0);
+    CHECK_NEAR(loop.controller->SpikeFloorUs(fg, 2.0), 17510.0);
+    loop.controller->ResetBuckets();
+    CHECK(loop.controller->SpikeTailUs(fg, 2.0) == 0.0 && loop.controller->SpikeTailUs(fg, 3.0) == 0.0);
 }
 
 // Spike floor blocks close by decided frames (lead_controller.h). Four blocks
@@ -6367,6 +6390,7 @@ int main()
     TestFgSerialChain();
     TestLeadSpikeFloor();
     TestSpikeFloorPerOutput();
+    TestSpikeFloorPerDivisor();
     TestSpikeMemoryCountsFrames();
     TestSpikeArrival();
     TestSpikeFloorPacedStartsOnly();

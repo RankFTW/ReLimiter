@@ -1,5 +1,6 @@
 #include "gpu_readiness_d3d12_queue.h"
 #include "gpu_queue_probe.h"
+#include "streamline_queue_hooks.h"
 #include <cstring>
 
 namespace {
@@ -17,19 +18,36 @@ bool Release(IUnknown* object) noexcept {
 
 HRESULT Calibrate(GpuReadinessQueue* queue, GpuClockCalibration* value) noexcept {
     *value = {};
-    HRESULT result;
+    HRESULT result = S_OK;
+    uint64_t freq = queue->cached_frequency;
+    if (freq == 0) {
+        __try {
+            result = queue->queue->GetTimestampFrequency(&freq);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            queue->faulted.store(true);
+            result = E_FAIL;
+        }
+        if (FAILED(result) || freq == 0) {
+            value->frequency = 0;
+            return FAILED(result) ? result : E_FAIL;
+        }
+        queue->cached_frequency = freq;
+    }
+    value->frequency = freq;
     value->before_qpc = Qpc();
     __try {
-        result = queue->queue->GetTimestampFrequency(&value->frequency);
-        if (SUCCEEDED(result))
-            result = queue->queue->GetClockCalibration(&value->gpu, &value->cpu_qpc);
+        result = queue->queue->GetClockCalibration(&value->gpu, &value->cpu_qpc);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         queue->faulted.store(true);
         result = E_FAIL;
     }
     value->after_qpc = Qpc();
-    if (FAILED(result)) value->frequency = 0;
+    if (FAILED(result)) {
+        value->frequency = 0;
+        queue->cached_frequency = 0;
+    }
     return result;
 }
 
@@ -134,21 +152,44 @@ void GpuReadinessQueue_CopyCalibration(GpuReadinessQueue* queue,
     queue->calibration_busy.clear(std::memory_order_release);
 }
 
+namespace {
+void ExecuteTimestampList(GpuReadinessQueue* queue, ID3D12CommandList* list) noexcept {
+    __try { queue->queue->ExecuteCommandLists(1, &list); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { queue->faulted.store(true); }
+}
+
+HRESULT SignalTimestampFence(GpuReadinessQueue* queue, uint64_t value) noexcept {
+    __try { return queue->queue->Signal(queue->fence, value); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { queue->faulted.store(true); return E_FAIL; }
+}
+
+bool CopyMappedTimestamp(GpuReadinessQueue* queue, size_t index, uint64_t* out) noexcept {
+    __try {
+        std::memcpy(out, queue->mapped + index, sizeof(uint64_t));
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        queue->faulted.store(true);
+        return false;
+    }
+}
+}
+
 HRESULT GpuReadinessQueue_Submit(GpuReadinessQueue* queue, GpuTimestampSlot* slot,
     GpuReadinessSample* sample) noexcept {
+    // ReLimiter's own timestamp list and completion Signal are never game frame
+    // work; entering StreamlineQueueOwnedScope keeps them nested in the shared
+    // queue detours while Execute still interrupts any pending borrowed marker.
+    StreamlineQueueOwnedScope owned;
     sample->timestamp.submit_before_qpc = Qpc();
-    // gpu_queue_probe: ReLimiter's own timestamp list is not part of the game's frame.
     const bool own = GpuQueueProbe_OwnSubmissionBegin();
-    __try { queue->queue->ExecuteCommandLists(1, &slot->commands); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { queue->faulted.store(true); }
+    ExecuteTimestampList(queue, slot->commands);
     GpuQueueProbe_OwnSubmissionEnd(own);
     sample->timestamp.submit_after_qpc = Qpc();
     sample->signal_before_qpc = Qpc();
     HRESULT result = E_FAIL;
-    if (!queue->faulted.load()) {
-        __try { result = queue->queue->Signal(queue->fence, sample->fence_value); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { queue->faulted.store(true); }
-    }
+    if (!queue->faulted.load())
+        result = SignalTimestampFence(queue, sample->fence_value);
     sample->signal_after_qpc = Qpc();
     if (SUCCEEDED(result)) {
         slot->retire_value = sample->fence_value;
@@ -169,24 +210,31 @@ uint64_t GpuReadinessQueue_Completed(GpuReadinessQueue* queue) noexcept {
     }
 }
 
-void GpuReadinessQueue_ReadTimestamp(GpuReadinessQueue* queue, GpuTimestampSlot* slot,
-    GpuReadinessSample* sample, int64_t frequency) noexcept {
+HRESULT GpuReadinessQueue_Calibrate(GpuReadinessQueue* queue,
+    GpuClockCalibration* calibration) noexcept {
+    return Calibrate(queue, calibration);
+}
+
+void GpuReadinessQueue_ReadTimestampWithCalibration(GpuReadinessQueue* queue,
+    GpuTimestampSlot* slot, GpuReadinessSample* sample, int64_t frequency,
+    const GpuClockCalibration& end_calibration) noexcept {
     const size_t index = static_cast<size_t>(slot - queue->timestamps.data());
-    __try {
-        std::memcpy(&sample->timestamp.gpu_timestamp, queue->mapped + index,
-            sizeof(uint64_t));
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        queue->faulted.store(true);
+    if (!CopyMappedTimestamp(queue, index, &sample->timestamp.gpu_timestamp))
         return;
-    }
-    Calibrate(queue, &sample->timestamp.end);
+    sample->timestamp.end = end_calibration;
     GpuReadiness_MapTimestamp(&sample->timestamp, frequency,
         sample->completion_upper_qpc);
     if (!queue->calibration_busy.test_and_set(std::memory_order_acquire)) {
-        GpuReadiness_UpdateCalibration(&queue->calibration,sample->timestamp,frequency);
+        GpuReadiness_UpdateCalibration(&queue->calibration, sample->timestamp, frequency);
         queue->calibration_busy.clear(std::memory_order_release);
     }
+}
+
+void GpuReadinessQueue_ReadTimestamp(GpuReadinessQueue* queue, GpuTimestampSlot* slot,
+    GpuReadinessSample* sample, int64_t frequency) noexcept {
+    GpuClockCalibration end_calibration{};
+    Calibrate(queue, &end_calibration);
+    GpuReadinessQueue_ReadTimestampWithCalibration(queue, slot, sample, frequency, end_calibration);
 }
 
 HRESULT GpuReadinessQueue_Arm(GpuReadinessQueue* queue, uint64_t value) noexcept {
@@ -242,6 +290,7 @@ bool GpuReadinessQueue_Release(GpuReadinessQueue* queue) noexcept {
     queue->queries = nullptr;
     queue->fence = nullptr;
     queue->queue = nullptr;
+    queue->cached_frequency = 0;
     if (queue->completion_event) CloseHandle(queue->completion_event);
     queue->completion_event = nullptr;
     if(!released)queue->faulted.store(true,std::memory_order_release);

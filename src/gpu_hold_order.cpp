@@ -362,6 +362,13 @@ std::atomic<bool> reporting{false};
 HANDLE thread = nullptr, stop_event = nullptr, wake_event = nullptr, issued_event = nullptr, reached_event = nullptr;
 std::atomic<bool> thread_running{false}, thread_idle{false};
 std::atomic<int64_t> served_qpc{0};
+// Active outside-lock users of issued_event/reached_event/wake_event (drained before CloseHandle in Shutdown).
+std::atomic<uint32_t> event_users{0};
+// Serializes CPU Signals on binding.order outside &lock on the hot path (lock order: &lock -> &order_signal_lock).
+SRWLOCK order_signal_lock = SRWLOCK_INIT;
+ID3D12Fence* order_signal_fence = nullptr;
+uint64_t order_signal_high = 0;
+uint64_t order_signal_dropped_gen = 0;
 
 // ── Probe releases are collected under the lock and told after it ──
 // A release carries the plan's identity (`grid_index` 0 = none) when the order was in effect for its frame: the probe
@@ -471,7 +478,22 @@ void RecordWait(int64_t ticks) noexcept {
 // tried again by the next pass.
 bool ReleaseOrderLocked(uint64_t value) noexcept {
     if (!binding.order || value <= order_signalled) return true;
-    if (SUCCEEDED(CpuSignal(binding.order, value)) || Completed(binding.order) == UINT64_MAX) {
+    AcquireSRWLockExclusive(&order_signal_lock);
+    if (order_signal_fence != binding.order) {
+        order_signal_fence = binding.order;
+        order_signal_high = 0;
+    }
+    bool ok = value <= order_signal_high;
+    if (!ok) {
+        ok = SUCCEEDED(CpuSignal(binding.order, value)) || Completed(binding.order) == UINT64_MAX;
+        if (ok) order_signal_high = value;
+    }
+    if (value == kReleaseAll && binding.generation > order_signal_dropped_gen) {
+        order_signal_dropped_gen = binding.generation;
+        if (ok) order_signal_fence = nullptr;
+    }
+    ReleaseSRWLockExclusive(&order_signal_lock);
+    if (ok) {
         order_signalled = value;
         return true;
     }
@@ -664,7 +686,7 @@ bool Pass(int64_t now, int64_t* next_deadline, bool* outstanding) noexcept {
             alive = false;
         }
     } else {
-        const uint64_t issued = Completed(binding.issued), reached = Completed(binding.reached);
+        uint64_t issued = Completed(binding.issued), reached = Completed(binding.reached);
         if (issued == UINT64_MAX || reached == UINT64_MAX || Completed(binding.order) == UINT64_MAX) {
             // The device was removed: the runtime released every wait on its fences.
             removed = true;
@@ -676,11 +698,79 @@ bool Pass(int64_t now, int64_t* next_deadline, bool* outstanding) noexcept {
                 alive = false;
             }
         } else {
+            // Pre-signal the order fence outside &lock so kernel dxgkrnl contention
+            // inside ID3D12Fence::Signal never stalls Present or RHISubmissionThread.
             book.Reach(reached, now);
+            uint64_t want = 0;
+            for (unsigned i = 0; i < book.count && book.entries[i].value <= issued; ++i) want = book.entries[i].value;
+            if (const uint64_t late_preview = book.Late(reached, now); late_preview > want) want = late_preview;
+            if (const uint64_t overdue_preview = book.Overdue(now); overdue_preview > want) want = overdue_preview;
+            bool pre_signal_failed = false;
+            if (want > order_signalled && binding.order) {
+                ID3D12Fence* order_ref = binding.order;
+                AddRefFence(order_ref);
+                const uint64_t gen = binding.generation;
+                ReleaseSRWLockExclusive(&lock);
+                bool ok = false;
+                bool active_gen = false;
+                AcquireSRWLockExclusive(&order_signal_lock);
+                if (order_signal_dropped_gen < gen) {
+                    active_gen = true;
+                    if (order_signal_fence != order_ref) {
+                        order_signal_fence = order_ref;
+                        order_signal_high = 0;
+                    }
+                    if (want <= order_signal_high) {
+                        ok = true;
+                    } else if (SUCCEEDED(CpuSignal(order_ref, want)) || Completed(order_ref) == UINT64_MAX) {
+                        order_signal_high = want;
+                        ok = true;
+                    }
+                }
+                ReleaseSRWLockExclusive(&order_signal_lock);
+                ReleaseFence(&order_ref);
+                AcquireSRWLockExclusive(&lock);
+                if (!binding.valid || binding.generation != gen) {
+                    if (owed_order) {
+                        *outstanding = true;
+                    } else if (!binding.valid) {
+                        thread_running.store(false, relaxed);
+                        alive = false;
+                    }
+                    ReleaseSRWLockExclusive(&lock);
+                    FlushProcessed(processed, processed_at);
+                    Flush(probe);
+                    return alive;
+                }
+                if (ok && want > order_signalled) {
+                    order_signalled = want;
+                } else if (active_gen && !ok) {
+                    counters.release_failures.fetch_add(1, relaxed);
+                    pre_signal_failed = true;
+                }
+                issued = Completed(binding.issued);
+                reached = Completed(binding.reached);
+                if (issued == UINT64_MAX || reached == UINT64_MAX || Completed(binding.order) == UINT64_MAX) {
+                    removed = true;
+                    DropLocked(&probe);
+                    if (owed_order) {
+                        *outstanding = true;
+                    } else {
+                        thread_running.store(false, relaxed);
+                        alive = false;
+                    }
+                    ReleaseSRWLockExclusive(&lock);
+                    FlushProcessed(processed, processed_at);
+                    Flush(probe);
+                    if (removed) LOG_INFO("GPU hold order: the device was removed; the binding is let go");
+                    return alive;
+                }
+                book.Reach(reached, now);
+            }
             // The Present is runnable: the values up to the newest issued one it completed are let go.
             uint64_t through = 0;
             for (unsigned i = 0; i < book.count && book.entries[i].value <= issued; ++i) through = book.entries[i].value;
-            if (through) {
+            if (through && (!pre_signal_failed || through <= order_signalled)) {
                 // The reports' stamp is read here, behind the read of `issued` that showed the Present processed, so
                 // it is never before that completion. Every other use of `now` in this pass stays the pass's own.
                 processed_at = Qpc();
@@ -688,8 +778,9 @@ bool Pass(int64_t now, int64_t* next_deadline, bool* outstanding) noexcept {
             }
             // A frame whose hold is over while R has not reached its Wait (or has none yet) has nothing left to
             // protect: it pays nothing for the order. A value R already stands at keeps waiting for its Present.
-            if (const uint64_t late = book.Late(reached, now)) ReleaseThroughLocked(late, How::Late, now, &probe, &processed);
-            if (const uint64_t overdue = book.Overdue(now)) {
+            if (const uint64_t late = book.Late(reached, now); late && (!pre_signal_failed || late <= order_signalled))
+                ReleaseThroughLocked(late, How::Late, now, &probe, &processed);
+            if (const uint64_t overdue = book.Overdue(now); overdue && (!pre_signal_failed || overdue <= order_signalled)) {
                 // Read before the value leaves the books.
                 const Book::Entry* entry = book.Find(overdue);
                 const Meta* meta = FindMeta(overdue);
@@ -1032,9 +1123,12 @@ uint64_t Issue(const Pending& pending, uint64_t generation, bool* attributed) no
     }
     const HRESULT result = QueueCall(signal, pending.queue, issued, value);
     bool pushed = false;
+    bool need_wake = false;
+    HANDLE reg_issued_event = nullptr, reg_wake_event = nullptr;
     AcquireSRWLockExclusive(&lock);
     if (binding.valid && binding.generation == generation) {
         next_value = value;   // taken for good: a later value rises above it whatever the call did
+        const bool was_empty = book.count == 0;
         Meta* meta = SUCCEEDED(result) ? AllocMeta() : nullptr;
         if (meta && book.Push(value, pending.target, bound)) {
             *meta = Meta{};
@@ -1048,13 +1142,21 @@ uint64_t Issue(const Pending& pending, uint64_t generation, bool* attributed) no
             meta_live.fetch_add(1, relaxed);
             // The thread starts serving this value now: asleep (idle) it is woken, and the 50 ms the hooks allow it
             // run from here, so a thread that never wakes stops the Waits instead of passing for idle.
-            if (thread_idle.exchange(false, relaxed)) served_qpc.store(Qpc(), relaxed);
-            if (FAILED(RegisterEvent(binding.issued, value, issued_event)) && wake_event) SetEvent(wake_event);
-            if (wake_event) SetEvent(wake_event);
+            const bool was_idle = thread_idle.exchange(false, relaxed);
+            if (was_idle) served_qpc.store(Qpc(), relaxed);
+            need_wake = was_empty || was_idle;
+            reg_issued_event = issued_event;
+            reg_wake_event = wake_event;
+            if (reg_issued_event || reg_wake_event) event_users.fetch_add(1, std::memory_order_acquire);
             pushed = true;
         }
     }
     ReleaseSRWLockExclusive(&lock);
+    if (pushed && (reg_issued_event || reg_wake_event)) {
+        const bool reg_failed = reg_issued_event ? FAILED(RegisterEvent(issued, value, reg_issued_event)) : true;
+        if ((need_wake || reg_failed) && reg_wake_event) SetEvent(reg_wake_event);
+        event_users.fetch_sub(1, std::memory_order_release);
+    }
     ReleaseFence(&issued);
     ReleaseSRWLockExclusive(&issue_lock);
     if (!pushed) {
@@ -1123,17 +1225,20 @@ bool EnqueueOrder(ID3D12CommandQueue* queue, uint64_t value, uint64_t generation
     if (!known) { counters.not_able.fetch_add(1, relaxed); return false; }
     bool waited = false;
     if (SUCCEEDED(QueueCall(native_signal, queue, reached, value))) {
-        AcquireSRWLockExclusive(&lock);
-        if (binding.valid && binding.generation == generation && reached_event &&
-            FAILED(RegisterEvent(binding.reached, value, reached_event)) && wake_event)
-            SetEvent(wake_event);
-        ReleaseSRWLockExclusive(&lock);
         // The Wait is announced to the probe in front of it; one clock read serves the announce and the Wait's entry.
+        // Combine the event handle snapshot and announce metadata update into one lock acquisition, and run
+        // RegisterEvent outside &lock so dxgkrnl contention never stalls other threads.
         const int64_t now = GpuQueueProbe_Now();
         bool announce = false, gone = true;
+        HANDLE reg_reached_event = nullptr, reg_wake_event = nullptr;
         AcquireSRWLockExclusive(&lock);
         if (binding.valid && binding.generation == generation) {
             gone = false;
+            if (reached_event) {
+                reg_reached_event = reached_event;
+                reg_wake_event = wake_event;
+                event_users.fetch_add(1, std::memory_order_acquire);
+            }
             if (Meta* meta = FindMeta(value)) {
                 meta->told.Announcing();
                 meta->enqueued = now;
@@ -1143,6 +1248,11 @@ bool EnqueueOrder(ID3D12CommandQueue* queue, uint64_t value, uint64_t generation
             }
         }
         ReleaseSRWLockExclusive(&lock);
+        if (reg_reached_event) {
+            if (FAILED(RegisterEvent(reached, value, reg_reached_event)) && reg_wake_event)
+                SetEvent(reg_wake_event);
+            event_users.fetch_sub(1, std::memory_order_release);
+        }
         if (announce) {
             GpuQueueProbe_OnHoldAnnounce(queue, order, value, now, law_sequence);
             const unsigned token = GpuQueueProbe_WaitBegin(queue, order, value, now);
@@ -1550,13 +1660,20 @@ bool GpuHoldOrder_Shutdown(unsigned long timeout_ms) noexcept {
     }
     CloseHandle(thread);
     thread = nullptr;
-    CloseHandle(stop_event);
-    CloseHandle(wake_event);
-    CloseHandle(issued_event);
-    CloseHandle(reached_event);
-    stop_event = wake_event = issued_event = reached_event = nullptr;
     ReleaseSRWLockExclusive(&lock);
     Flush(rest);
+    // Drain any hook that snapshotted an event handle before DropLocked cleared binding.valid.
+    for (int wait_ms = 0; wait_ms < 100 && event_users.load(std::memory_order_acquire) != 0; ++wait_ms)
+        Sleep(1);
+    AcquireSRWLockExclusive(&lock);
+    if (event_users.load(std::memory_order_acquire) == 0) {
+        CloseHandle(stop_event);
+        CloseHandle(wake_event);
+        CloseHandle(issued_event);
+        CloseHandle(reached_event);
+        stop_event = wake_event = issued_event = reached_event = nullptr;
+    }
+    ReleaseSRWLockExclusive(&lock);
     LOG_INFO("GPU hold order: stopped; %llu held frames, %llu ordered, %llu released by the Present, %llu by the "
              "watchdog (%llu of them with the gate late), %llu late, %llu raced, %llu enqueue failures, %llu release "
              "failures",

@@ -509,14 +509,19 @@ static bool AddRefFeedbackDevice(IUnknown* device) noexcept {
     }
 }
 
+static std::atomic<uint32_t> s_retired_feedback_count{0};
+
 static void TryDrainRetiredFeedbackDevices() noexcept {
-    if (s_feedback_device_acquire_readers.load(std::memory_order_acquire) != 0)
+    if (s_retired_feedback_count.load(std::memory_order_seq_cst) == 0)
+        return;
+    if (s_feedback_device_acquire_readers.load(std::memory_order_seq_cst) != 0)
         return;
     std::array<IUnknown*, 16> retired{};
     AcquireSRWLockExclusive(&s_retired_feedback_device_lock);
-    if (s_feedback_device_acquire_readers.load(std::memory_order_acquire) == 0) {
+    if (s_feedback_device_acquire_readers.load(std::memory_order_seq_cst) == 0) {
         retired = s_retired_feedback_devices;
         s_retired_feedback_devices.fill(nullptr);
+        s_retired_feedback_count.store(0, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&s_retired_feedback_device_lock);
     for (IUnknown* device : retired) NvAPI_ReleaseFeedbackDevice(device);
@@ -530,6 +535,7 @@ static void RetireFeedbackDevice(IUnknown* device) noexcept {
         if (!slot) {
             slot = device;
             retained = true;
+            s_retired_feedback_count.fetch_add(1, std::memory_order_seq_cst);
             break;
         }
     }
@@ -628,7 +634,7 @@ static NvAPIFeedbackDevice AcquireFeedbackDeviceImpl(bool drain) noexcept {
                 std::memory_order_acquire)) {
             s_feedback_device_acquire_readers.fetch_sub(
                 1,
-                std::memory_order_release);
+                std::memory_order_seq_cst);
             if (drain) TryDrainRetiredFeedbackDevices();
             continue;
         }
@@ -644,7 +650,7 @@ static NvAPIFeedbackDevice AcquireFeedbackDeviceImpl(bool drain) noexcept {
                 std::memory_order_acquire);
         s_feedback_device_acquire_readers.fetch_sub(
             1,
-            std::memory_order_release);
+            std::memory_order_seq_cst);
         if (drain) TryDrainRetiredFeedbackDevices();
 
         if (device && before == after && (after & 1u) == 0) {

@@ -10,8 +10,8 @@
 
 static SpinMethod g_spin_method = SpinMethod::RDTSC;
 
-// Dummy variable for MWAITX monitor address
-static volatile uint8_t g_dummy = 0;
+// Dedicated cache line for MWAITX monitor address so unrelated writes never cause spurious wakes.
+alignas(64) static volatile uint8_t g_dummy = 0;
 
 void DetectSpinMethod() {
     int cpuInfo[4] = {};
@@ -52,19 +52,24 @@ const char* GetSpinMethodName() {
 // which caused multi-second stalls when tsc_per_qpc drifted 17% from
 // the startup calibration (AMD Zen boost-state dependent).
 
-void HWSpin(int64_t target_qpc) {
+void HWSpinUntilOr(int64_t target_qpc, const std::atomic<uint64_t>* wake_seq, uint64_t expected_seq) {
     if (RuntimeLifecycle_IsStopping()) return;
+    const auto woken = [&]() noexcept {
+        return wake_seq && wake_seq->load(std::memory_order_acquire) != expected_seq;
+    };
+    if (woken()) return;
 
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (now.QuadPart >= target_qpc) return;
+    const int64_t qpc_freq = GetQPCFrequency();
+    if (qpc_freq <= 0) return;
     const int64_t target_delta_qpc = target_qpc - now.QuadPart;
-    const double target_delta_us = qpc_to_us(target_delta_qpc);
-    if (!std::isfinite(target_delta_us) ||
-        target_delta_us <= 0.0 || target_delta_us > 500'000.0) return;
+    const int64_t max_spin_qpc = qpc_freq / 2; // 500 ms hard ceiling
+    if (target_delta_qpc <= 0 || target_delta_qpc > max_spin_qpc) return;
     if (!std::isfinite(g_tsc_cal.tsc_per_qpc) ||
         g_tsc_cal.tsc_per_qpc <= 0.0) {
-        while (!RuntimeLifecycle_IsStopping()) {
+        while (!RuntimeLifecycle_IsStopping() && !woken()) {
             QueryPerformanceCounter(&now);
             if (now.QuadPart >= target_qpc) break;
             _mm_pause();
@@ -72,62 +77,66 @@ void HWSpin(int64_t target_qpc) {
         return;
     }
 
+    const double tsc_per_qpc = g_tsc_cal.tsc_per_qpc;
+
     switch (g_spin_method) {
     case SpinMethod::TPAUSE:
-        // TPAUSE single-shot: issue one pause targeting the full remaining
-        // interval, then validate with QPC. Same rationale as MWAITX —
-        // keeps the core in C0.1/C0.2 for the entire wait instead of
-        // bouncing every 50µs. TPAUSE hint=0 requests the deeper C0.2
-        // state for better power efficiency.
+        // TPAUSE: keep the core in C0.2 down to a 20 us tight-spin tail using a
+        // 3/4 geometric approach so moderate TSC drift cannot overshoot and the
+        // core is fully awake at C0 boost before the deadline's kernel Signal.
         {
-            double tsc_per_us = static_cast<double>(GetQPCFrequency()) / 1000000.0
-                * g_tsc_cal.tsc_per_qpc;
-            // Keep a short tight-spin tail below 20 us so C0.2 exit latency cannot overshoot the deadline.
-            constexpr double kTpauseTailUs = 20.0;
+            const int64_t tail_qpc = (std::max)(int64_t{1}, qpc_freq * 20 / 1'000'000);
+            const int64_t max_nap_qpc = (std::max)(int64_t{1}, qpc_freq * (wake_seq ? 50 : 200) / 1'000'000);
 
-            while (!RuntimeLifecycle_IsStopping()) {
+            while (!RuntimeLifecycle_IsStopping() && !woken()) {
                 QueryPerformanceCounter(&now);
-                if (now.QuadPart >= target_qpc) break;
+                const int64_t rem_qpc = target_qpc - now.QuadPart;
+                if (rem_qpc <= 0) break;
 
-                const double remaining_us = qpc_to_us(target_qpc - now.QuadPart);
-                if (remaining_us > kTpauseTailUs) {
-                    const double nap_us = (std::min)(remaining_us - kTpauseTailUs, 250.0);
-                    uint64_t wake_tsc = __rdtsc() + static_cast<uint64_t>(nap_us * tsc_per_us);
-                    _tpause(0, wake_tsc);
-                } else {
-                    _mm_pause();
+                if (rem_qpc > tail_qpc) {
+                    const int64_t safe_nap_qpc = ((rem_qpc - tail_qpc) * 3) / 4;
+                    const int64_t nap_qpc = (std::min)((std::max)(int64_t{1}, safe_nap_qpc), max_nap_qpc);
+                    const uint64_t nap_tsc = static_cast<uint64_t>(static_cast<double>(nap_qpc) * tsc_per_qpc);
+                    if (nap_tsc >= 500) {
+                        _tpause(0, __rdtsc() + nap_tsc);
+                        continue;
+                    }
                 }
+                _mm_pause();
             }
         }
         break;
 
     case SpinMethod::MWAITX:
-        // MWAITX as power-efficient QPC-gated spin. We use short MWAITX
-        // naps (~50µs) between QPC checks instead of trusting a single
-        // long TSC-derived timer. This avoids the systematic overshoot
-        // caused by TSC-to-QPC calibration drift under boost-state changes
-        // (Zen CPUs). The core stays in C1 between checks for low power,
-        // while QPC remains the sole termination authority.
+        // MWAITX as power-efficient QPC-gated spin. Geometric C1 naps (up to 80 us,
+        // 3/4 of remaining headroom above the 20 us tail so 25% TSC drift cannot
+        // overshoot and the core exits C1 well ahead of deadline Signal calls).
+        // When wake_seq is provided, MONITORX watches its cache line directly so
+        // any producer write wakes C1 in hardware immediately.
         {
-            double tsc_per_us = static_cast<double>(GetQPCFrequency()) / 1000000.0
-                * g_tsc_cal.tsc_per_qpc;
+            const int64_t tail_qpc = (std::max)(int64_t{1}, qpc_freq * 20 / 1'000'000);
+            const int64_t max_nap_qpc = (std::max)(int64_t{1}, qpc_freq * 80 / 1'000'000);
+            void* const monitor_addr = wake_seq
+                ? const_cast<void*>(static_cast<const void*>(wake_seq))
+                : const_cast<void*>(static_cast<const void*>(const_cast<uint8_t*>(&g_dummy)));
 
-            // Fixed nap duration: ~50µs in TSC ticks, clamped for sanity
-            uint32_t nap_ticks = static_cast<uint32_t>(50.0 * tsc_per_us);
-            if (nap_ticks < 1000) nap_ticks = 1000;
-            if (nap_ticks > 100000) nap_ticks = 100000;
-
-            while (!RuntimeLifecycle_IsStopping()) {
+            while (!RuntimeLifecycle_IsStopping() && !woken()) {
                 QueryPerformanceCounter(&now);
-                if (now.QuadPart >= target_qpc) break;
+                const int64_t rem_qpc = target_qpc - now.QuadPart;
+                if (rem_qpc <= 0) break;
 
-                double remaining_us = qpc_to_us(target_qpc - now.QuadPart);
-                if (remaining_us > 50.0) {
-                    // Coarse nap — stay in C1 until next QPC check
-                    _mm_monitorx(const_cast<uint8_t*>(&g_dummy), 0, 0);
-                    _mm_mwaitx(2, 0, nap_ticks);
+                if (rem_qpc > tail_qpc) {
+                    const int64_t safe_nap_qpc = ((rem_qpc - tail_qpc) * 3) / 4;
+                    const int64_t nap_qpc = (std::min)((std::max)(int64_t{1}, safe_nap_qpc), max_nap_qpc);
+                    uint64_t ticks = static_cast<uint64_t>(static_cast<double>(nap_qpc) * tsc_per_qpc);
+                    if (ticks < 500) ticks = 500;
+                    if (ticks > 500'000) ticks = 500'000;
+                    _mm_monitorx(monitor_addr, 0, 0);
+                    // Re-check after arming MONITORX so a concurrent store cannot be missed.
+                    if (woken() || RuntimeLifecycle_IsStopping()) break;
+                    _mm_mwaitx(2, 0, static_cast<uint32_t>(ticks));
                 } else {
-                    // Final approach — tight spin to deadline
+                    // Final approach — integer QPC tight spin to deadline (no FP conversion).
                     _mm_pause();
                 }
             }
@@ -135,26 +144,34 @@ void HWSpin(int64_t target_qpc) {
         break;
 
     case SpinMethod::RDTSC:
-        // RDTSC-gated QPC polling: use TSC as a fast inner-loop gate
-        // between QPC checks. The old pure-QPC loop called QPC (~300-800ns)
-        // on every iteration with only _mm_pause between, burning ~800 QPC
-        // calls for an 800µs spin. TSC gating checks QPC every ~50µs,
-        // cutting kernel calls by ~50x while maintaining sub-50µs accuracy.
+        // RDTSC-gated QPC polling with a 20 us tight-spin tail so the coarse TSC gate
+        // never overshoots the deadline.
         {
-            uint64_t nap_ticks = static_cast<uint64_t>(
-                50.0 * static_cast<double>(GetQPCFrequency()) / 1000000.0
-                * g_tsc_cal.tsc_per_qpc);
-            if (nap_ticks < 1000) nap_ticks = 1000;
-            if (nap_ticks > 100000) nap_ticks = 100000;
+            const int64_t tail_qpc = (std::max)(int64_t{1}, qpc_freq * 20 / 1'000'000);
+            const int64_t max_nap_qpc = (std::max)(int64_t{1}, qpc_freq * 80 / 1'000'000);
 
-            while (!RuntimeLifecycle_IsStopping()) {
+            while (!RuntimeLifecycle_IsStopping() && !woken()) {
                 QueryPerformanceCounter(&now);
-                if (now.QuadPart >= target_qpc) break;
-                uint64_t tsc_gate = __rdtsc() + nap_ticks;
-                while (__rdtsc() < tsc_gate)
+                const int64_t rem_qpc = target_qpc - now.QuadPart;
+                if (rem_qpc <= 0) break;
+                if (rem_qpc > tail_qpc) {
+                    const int64_t safe_nap_qpc = ((rem_qpc - tail_qpc) * 3) / 4;
+                    const int64_t nap_qpc = (std::min)((std::max)(int64_t{1}, safe_nap_qpc), max_nap_qpc);
+                    uint64_t ticks = static_cast<uint64_t>(static_cast<double>(nap_qpc) * tsc_per_qpc);
+                    if (ticks < 500) ticks = 500;
+                    if (ticks > 500'000) ticks = 500'000;
+                    const uint64_t tsc_gate = __rdtsc() + ticks;
+                    while (__rdtsc() < tsc_gate && !woken())
+                        _mm_pause();
+                } else {
                     _mm_pause();
+                }
             }
         }
         break;
     }
+}
+
+void HWSpin(int64_t target_qpc) {
+    HWSpinUntilOr(target_qpc, nullptr, 0);
 }

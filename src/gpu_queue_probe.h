@@ -193,7 +193,8 @@ inline void GpuQueueProbe_DependencyExecute(void* queue, unsigned lists) noexcep
         GpuQueueProbe_DependencyExecuteActive(queue, lists);
 }
 inline void GpuQueueProbe_DependencySignal(void* queue, void* fence, uint64_t value, int64_t now) noexcept {
-    if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0)
+    if (g_gpu_queue_probe_source.load(std::memory_order_relaxed) != 0 &&
+        g_gpu_queue_probe_dep_recording.load(std::memory_order_relaxed))
         GpuQueueProbe_DependencySignalActive(queue, fence, value, now);
 }
 inline void GpuQueueProbe_DependencyBoundarySignal(void* queue, void* fence, uint64_t value) noexcept {

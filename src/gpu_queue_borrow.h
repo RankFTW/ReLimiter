@@ -179,7 +179,7 @@ private:
     std::atomic<uint8_t> reason_{0};
     std::atomic<uint64_t> candidate_{0};
     std::atomic<uint32_t> foreign_signals_{0};
-    bool ever_active_ = false; // OnFrameEnd's thread only
+    std::atomic<bool> ever_active_{false};
 };
 
 // ── A borrowed marker's trust ─────────────────────────────────────────────────────────────────

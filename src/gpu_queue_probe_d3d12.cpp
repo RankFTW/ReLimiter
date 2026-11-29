@@ -55,12 +55,15 @@ constexpr size_t kExecuteSlot = 10, kSignalSlot = 14, kWaitSlot = 15;
 constexpr int64_t kSignalLockWaitUs = 50;   // the longest a probe Signal waits for the Signal lock
 constexpr size_t kCalibrationSamples = 256; // trailing window of wake-latency samples: the awaited interval's bound is its MAX
 constexpr size_t kCalibrationStartSamples = 16; // samples taken in the start burst before the probe runs (the window then fills at one per 31 ms)
+constexpr size_t kCalibrationSteadySamples = 64; // once filled to 64 samples (~2 s), step down to a low-rate steady refresh
 constexpr size_t kCalibrationMinimum = 8;   // samples needed before the probe runs
 constexpr DWORD kWaitMs = 100;              // bound of every wait of the thread
-constexpr DWORD kCalibrationPeriodMs = 31;  // helper: one sample per 31 ms (16 samples cover ~500 ms)
+constexpr DWORD kCalibrationPeriodMs = 31;  // helper: one sample per 31 ms while filling the initial window
+constexpr DWORD kCalibrationSteadyPeriodMs = 1000; // helper: 1 Hz steady-state refresh to avoid continuous dxgkrnl fence contention
 constexpr DWORD kCalibrationStartPeriodMs = 1;
 constexpr DWORD kCalibrationStartBudgetMs = 2000;
 constexpr int64_t kCalibrationRearmMs = 500; // an armed sample that did not arrive is armed again
+constexpr int64_t kCalibrationSteadyRearmMs = 5000; // steady-state rearm timeout above kCalibrationSteadyPeriodMs
 constexpr DWORD kTeardownDrainMs = 200;     // detour in flight / GPU catching up at the end of a session
 constexpr DWORD kHelperJoinMs = 2000;
 constexpr double kMinimumGuardUs = 20.0;
@@ -164,7 +167,7 @@ struct Session {
     // calibration event; the helper thread signals it from another thread while the worker is
     // blocked, and the worker's wake stamp minus the helper's QPC before the signal is a sample.
     alignas(64) std::atomic<bool> cal_armed{false};
-    std::atomic<bool> worker_blocked{false}, cal_fast{false};
+    std::atomic<bool> worker_blocked{false}, cal_fast{false}, cal_steady{false};
     std::atomic<bool> summary_logged{false};
     std::atomic<uint64_t> cal_value{0};
     std::atomic<uint64_t> frames_emitted{0};
@@ -903,9 +906,8 @@ void BorrowReset() noexcept {
     for (BorrowSlot& slot : bw.slots) slot.claim_epoch.store(0, std::memory_order_relaxed);
 }
 
-// The borrowing counters of the session (dependency render queues only), logged when it ends.
+// The borrowing counters of the session, logged when it ends.
 void LogBorrow(const char* reason) noexcept {
-    if (!dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed))) return;
     const auto u = [](uint64_t value) { return static_cast<unsigned long long>(value); };
     const auto r = [](unsigned i) { return static_cast<unsigned long long>(bw.repairs[i].load(std::memory_order_relaxed)); };
     unsigned long long repairs = 0;
@@ -1463,6 +1465,7 @@ void CalibrationWake(Thread& t, int64_t wake_qpc) noexcept {
         t.samples[t.sample_next] = sample > 0.0 ? sample : 0.0;
         t.sample_next = (t.sample_next + 1) % kCalibrationSamples;
         t.sample_count = (std::min)(t.sample_count + 1, kCalibrationSamples);
+        if (t.sample_count >= kCalibrationSteadySamples) g.cal_steady.store(true, std::memory_order_relaxed);
         std::array<double, kCalibrationSamples> sorted;
         std::copy_n(t.samples.begin(), t.sample_count, sorted.begin());
         const auto end = sorted.begin() + static_cast<std::ptrdiff_t>(t.sample_count);
@@ -1482,7 +1485,9 @@ void CalibrationWake(Thread& t, int64_t wake_qpc) noexcept {
 DWORD WINAPI CalibrationHelper(void*) noexcept {
     SetThreadDescription(GetCurrentThread(), L"ReLimiter GPU queue probe calibration");
     for (;;) {
-        const DWORD period = g.cal_fast.load(std::memory_order_relaxed) ? kCalibrationStartPeriodMs : kCalibrationPeriodMs;
+        const DWORD period = g.cal_fast.load(std::memory_order_relaxed) ? kCalibrationStartPeriodMs
+            : g.cal_steady.load(std::memory_order_relaxed) ? kCalibrationSteadyPeriodMs
+            : kCalibrationPeriodMs;
         if (WaitForSingleObject(g.stop_event, period) != WAIT_TIMEOUT) return 0;
         // Signal only an armed value while the worker is blocked in its wait (bounded retries).
         unsigned tries = 0;
@@ -1872,6 +1877,7 @@ DWORD WINAPI Worker(void*) noexcept {
         ResetEvent(g.game_event);
         ResetEvent(g.calibration_event);
         g.cal_armed.store(false, std::memory_order_relaxed);
+        g.cal_steady.store(false, std::memory_order_relaxed);
         g.worker_blocked.store(false, std::memory_order_relaxed);
         g.cal_signalled.store(0, std::memory_order_relaxed);
         g.helper = CreateThread(nullptr, 0, CalibrationHelper, nullptr, 0, nullptr);
@@ -1916,7 +1922,8 @@ DWORD WINAPI Worker(void*) noexcept {
         // The first step arms the first registration (certifies nothing).
         const bool first_step = RunStep(t, gq::WakeCause::Timeout, gq::kFenceOwn, Qpc());
         while (first_step && !SessionEnding()) {
-            if (!t.cal_outstanding || Qpc() - t.cal_armed_qpc > g.frequency * kCalibrationRearmMs / 1000) {
+            const int64_t rearm_ms = g.cal_steady.load(std::memory_order_relaxed) ? kCalibrationSteadyRearmMs : kCalibrationRearmMs;
+            if (!t.cal_outstanding || Qpc() - t.cal_armed_qpc > g.frequency * rearm_ms / 1000) {
                 if (t.cal_outstanding) ++t.calibration_timeouts;
                 t.cal_outstanding = false;
                 ArmCalibration(t);
@@ -2075,7 +2082,7 @@ void ObserveInto(GpuQueueEvent& e, int64_t before, bool producer) noexcept {
         if (producer && own != UINT64_MAX && own > g.own_seen) g.own_seen = own;
     }
     uint64_t game = 0;
-    if (dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed)) && bw.fence.bound()) {
+    if (bw.fence.bound()) {
         ID3D12Fence* const game_fence = static_cast<ID3D12Fence*>(bw.fence.fence());
         if (game_fence) game = CompletedValue(game_fence);
     }
@@ -2195,7 +2202,7 @@ void GpuQueueProbe_ExecuteLeaveActive(unsigned status) noexcept {
         return;
     }
     ID3D12CommandQueue* const self = g.queue; // the adopted queue: the call was taken for it, under the flag
-    const bool can_borrow = dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed)) && !bw.gate.disabled();
+    const bool can_borrow = !bw.gate.disabled();
     // A borrowed submission reads NO clock here: the item's enq (Enter) is its only one, the marker's issue time is the
     // game's Signal hook's (BindMarker, shared with the dependency observer) and the observation's `after` is stamped with
     // it when the Submit is pushed (the taker's, BuildSlotSubmit). Nothing at this point needs "now".
@@ -2440,13 +2447,6 @@ void GpuQueueProbe_DependencySignalActive(void* queue, void* fence, uint64_t val
             dep.tables.RecordSignal(entry); // bounded spin, else dropped and counted
         }
     }
-    if (dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed)) &&
-        queue != g.active.load(std::memory_order_acquire)) {
-        // Another queue signals a fence the adopted queue's markers are read from (the pattern's, or the bound one):
-        // before the Signal is forwarded, borrowing ends for the session (BorrowForeignSignal).
-        bw.tracker.OnOtherQueueSignal(fence_id); // the pattern's own flag (next frames' decision; moot once ended)
-        BorrowForeignSignal(fence_id);
-    }
 }
 
 void GpuQueueProbe_DependencyBoundarySignalActive(void* queue, void* fence, uint64_t value) noexcept {
@@ -2459,10 +2459,19 @@ void GpuQueueProbe_DependencyBoundarySignalActive(void* queue, void* fence, uint
         PushDependencyBoundary(session, queue, fence_id, value);
 }
 
-// Borrowing (gpu_queue_probe.h): the Signal detour's bind point and the nested Execute interrupt.
+// Borrowing (gpu_queue_probe.h): the Signal detour's bind point, foreign-queue check, and nested Execute interrupt.
 void GpuQueueProbe_BorrowSignalActive(void* queue, void* fence, uint64_t value, int64_t now) noexcept {
-    if (!dq::IsRenderQueueByDependency(g.role.load(std::memory_order_relaxed)) || queue != g.active.load(std::memory_order_acquire)) return;
-    BindMarker(queue, fence, value, now);
+    ID3D12CommandQueue* const active = g.active.load(std::memory_order_acquire);
+    if (!active) return;
+    if (queue == active) {
+        BindMarker(queue, fence, value, now);
+    } else {
+        // Another queue signals a fence the adopted queue's markers are read from (the pattern's, or the bound one):
+        // before the Signal is forwarded, borrowing ends for the session (BorrowForeignSignal).
+        const uint64_t fence_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+        bw.tracker.OnOtherQueueSignal(fence_id);
+        BorrowForeignSignal(fence_id);
+    }
 }
 void GpuQueueProbe_BorrowInterruptActive(void* queue) noexcept {
     if (queue == g.active.load(std::memory_order_acquire)) RepairPending(0, kRepairExecute);
@@ -2591,6 +2600,7 @@ void Boundary(ID3D12CommandQueue* queue, uint64_t swapchain_generation, uint64_t
             } else if (g.identity.load(std::memory_order_acquire) == queue) {
                 // Presenting queue and frame generation source can be the same queue: the role follows the caller.
                 if (g.role.load(std::memory_order_relaxed) != role) g.role.store(role, std::memory_order_relaxed);
+                BorrowFrameEnd();
                 PushBoundary(swapchain_generation, present_sequence, true, frame_key);
             } else {
                 RequestStop("the queue of the frame boundaries changed"); // adopted again by a later boundary
@@ -2701,6 +2711,7 @@ void GpuQueueProbe_OnGateEnqueue(void* native_queue) noexcept {
                 g_core.Push(slipped);
             }
         } else {
+            RepairPending(0, kRepairBoundary);
             PushBoundary(0, 0, false); // no keyed boundary came before: the Wait delimits the frame
         }
     }

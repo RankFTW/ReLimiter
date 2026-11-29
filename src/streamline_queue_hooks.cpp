@@ -36,7 +36,6 @@ std::array<MH_STATUS, 3> install_status{};
 // installer worker writes: [0] to 0 first, the others, then [0] last.
 std::array<std::atomic<uint64_t>, StreamlinePluginImages::kMax> plugin_ranges{};
 bool feature_blocked = false; // installer worker only; public hooks do not rebind
-thread_local unsigned depth = 0;
 struct Depth { Depth() noexcept { ++depth; } ~Depth() { --depth; } };
 bool MatchesQueue(ID3D12CommandQueue* queue) noexcept {
     __try {
@@ -340,8 +339,6 @@ StreamlineQueue_SignalFn StreamlineQueue_NativeSignal() noexcept {
 StreamlineQueue_SignalFn StreamlineQueue_NativeWait() noexcept {
     return streamline_queue::original_wait.load(std::memory_order_acquire);
 }
-StreamlineQueueOwnedScope::StreamlineQueueOwnedScope() noexcept { ++streamline_queue::depth; }
-StreamlineQueueOwnedScope::~StreamlineQueueOwnedScope() { --streamline_queue::depth; }
 void StreamlineQueue_BlockFeature() noexcept {
     streamline_queue::feature_blocked = true;
     streamline_queue::plugin_ranges[0].store(0, std::memory_order_release);

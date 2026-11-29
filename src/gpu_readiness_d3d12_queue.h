@@ -25,6 +25,7 @@ struct GpuReadinessQueue {
     std::atomic<uint64_t> last_submitted{0};
     std::atomic_flag calibration_busy = ATOMIC_FLAG_INIT;
     GpuClockCalibration calibration{};
+    uint64_t cached_frequency = 0;
     std::array<GpuTimestampSlot, kGpuTimestampCapacity> timestamps;
     uint64_t armed_value = 0, wake_value = 0;
     int64_t wake_qpc = 0;
@@ -40,6 +41,11 @@ void GpuReadinessQueue_CopyCalibration(GpuReadinessQueue* queue,
 HRESULT GpuReadinessQueue_Submit(GpuReadinessQueue* queue, GpuTimestampSlot* slot,
     GpuReadinessSample* sample) noexcept;
 uint64_t GpuReadinessQueue_Completed(GpuReadinessQueue* queue) noexcept;
+HRESULT GpuReadinessQueue_Calibrate(GpuReadinessQueue* queue,
+    GpuClockCalibration* calibration) noexcept;
+void GpuReadinessQueue_ReadTimestampWithCalibration(GpuReadinessQueue* queue,
+    GpuTimestampSlot* slot, GpuReadinessSample* sample, int64_t frequency,
+    const GpuClockCalibration& end_calibration) noexcept;
 void GpuReadinessQueue_ReadTimestamp(GpuReadinessQueue* queue, GpuTimestampSlot* slot,
     GpuReadinessSample* sample, int64_t frequency) noexcept;
 HRESULT GpuReadinessQueue_Arm(GpuReadinessQueue* queue, uint64_t value) noexcept;

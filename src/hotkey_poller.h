@@ -8,7 +8,7 @@
 // the triggers after ReShade presents, independently of the ImGui frame.
 // A press is seen within one poll period plus timer granularity and applied on
 // the next present. Two edges before one present coalesce.
-constexpr unsigned kHotkeyPollPeriodMs = 8;
+constexpr unsigned kHotkeyPollPeriodMs = 32;
 
 enum class HotkeySlot : uint8_t {
     OsdToggle,

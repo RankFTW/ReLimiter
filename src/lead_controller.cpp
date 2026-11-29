@@ -211,7 +211,7 @@ void LeadController::ResetBuckets() noexcept
 
 void LeadController::ResetSpikeFloor() noexcept
 {
-    spike_memory_.fill(SpikeMemory{});
+    for (auto& per_divisor : spike_memory_) per_divisor.fill(SpikeMemory{});
 }
 
 void LeadController::ResetStartTerm() noexcept
@@ -692,14 +692,27 @@ double LeadController::SpikeFloorUs(PacingRung rung, double fg_divisor) const no
         !BehindWait(rung, index % LEAD_DIVISOR_BUCKETS)) {
         return 0.0;
     }
-    const SpikeMemory& memory = spike_memory_[output];
+    const SpikeMemory& memory = spike_memory_[output][index % LEAD_DIVISOR_BUCKETS];
     return memory.evidence < LEAD_SPIKE_WARM_BLOCKS ? 0.0 : memory.tail_us;
+}
+
+double LeadController::SpikeTailUs(PacingRung rung, double fg_divisor) const noexcept
+{
+    size_t index = 0;
+    size_t output = 0;
+    if (!StartOutput(rung, &output) || !FindBucketIndex(rung, fg_divisor, &index)) return 0.0;
+    return spike_memory_[output][index % LEAD_DIVISOR_BUCKETS].tail_us;
 }
 
 double LeadController::SpikeTailUs(PacingRung rung) const noexcept
 {
     size_t output = 0;
-    return StartOutput(rung, &output) ? spike_memory_[output].tail_us : 0.0;
+    if (!StartOutput(rung, &output)) return 0.0;
+    double best = 0.0;
+    for (const SpikeMemory& memory : spike_memory_[output]) {
+        if (memory.tail_us > best) best = memory.tail_us;
+    }
+    return best;
 }
 
 double LeadController::ValidQuantile(double quantile) noexcept
@@ -2002,7 +2015,7 @@ void LeadController::RecordSpikeArrival(PendingFrame* frame, double first_submis
     size_t output = 0;
     if (frame->spike_recorded || !frame->sampled || !StartOutput(frame->rung, &output)) return;
     frame->spike_recorded = true;
-    SpikeMemory& memory = spike_memory_[output];
+    SpikeMemory& memory = spike_memory_[output][frame->bucket % LEAD_DIVISOR_BUCKETS];
     const double spike_lead_us = memory.gpu_count < LEAD_SPIKE_GPU_SAMPLES ? std::numeric_limits<double>::quiet_NaN()
         : SpikeArrivalUs(*frame, first_submission_us) + memory.gpu_median_us;
     if (!(spike_lead_us <= LEAD_LONG_SAMPLE_INTERVALS * frame->interval_us)) {
@@ -2082,7 +2095,7 @@ void LeadController::RecordSpikeGpu(PendingFrame* frame) noexcept
     frame->spike_gpu_recorded = true;
     const double gpu_us = MicrosecondsBetween(frame->gpu_start_qpc, frame->qpc[FieldGpuReady]);
     if (!(gpu_us > 0.0) || gpu_us > LEAD_LONG_SAMPLE_INTERVALS * frame->interval_us) return;
-    SpikeMemory& memory = spike_memory_[output];
+    SpikeMemory& memory = spike_memory_[output][frame->bucket % LEAD_DIVISOR_BUCKETS];
     memory.gpu_us[memory.gpu_head] = static_cast<float>(gpu_us);
     memory.gpu_head = static_cast<uint8_t>((memory.gpu_head + 1) % LEAD_SPIKE_GPU_SAMPLES);
     if (memory.gpu_count < LEAD_SPIKE_GPU_SAMPLES) ++memory.gpu_count;

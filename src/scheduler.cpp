@@ -2015,6 +2015,8 @@ void OnMarker(
         input.fixed = g_vblank_phase.Reference();
         input.base_interval_us = interval_us;
         input.period_identity_us = ComputeFixedInterval(static_cast<double>(fg_divisor_raw));
+        // Poll once on fixed-refresh non-FG (when FG is loaded, polled already ran before routing).
+        if (!polled_before_routing) PollReflexLatencyReport(interval_us);
         // This frame's Reflex reports, before its plan.
         DrainReflexReports(config);
         input.interval_us = interval_us;
@@ -2071,14 +2073,14 @@ void OnMarker(
     });
     input.period_identity_us = VrrPeriodIdentityUs(vrr_target_fps, fg_divisor_raw);
     // This frame's reports were drained before the end-of-frame poll; keep
-    // that poll's samples for the next frame's drain.
-    pending_feedback.retain_for_drain = true;
+    // that poll's samples for the next frame's drain (unless already polled before routing).
+    pending_feedback.retain_for_drain = !polled_before_routing;
     if (pipeline.placement == PacingSourcePlacement::DriverLimiter) {
         if (ApplyDriverLimiter(DriverLimiterIntervalUs(input))) {
             driver_limiter.active = true;
             driver_limiter.interval_us = DriverLimiterIntervalUs(input);
             RunDriverLimited(input, pipeline);
-            PollReflexLatencyReport(input.interval_us);
+            if (!polled_before_routing) PollReflexLatencyReport(input.interval_us);
             return;
         }
         runtime.driver_limiter_unavailable = true;
@@ -2090,5 +2092,5 @@ void OnMarker(
         }
     }
     RunPlanned(input, pipeline, config);
-    PollReflexLatencyReport(input.interval_us);
+    if (!polled_before_routing) PollReflexLatencyReport(input.interval_us);
 }
