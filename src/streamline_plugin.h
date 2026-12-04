@@ -10,9 +10,12 @@
 // A Streamline plugin is recognised by its slGetPluginFunction export: the name lookup Streamline's own loader calls on
 // every plugin. The rule, in order:
 //   1. both functions are in one module that is a plugin: that module (the usual layout; the lookup is not called);
-//   2. otherwise every loaded plugin whose own lookup names both functions inside its own image. There can be two: the
-//      copy the game ships stays mapped next to the newer one from the driver's download cache that runs instead. Which
-//      of them runs is not asked: an image that does not run makes no call;
+//   2. otherwise every loaded plugin whose own lookup names both functions: inside its own image, matching the resolved
+//      functions (a wrapper such as OptiScaler hooks sl.dlss_g's slGetPluginFunction in place and returns its own
+//      wrappers), or both as distinct functions inside one non-plugin wrapper module (stacked wrappers: one on
+//      slGetPluginFunction, another on slGetFeatureFunction). There can be two: the copy the game ships stays mapped
+//      next to the newer one from the driver's download cache that runs instead. Which of them runs is not asked: an
+//      image that does not run makes no call;
 //   3. otherwise the module both functions are in, as before; none when they are in two.
 // Only the lookup is ever called, never a feature function.
 #include <Windows.h>
@@ -57,25 +60,41 @@ inline uint64_t PackRange(HMODULE module) noexcept {
     return pages && !(base & 0xFFFF) ? base | pages : 0; // 32 MiB at most: 8192 pages
 }
 
-// The module's own lookup, itself inside the image (not an export forwarded elsewhere), names both functions inside the
-// image.
-inline bool NamesBoth(HMODULE module) noexcept {
+// A reference of its own on the module at `address`; null when no module is there (any more).
+inline HMODULE Hold(const void* address) noexcept {
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(address), &module)
+        ? module : nullptr;
+}
+
+// Both addresses live inside the same loaded non-plugin wrapper module (neither `plugin` nor another Streamline plugin).
+inline bool SameWrapperModule(HMODULE plugin, const void* a, const void* b) noexcept {
+    const HMODULE ma = Hold(a), mb = Hold(b);
+    const bool same = ma && ma == mb && ma != plugin && !GetProcAddress(ma, "slGetPluginFunction");
+    if (ma) FreeLibrary(ma);
+    if (mb) FreeLibrary(mb);
+    return same;
+}
+
+// The module's own lookup, itself inside the image (not an export forwarded elsewhere), names both functions: inside
+// this image, matching the resolved functions (an in-place slGetPluginFunction hook such as OptiScaler), or both as
+// distinct functions inside one non-plugin wrapper module (stacked wrappers).
+inline bool NamesBoth(HMODULE module, const void* set_options, const void* get_state) noexcept {
     const auto range = PackRange(module);
     const auto inside = [range](const void* address) noexcept {
         return RangeContains(range, reinterpret_cast<uint64_t>(address));
     };
     const auto lookup = reinterpret_cast<Lookup>(GetProcAddress(module, "slGetPluginFunction"));
     if (!range || !lookup || !inside(reinterpret_cast<const void*>(lookup))) return false;
+    const void* options = nullptr;
+    const void* state = nullptr;
     __try {
-        return inside(lookup("slDLSSGSetOptions")) && inside(lookup("slDLSSGGetState"));
+        options = lookup("slDLSSGSetOptions");
+        state = lookup("slDLSSGGetState");
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-// A reference of its own on the module at `address`; null when no module is there (any more).
-inline HMODULE Hold(const void* address) noexcept {
-    HMODULE module = nullptr;
-    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(address), &module)
-        ? module : nullptr;
+    if (!options || !state || options == state) return false;
+    if ((inside(options) || options == set_options) && (inside(state) || state == get_state)) return true;
+    return SameWrapperModule(module, options, state);
 }
 
 // visit(module) for every loaded module, each held by a reference for the length of its call. False when the list
@@ -123,8 +142,8 @@ inline StreamlinePluginImages StreamlinePlugin_Find(void* set_options, void* get
     if (owner && GetProcAddress(owner, "slGetPluginFunction")) {
         Keep(images, owner);
     } else {
-        const auto consider = [&images](HMODULE module) noexcept {
-            if (!NamesBoth(module)) return;
+        const auto consider = [&images, set_options, get_state](HMODULE module) noexcept {
+            if (!NamesBoth(module, set_options, get_state)) return;
             ++images.plugins;
             Keep(images, module);
         };

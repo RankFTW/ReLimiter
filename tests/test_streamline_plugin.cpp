@@ -8,18 +8,38 @@
 #include <initializer_list>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"line %d: %s\n",__LINE__,#x); std::abort(); } } while (0)
 
-enum class Answer { Both, OptionsOnly, StateElsewhere, Faults };
+enum class Answer {
+    Both,
+    OptionsOnly,
+    StateElsewhere,
+    BothWrapped,
+    OptionsWrappedOnly,
+    SamePointer,
+    DifferentWrappers,
+    Faults
+};
 static Answer answer = Answer::Both;
 static unsigned lookups = 0;
+static void* wrapped_options = nullptr;
+static void* wrapped_state = nullptr;
+static void* alt_state = nullptr;
 static int Options() { return 1; }
 static int State() { return 2; }
 extern "C" __declspec(dllexport) void* __cdecl slGetPluginFunction(const char* name) {
     ++lookups;
     if (answer == Answer::Faults) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
-    if (!std::strcmp(name, "slDLSSGSetOptions")) return reinterpret_cast<void*>(&Options);
+    if (!std::strcmp(name, "slDLSSGSetOptions")) {
+        if (answer == Answer::BothWrapped || answer == Answer::OptionsWrappedOnly ||
+            answer == Answer::SamePointer || answer == Answer::DifferentWrappers)
+            return wrapped_options;
+        return reinterpret_cast<void*>(&Options);
+    }
     if (!std::strcmp(name, "slDLSSGGetState")) {
         if (answer == Answer::OptionsOnly) return nullptr;
         if (answer == Answer::StateElsewhere) return GetModuleHandleW(L"kernel32.dll");
+        if (answer == Answer::BothWrapped) return wrapped_state;
+        if (answer == Answer::SamePointer) return wrapped_options;
+        if (answer == Answer::DifferentWrappers) return alt_state;
         return reinterpret_cast<void*>(&State);
     }
     return nullptr;
@@ -44,6 +64,11 @@ int main() {
     void* const own_state = reinterpret_cast<void*>(&State);
     void* const other_options = kernel + 0x1000;
     void* const other_state = kernel + 0x1008;
+    void* const second_options = ntdll + 0x1000;
+    void* const second_state = ntdll + 0x1008;
+    wrapped_options = other_options;
+    wrapped_state = other_state;
+    alt_state = second_state;
     const auto kernel_begin = reinterpret_cast<uint64_t>(kernel);
 
     // A range is the whole image and nothing else.
@@ -69,13 +94,26 @@ int main() {
     images = StreamlinePlugin_Find(other_options, ntdll + 0x1000);
     CHECK(Only(images) == self && images.own_lookup && images.plugins == 1);
 
-    // A plugin that does not name both inside its own image is not the plugin: the functions' own module is kept,
-    // as before...
-    for (const auto wrong : {Answer::OptionsOnly, Answer::StateElsewhere, Answer::Faults}) {
+    // A wrapper that hooks slGetPluginFunction in place (e.g. OptiScaler) returns its own wrapper functions from the
+    // plugin's lookup: match the resolved functions, or both functions inside one non-plugin wrapper module when another
+    // wrapper sits on slGetFeatureFunction.
+    answer = Answer::BothWrapped;
+    images = StreamlinePlugin_Find(other_options, other_state);
+    CHECK(Only(images) == self && images.own_lookup && images.plugins == 1);
+    images = StreamlinePlugin_Find(second_options, second_state);
+    CHECK(Only(images) == self && images.own_lookup && images.plugins == 1);
+    // Partial in-place hook: only slDLSSGSetOptions is redirected to the wrapper, slDLSSGGetState stays in the plugin.
+    answer = Answer::OptionsWrappedOnly;
+    images = StreamlinePlugin_Find(other_options, own_state);
+    CHECK(Only(images) == self && images.own_lookup && images.plugins == 1);
+
+    // A plugin that does not name both validly is not the plugin: the functions' own module is kept, as before...
+    for (const auto wrong : {Answer::OptionsOnly, Answer::StateElsewhere, Answer::SamePointer,
+                             Answer::DifferentWrappers, Answer::Faults}) {
         answer = wrong;
         images = StreamlinePlugin_Find(other_options, other_state);
         CHECK(Only(images) == kernel_begin && !images.own_lookup && images.plugins == 0);
-        // ...and none when they are in two modules.
+        // ...and none when they are in two modules (DifferentWrappers still matches if its answers equal the resolved pair).
         images = StreamlinePlugin_Find(other_options, ntdll + 0x1000);
         CHECK(!images.count && !images.own_lookup);
     }
