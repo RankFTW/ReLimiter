@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.11
+
+### Frame generation
+
+- **Fixed DLSS Frame Generation failing to qualify when OptiScaler is installed.** OptiScaler hooks `slGetPluginFunction` in place inside the DLSS-G plugin and returns its own wrapper functions for `slDLSSGSetOptions` and `slDLSSGGetState`, which previously caused ReLimiter to reject the real DLSS-G plugin image and refuse its DirectX 12 fence calls as coming from an unrecognized module. ReLimiter now recognizes DLSS-G plugins whose `slGetPluginFunction` has been wrapped in place (including when stacked with another Streamline wrapper such as MFG Unlock).
+
 ## 4.1.10
 
 ### Status and diagnostics
