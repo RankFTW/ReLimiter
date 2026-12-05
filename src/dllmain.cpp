@@ -269,7 +269,7 @@ static void on_destroy_swapchain(reshade::api::swapchain* sc, bool resize) {
 }
 
 // ── Fake Fullscreen: intercept exclusive fullscreen → borderless window ──
-// ── Flip Model Override: upgrade bitblt / FLIP_SEQUENTIAL → FLIP_DISCARD for DX11 VRR ──
+// ── Flip Model Override: upgrade bitblt / FLIP_SEQUENTIAL → FLIP_DISCARD (DX11, D3D12) ──
 // ── DX9 VSync Override: modify sync_interval at swapchain creation/reset ──
 static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swapchain_desc& desc, void* hwnd) {
     RuntimeCallbackGuard callback;
@@ -310,12 +310,15 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
             BackgroundTasks_Start(ApplyBorderlessTask, target);
     }
 
-    // Flip model override (DX11 only — DX12 games already use flip model)
+    // Flip model override. D3D12 is always flip model; only its swap effect changes.
     if (api == reshade::api::device_api::d3d11) {
         if (FlipModel_TryUpgrade(desc.present_mode, desc.present_flags,
                                   desc.back_buffer_count, desc.fullscreen_state)) {
             modified = true;
         }
+    } else if (api == reshade::api::device_api::d3d12) {
+        if (FlipModel_TryUpgradeD3D12(desc.present_mode))
+            modified = true;
     }
     return modified;
 }

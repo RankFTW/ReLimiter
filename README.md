@@ -69,7 +69,7 @@ Move the game window between monitors, switch between windowed/borderless/fullsc
 ## Advanced
 
 - **Inject Reflex Markers** — Synthesizes NVIDIA Reflex markers for non-Reflex games (64-bit addon), enabling driver-side pacing and GPU clock boost.
-- **Flip Model Override** — Forces DX11 games from bitblt or sequential flip model to discard flip model presentation (`FLIP_DISCARD`) for true VRR operation. May break some games. Requires restart.
+- **Flip Model Override** — Forces DX11 games from bitblt or sequential flip model to discard flip model presentation (`FLIP_DISCARD`) for true VRR operation, and DX12 games from sequential to discard flip model. May break some games. Requires restart.
 - **Pacing diagnostics** — Developer controls for comparison captures, shown only with `developer_settings=true`: the pacing test mode (`reflex_only` paces nothing and leaves the game's own Reflex running; `driver_limiter` hands the cap to the Reflex driver limiter where it can apply, otherwise the game runs as it is), GPU Wait Probes and flip metering. Leave them at their defaults for normal play.
 - **Telemetry Logging** — Records a per-frame pacing CSV (`relimiter_pacing_*`) and a pacing event CSV (`relimiter_pacing_events_*`) for offline analysis, including each frame's plan, output point and display time. PC Latency is included when native PC Latency measurement is enabled.
 - **Advanced Logging** — Switches the log file to info-level for troubleshooting.
