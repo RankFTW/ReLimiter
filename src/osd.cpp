@@ -1453,7 +1453,7 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
             "Results arrive in delayed batches. Stale means no new latency sample was collected for two seconds, not two seconds since its display event.");
     #endif
 
-        // Flip Model Override toggle (DX11 only)
+        // Flip Model Override toggle (DX11 and D3D12)
         ImGui::Spacing();
         static bool s_flip_model_at_launch = g_config.flip_model_override;
         bool flip_override = g_config.flip_model_override;
@@ -1461,9 +1461,11 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
             g_config.flip_model_override = flip_override;
             config_dirty = true;
         }
-        HelpTip("Force DX11 games from bitblt to flip model presentation. "
-                "Enables true VRR/G-Sync operation and eliminates DWM composition stutter. "
-                "May break some games that use GDI interop or MSAA. "
+        HelpTip("Force DX11 games from bitblt or FLIP_SEQUENTIAL to FLIP_DISCARD presentation, "
+                "and DX12 games from FLIP_SEQUENTIAL to FLIP_DISCARD. "
+                "On DX11 this enables true VRR/G-Sync operation and eliminates DWM composition stutter. "
+                "May break some games that use GDI interop, MSAA, or rely on the previous "
+                "frame's back buffer contents. "
                 "Requires game restart to take effect.");
         if (FlipModel_WasApplied()) {
             ImGui::SameLine();
@@ -1471,7 +1473,8 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         } else if (FlipModel_IsNativeFlip()) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.2f, 0.9f, 0.2f, 1.0f), "(Native)");
-        } else if (g_config.flip_model_override && SwapMgr_GetActiveAPI() == ActiveAPI::DX11) {
+        } else if (g_config.flip_model_override &&
+                   (SwapMgr_GetActiveAPI() == ActiveAPI::DX11 || SwapMgr_GetActiveAPI() == ActiveAPI::DX12)) {
             ImGui::SameLine();
             if (s_flip_model_at_launch && SwapMgr_IsValid())
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "(Not supported)");

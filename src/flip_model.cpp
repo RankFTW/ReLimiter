@@ -21,9 +21,13 @@ static std::atomic<bool> s_native_flip{false};
 static std::atomic<bool> s_tearing_supported{false};
 static std::atomic<bool> s_tearing_checked{false};
 
-static bool IsBitbltSwapEffect(uint32_t swap_effect) {
+// Swap effects the override replaces with FLIP_DISCARD: both bitblt effects and
+// FLIP_SEQUENTIAL. FLIP_SEQUENTIAL must preserve back buffer contents after Present;
+// FLIP_DISCARD lets DXGI and the driver discard them.
+static bool IsUpgradableSwapEffect(uint32_t swap_effect) {
     return swap_effect == DXGI_SWAP_EFFECT_DISCARD ||
-           swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL;
+           swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL ||
+           swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 }
 
 static const char* SwapEffectName(uint32_t se) {
@@ -85,7 +89,7 @@ bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
 
     if (!g_config.flip_model_override) return false;
 
-    if (!IsBitbltSwapEffect(swap_effect)) {
+    if (!IsUpgradableSwapEffect(swap_effect)) {
         LOG_INFO("FlipModel: swapchain already uses %s (buffers=%u, flags=0x%X), no override needed",
                  SwapEffectName(swap_effect), buffer_count, flags);
         s_native_flip.store(true, std::memory_order_relaxed);
@@ -118,7 +122,7 @@ bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
     // Upgrade to FLIP_DISCARD
     swap_effect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
-    // Flip model requires at least 2 back buffers
+    // Flip model requires at least 2 back buffers (FLIP_SEQUENTIAL already has them)
     if (buffer_count < 2)
         buffer_count = 2;
 
@@ -137,6 +141,24 @@ bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
     LOG_INFO("FlipModel: upgraded %s → FLIP_DISCARD (buffers: %u→%u, flags: 0x%X→0x%X)",
              SwapEffectName(old_effect), old_buffers, buffer_count, old_flags, flags);
 
+    s_applied.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+bool FlipModel_TryUpgradeD3D12(uint32_t& swap_effect) {
+    if (!g_config.flip_model_override) return false;
+
+    // ResizeBuffers re-enters here with the swapchain's current (already upgraded)
+    // swap effect, so s_applied is only ever set, never cleared, on this path.
+    if (swap_effect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) {
+        LOG_INFO("FlipModel: D3D12 swapchain uses %s, no override needed", SwapEffectName(swap_effect));
+        s_native_flip.store(true, std::memory_order_relaxed);
+        return false;
+    }
+
+    // Swap effect only: buffer count, flags and fullscreen state stay as the game set them.
+    swap_effect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    LOG_INFO("FlipModel: upgraded D3D12 FLIP_SEQUENTIAL → FLIP_DISCARD");
     s_applied.store(true, std::memory_order_relaxed);
     return true;
 }

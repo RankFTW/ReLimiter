@@ -23,7 +23,7 @@ ReLimiter is a frame limiter and pacing tool for NVIDIA G-Sync/VRR displays. It 
 13. [Dynamic MFG (DLSS 4.5)](#dynamic-mfg-dlss-45)
 14. [Advanced Settings](#advanced-settings)
 15. [Reflex Injection](#reflex-injection)
-16. [Flip Model Override (DX11)](#flip-model-override-dx11)
+16. [Flip Model Override](#flip-model-override)
 17. [Streamline Compatibility](#streamline-compatibility)
 18. [Telemetry & Logging](#telemetry--logging)
 19. [INI Configuration Reference](#ini-configuration-reference)
@@ -493,11 +493,13 @@ It enables driver-side Reflex pacing and GPU clock boost, and can provide data f
 
 ---
 
-## Flip Model Override (DX11)
+## Flip Model Override
 
-**Advanced → Flip Model Override** asks older DX11 games to use modern flip-model presentation. It can help VRR work in games that use older presentation methods.
+**Advanced → Flip Model Override** asks older DX11 games to use modern flip-model presentation (`FLIP_DISCARD`). It replaces both the older bitblt presentation methods and the sequential flip model (`FLIP_SEQUENTIAL`), and adds the tearing flag VRR needs where a flip-model game lacks it. It can help VRR work in games that use older presentation methods.
 
-The control is available in the 64-bit addon, is off by default and **requires a game restart**. Some games using GDI drawing or swapchain multisampling may be incompatible. Disable it if the game crashes, flickers or displays incorrectly.
+DX12 games always use flip-model presentation. For them the override only replaces `FLIP_SEQUENTIAL` with `FLIP_DISCARD`; the tearing flag, buffer count and fullscreen mode stay as the game set them, so [Fake Fullscreen](#fake-fullscreen) works as usual.
+
+The control is available in the 64-bit addon, is off by default and **requires a game restart**. Some games using GDI drawing, swapchain multisampling or the previous frame's image in the back buffer may be incompatible. Disable it if the game crashes, flickers or displays incorrectly.
 
 ---
 
@@ -626,7 +628,7 @@ Keys removed by earlier versions are dropped the same way: `pacing_method`, `smo
 | `oled_care_all_monitors` | true | Cover all monitors during OLED Care |
 | `oled_care_idle_minutes` | 0 | 0 disables automatic activation; otherwise 1–120 minutes |
 | `reflex_inject` | false | Enable optional Reflex injection |
-| `flip_model_override` | false | DX11 flip-model compatibility; restart required |
+| `flip_model_override` | false | DX11 flip-model compatibility and DX12 `FLIP_DISCARD`; restart required |
 | `dlss_info_hooks` | true on 64-bit | DLSS information for the OSD; restart required |
 | `hang_report` | false | A watchdog writes `relimiter_<exe>.hang.txt` and `.hang.dmp` next to the log when no frame has been presented for 20 s (and again at 90 s, at most three per launch); send both files (see [The game stops responding](#the-game-stops-responding)). The report header says whether the game's window is responding, minimised or in the foreground, and how much CPU the process used in the last second, so a hang can be told from a pause (minimised, alt-tab, loading). While it is on, the log is kept at least at `info` for the first 120 s after start-up; a level you pick in the overlay meanwhile is kept and takes effect afterwards. While it is off, none of this runs. Restart required |
 | `hang_report_dump` | true | Developer: `false` writes the text report only and never loads dbghelp or writes the `.hang.dmp` |

@@ -119,7 +119,7 @@ struct Config {
     bool reflex_inject = false;         // Synthesize Reflex markers for non-Reflex games
 
     // Flip Model Override (DX11)
-    bool flip_model_override = false;   // Force DXGI_SWAP_EFFECT_FLIP_DISCARD on DX11 bitblt swapchains
+    bool flip_model_override = false;   // Force DXGI_SWAP_EFFECT_FLIP_DISCARD on DX11 bitblt/FLIP_SEQUENTIAL and D3D12 FLIP_SEQUENTIAL swapchains
 
     // Shared OSD Presets — load presets from %LOCALAPPDATA%/RHI/ReLimiter_Presets/
     bool shared_presets = false;
