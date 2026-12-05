@@ -269,7 +269,7 @@ static void on_destroy_swapchain(reshade::api::swapchain* sc, bool resize) {
 }
 
 // ── Fake Fullscreen: intercept exclusive fullscreen → borderless window ──
-// ── Flip Model Override: upgrade bitblt → FLIP_DISCARD for DX11 VRR ──
+// ── Flip Model Override: upgrade bitblt / FLIP_SEQUENTIAL → FLIP_DISCARD for DX11 VRR ──
 // ── DX9 VSync Override: modify sync_interval at swapchain creation/reset ──
 static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swapchain_desc& desc, void* hwnd) {
     RuntimeCallbackGuard callback;
