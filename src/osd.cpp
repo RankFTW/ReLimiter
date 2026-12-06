@@ -271,6 +271,8 @@ static void DrawWrappedColoredLine(const ImVec4& color, const char* prefix, cons
 // Resolved pipeline (resolver publication) and the source stage's lead and grid.
 static void DrawPacingPipelineStatus() {
     const PacingPipelineSnapshot pipeline = PacingPipeline_Read();
+    if (Config_ExternalPacing())
+        ImGui::TextDisabled("Owner: external frame limiter (host signal)");
     ImGui::TextDisabled("Route: %s", PacingRouteLabel());
     ImGui::TextDisabled("Mode: %s | Output: %s | Reason: %s",
         PacingTimingMode_Text(pipeline.mode), PacingRung_Text(pipeline.rung),
@@ -373,6 +375,14 @@ static void DrawPacingSummaryLine(const PacingPipelineSnapshot& pipeline, bool h
     const bool holding = pipeline.rung != PacingRung::SourceOnly;
     const bool gpu = pipeline.rung == PacingRung::GpuQueueWait || pipeline.rung == PacingRung::FgInputWait;
     const PacingTestMode test_mode = PacingPipeline_TestMode();
+    if (Config_ExternalPacing()) {
+        ImGui::TextColored(green, "Streaming: the host's frame limiter holds the cap");
+        HelpTip("A game-streaming host (Vibepollo, Apollo...) signals that its own frame limiter is active, so "
+            "ReLimiter steps aside until the stream ends. Your settings are unchanged, and ReLimiter paces again on "
+            "its own when the stream stops. To keep ReLimiter in control while streaming, set external_pacing=false "
+            "in relimiter.ini.");
+        return;
+    }
     if (test_mode == PacingTestMode::ReflexOnly) {
         ImGui::TextColored(gray, "Test mode reflex_only: ReLimiter paces nothing (the game's own Reflex runs)");
         return;
@@ -579,6 +589,10 @@ static void DrawPacingDiagnostics(bool* config_dirty) {
         Config_ApplyPacingPipeline();
         LOG_INFO("OSD: pacing test mode -> %s", PacingTestMode_Text(g_config.pacing_test_mode));
         *config_dirty = true;
+    }
+    if (Config_ExternalPacing()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(overridden while streaming)");
     }
     HelpTip("Diagnostic, 64-bit Reflex games. ReLimiter (default) paces. Reflex only: ReLimiter paces nothing and "
         "the game's own Reflex calls run as they are, with the saved cap kept. Reflex driver limiter: the cap "

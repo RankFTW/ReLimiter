@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compatibility
+
+- **Stands aside for game-streaming frame limiters.** While a streaming host (for example Vibepollo) signals that its RTSS or NVIDIA driver frame limiter is active, ReLimiter paces nothing and lets the game's Reflex calls reach the driver, so the stream's cap holds instead of the game running far above it. ReLimiter paces again as soon as the signal goes, including when the host disconnects or exits, without a game restart and without changing saved settings. Nothing changes unless a host raises the signal; `external_pacing=false` opts out.
+
 ## 4.1.12
 
 ### Cleanup

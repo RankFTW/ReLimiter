@@ -441,8 +441,10 @@ bool ListedInLine(const std::string& line, const char* key, const char* value) {
 void CheckPipelineMatchesConfig() {
     const PacingPipelineConfig pipeline = PacingPipeline_GetConfig();
     const bool is64 = sizeof(void*) == 8;
-    // The owner is derived from the effective test mode (developer_settings gate): 64-bit and no test mode.
-    const PacingTestMode mode = PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings);
+    // The owner is derived from the effective test mode (developer_settings gate, then an external frame limiter's
+    // signal, which makes it reflex_only): 64-bit and no test mode.
+    const PacingTestMode mode = PacingPipeline_ExternalTestMode(
+        PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings), Config_ExternalPacing());
     const bool unified = is64 && mode == PacingTestMode::Off;
     CHECK(pipeline.test_mode == mode);
     CHECK(pipeline.unified == unified);
@@ -495,6 +497,7 @@ void TestPacingPipelineDefaults() {
     CHECK(PacingPipeline_Unified() == is64 && PacingPipeline_TestMode() == PacingTestMode::Off);
     CHECK(PacingPipeline_SleepBypass());
     CHECK(!g_config.flip_metering_off && !g_config.control_file);
+    CHECK(g_config.external_pacing && !Config_ExternalPacing()); // watched by default, no signal until one is raised
     // The queue probe, the queue law and the probe's source key are on by default (one constant each).
     CHECK(g_config.gpu_queue_probe && kPacingGpuQueueProbeDefault);
     CHECK(g_config.unified_hold_share == 0.0 && kPacingUnifiedHoldShareDefault == 0.0);
@@ -1424,6 +1427,59 @@ void TestPacingPreference() {
 // counted in the developer overrides and reset by the developer reset; the effective mode takes the ownership from
 // the unified pacer and the Reflex Sleep bypass, and each mode leaves every other published observer as the production
 // default does except the two the owner gates (the law's feed and `unified`).
+// External frame limiter (external_pacing.h): while its signal is applied the owner is reflex_only (nothing paced,
+// the driver's Sleep runs), whatever the saved or the developer mode; when it goes, the configured owner is back. The
+// saved settings never change: no developer override is counted and the INI keeps the saved mode.
+void TestExternalPacingYieldsWithoutTouchingSettings() {
+    const bool wide = sizeof(void*) == 8;
+    Reset();
+    CHECK(!Config_ExternalPacing() && PacingPipeline_TestMode() == PacingTestMode::Off);
+    Config_SetExternalPacing(true);
+    CHECK(Config_ExternalPacing());
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::ReflexOnly);
+    CHECK(!PacingPipeline_Unified() && !PacingPipeline_SleepBypass());
+    CHECK(g_config.pacing_test_mode == PacingTestMode::Off && !g_config.developer_settings);
+    CHECK(Config_DeveloperOverrides() == 0);
+    CheckPipelineMatchesConfig();
+    // A live edit while the signal is up publishes through the same rule: still reflex_only.
+    {
+        char error[128] = {};
+        CHECK(Config_SetLiveKey("target_fps", "90", error, sizeof(error)));
+        CHECK(PacingPipeline_TestMode() == PacingTestMode::ReflexOnly);
+        CheckPipelineMatchesConfig();
+    }
+    Config_SetExternalPacing(false);
+    CHECK(!Config_ExternalPacing());
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::Off && PacingPipeline_Unified() == wide);
+    CHECK(PacingPipeline_SleepBypass());
+    CheckProductionDefaults();
+    // Saved while the signal was up, the INI holds the user's mode, never reflex_only.
+    Config_SetExternalPacing(true);
+    ReleaseStart();CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "pacing_test_mode") == "off");
+    CHECK(Value(local_path, "FrameLimiter", "developer_settings") == "false");
+    Config_SetExternalPacing(false);
+
+    // A developer test mode yields to the signal and is back after it.
+    Reset(false, false, {{"developer_settings", "true"}, {"pacing_test_mode", "driver_limiter"}});
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::DriverLimiter);
+    Config_SetExternalPacing(true);
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::ReflexOnly);
+    CHECK(g_config.pacing_test_mode == PacingTestMode::DriverLimiter);
+    CheckPipelineMatchesConfig();
+    Config_SetExternalPacing(false);
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::DriverLimiter);
+    CheckPipelineMatchesConfig();
+    ReleaseStart();CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "pacing_test_mode") == "driver_limiter");
+
+    // The key: on by default, saved as loaded.
+    Reset(false, false, {{"external_pacing", "false"}});
+    CHECK(!g_config.external_pacing);
+    ReleaseStart();CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "external_pacing") == "false");
+}
+
 void TestPacingTestMode() {
     const bool wide = sizeof(void*) == 8;
     struct Case { const char* text; PacingTestMode expected; };
@@ -2390,7 +2446,7 @@ const IniKey non_default_ini[] = {
     {"pacing_test_mode", "driver_limiter", "driver_limiter"}, {"unified_hold_share", "0.125", "0.125000"},
     {"unified_queue_law", "false", "false"}, {"unified_queue_rank", "3", "3"}, {"unified_queue_need_frames", "6", "6"},
     {"unified_queue_upstream", "1", "1"}, {"unified_queue_margin_end", "0", "0"}, {"unified_queue_allow_us", "2500", "2500"},
-    {"control_file", "true", "true"}, {"dynamic_mfg_passthrough", "true", "true"},
+    {"control_file", "true", "true"}, {"external_pacing", "false", "false"}, {"dynamic_mfg_passthrough", "true", "true"},
     {"flip_model_override", "true", "true"}, {"log_level", "debug", "debug"},
     {"csv_enabled", "true", "false"}, // telemetry needs an explicit activation each launch
     {"native_pcl_enabled", "true", "true"}, {"gpu_present_gate_probes", "false", "false"},
@@ -2398,7 +2454,7 @@ const IniKey non_default_ini[] = {
     {"hang_report", "true", "true"}, {"hang_report_dump", "false", "false"}, {"hang_report_test_after_s", "30", "30"},
     {"streamline_compat", "force_false", "force_false"}};
 constexpr size_t non_default_ini_count = sizeof(non_default_ini) / sizeof(non_default_ini[0]);
-static_assert(non_default_ini_count == 62, "the contract lists 62 further keys");
+static_assert(non_default_ini_count == 63, "the contract lists 63 further keys");
 bool IsKeybindKey(const std::string& key) {
     return key == "osd_preset_prev_key" || key == "osd_preset_next_key" || key == "blackout_key" ||
            key == "osd_position_cycle_key" || key == "oled_care_key" || key == "oled_care_all_monitors" ||
@@ -2469,6 +2525,7 @@ void TestIniWritesExactlyTheKeysThatExist() {
     CHECK(!g_config.shared_presets && g_config.advanced_settings && g_config.developer_settings);
     CHECK(g_config.pacing_preference == PacingPreference::Smooth && g_config.pacing_test_mode == PacingTestMode::DriverLimiter);
     CHECK(g_config.flip_metering_off && g_config.control_file && !g_config.gpu_present_gate_probes);
+    CHECK(!g_config.external_pacing);
     CHECK(g_config.gpu_wait_late_guard && !g_config.gpu_wait_present_first && g_config.gpu_wait_ab_interleave_s == 30);
     CHECK(!g_gpu_wait_present_first.load());
     CHECK(!g_config.lead_queue_correction && !g_lead_queue_correction.load());
@@ -2681,7 +2738,7 @@ void TestOnlyTheListedKeysAreLive() {
         CHECK(std::strstr(unknown, "not a live key") != nullptr);
         ++refused;
     }
-    CHECK(refused == 89 - 23); // every key of the section that is not a live one
+    CHECK(refused == 90 - 23); // every key of the section that is not a live one
     SaveConfig();
     CHECK(SectionFields(local_path, "FrameLimiter") == before); // nothing a refused key named changed
     ReleaseStart();CHECK(OwnerShutdown());
@@ -2985,6 +3042,7 @@ int main() {
     TestLiveKeySetter();
     TestPacingPreference();
     TestPacingTestMode();
+    TestExternalPacingYieldsWithoutTouchingSettings();
     TestRemovedKeysMigrationMatrix();
     TestSaveNeverResurrectsRemovedKeys();
     TestRemovedKeysAreNotLiveKeys();

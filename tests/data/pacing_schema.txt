@@ -584,6 +584,7 @@ config_key unified_queue_upstream
 config_key unified_queue_margin_end
 config_key unified_queue_allow_us
 config_key control_file
+config_key external_pacing
 config_key dynamic_mfg_passthrough
 config_key flip_model_override
 config_key log_level

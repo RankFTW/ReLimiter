@@ -110,6 +110,8 @@ set(ADDON_SOURCES
     src/gpu_present_gate.cpp
     src/control_file.cpp
     src/control_file.h
+    src/external_pacing.cpp
+    src/external_pacing.h
     src/nvapi_marker_census.h
     src/present_association.cpp
     src/vsync_control.cpp

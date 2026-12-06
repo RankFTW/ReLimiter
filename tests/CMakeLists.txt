@@ -200,6 +200,26 @@ if(MSVC)
     target_compile_options(test_control_file PRIVATE /W4 /utf-8 /permissive-)
 endif()
 
+## ── External frame limiter tests ──
+# The real probe, poller and present hand-off (src/external_pacing.cpp) against
+# real named kernel objects, with the config owner stubbed. What the driver's
+# Sleep then does in a game needs a live session.
+
+add_executable(test_external_pacing test_external_pacing.cpp ${CMAKE_SOURCE_DIR}/src/external_pacing.cpp)
+set_target_properties(test_external_pacing PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+)
+target_include_directories(test_external_pacing PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_external_pacing PRIVATE advapi32)
+
+if(MSVC)
+    set_property(TARGET test_external_pacing PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_external_pacing PRIVATE /W4 /utf-8 /permissive-)
+endif()
+
 ## ── Pacing pipeline resolver tests ──
 # Directly tests the production resolver rules, generation publication and
 # capability tags. Owner and executor wiring needs live validation.
@@ -1196,5 +1216,6 @@ add_test(NAME source_stage COMMAND test_source_stage)
 add_test(NAME frame_plan COMMAND test_frame_plan)
 set_tests_properties(frame_plan PROPERTIES TIMEOUT 60)
 add_test(NAME control_file COMMAND test_control_file)
+add_test(NAME external_pacing COMMAND test_external_pacing)
 add_test(NAME dxgi_display_source COMMAND test_dxgi_display_source)
 add_test(NAME pacing_sample_sources COMMAND test_pacing_sample_sources)
