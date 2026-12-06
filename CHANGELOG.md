@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.1.12
+
+### Cleanup
+
+- **Removed legacy Reflex Injection (`Advanced -> Inject Reflex Markers` / `reflex_inject`).** The old marker-synthesis toggle did not implement real Reflex pacing and could conflict with ReLimiter's own timing; it has been removed from the overlay, configuration (`config_version=8`), and runtime. Existing `relimiter.ini` files drop `reflex_inject` automatically on next launch.
+- **Details readout for non-Reflex DirectX 12 games.** DirectX 12 titles without native Reflex markers now report `Enforce: Present` instead of `None`.
+
 ## 4.1.11
 
 ### Frame generation
