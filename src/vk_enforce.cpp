@@ -7,7 +7,6 @@
 #include "frame_timeline.h"
 #include "pacing_telemetry.h"
 #include "wake_guard.h"
-#include "reflex_inject.h"
 #include "vsync_control.h"
 #include "hooks.h"
 #include "logger.h"
@@ -97,25 +96,10 @@ void VkEnforce_OnPresent(
     QueryPerformanceCounter(&fresh_ts);
     int64_t scheduler_now = fresh_ts.QuadPart;
 
-    // Reflex injection: only for DX paths. Vulkan has no D3D device, so
-    // NvAPI SetSleepMode / SetLatencyMarker / Sleep calls would crash.
-    // UpdateActiveState() now early-returns for Vulkan, but skip the calls
-    // entirely to avoid the overhead.
-    ActiveAPI api_for_reflex = SwapMgr_GetActiveAPI();
-    if (api_for_reflex != ActiveAPI::Vulkan && api_for_reflex != ActiveAPI::OpenGL) {
-        ReflexInject_OnPreSleep(frameID, scheduler_now);
-    }
-
     OnMarker(
         frameID,
         scheduler_now,
         SchedulerTrigger::PresentFallback);
-
-    if (api_for_reflex != ActiveAPI::Vulkan && api_for_reflex != ActiveAPI::OpenGL && ReflexInject_IsActive()) {
-        LARGE_INTEGER post_inject;
-        QueryPerformanceCounter(&post_inject);
-        ReflexInject_OnPostSleep(frameID, post_inject.QuadPart);
-    }
 
     // The ReShade present event precedes the native Present on this
     // thread, so the DXGI Present hook (DX11/DX12 present-based path) can

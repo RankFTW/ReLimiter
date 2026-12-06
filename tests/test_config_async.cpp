@@ -197,9 +197,6 @@ void OLEDCare_SetConfig(bool, int) {}
 // display_state.cpp publishes the limiter's cap from the saved one; here no display is detected, so it is the saved one.
 void DisplayState_PublishTargetFps() noexcept { g_user_target_fps.store(g_config.target_fps); }
 void VSync_ApplyOpenGL() {}
-#ifdef _WIN64
-void ReflexInject_SetEnabled(bool) noexcept {}
-#endif
 void Log_SetLevel(LogLevel level) { config_test::applied_log_level = static_cast<int>(level); }
 LogLevel Log_ParseLevel(const char* text) {
     for (const LogLevel level : { LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug }) {
@@ -548,7 +545,7 @@ void TestPacingPipelineDefaults() {
     CHECK(Value(local_path, "FrameLimiter", "flip_metering_off") == "false");
     CHECK(Value(local_path, "FrameLimiter", "control_file") == "false");
     CHECK(Value(local_path, "FrameLimiter", "developer_settings") == "false");
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(Value(local_path, "FrameLimiter", "pacing_preference") == "balanced");
     CHECK(Value(local_path, "FrameLimiter", "pacing_test_mode") == "off");
     CHECK(Value(local_path, "FrameLimiter", "gpu_present_gate_probes") == "true");
@@ -570,7 +567,7 @@ void TestQueueDefaultsMigration() {
     CheckPipelineMatchesConfig();
     CHECK(g_gpu_queue_probe.load() == is64 && g_gpu_queue_law_feed.load() == is64);
     CHECK(g_gpu_queue_probe_source.load() == (is64 ? 1 : 0));
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(Value(local_path, "FrameLimiter", "unified_queue_law") == "true");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe") == "true");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe_source") == "1");
@@ -581,7 +578,7 @@ void TestQueueDefaultsMigration() {
     Reset(false, false, {{"gpu_queue_probe_source", "0"}});
     CHECK(g_config.unified_queue_law && g_config.gpu_queue_probe && g_config.gpu_queue_probe_source == 1);
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe_source") == "1");
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     ReleaseStart();CHECK(OwnerShutdown());
 
     // Keys the old INI does not carry take the new defaults.
@@ -598,14 +595,14 @@ void TestQueueDefaultsMigration() {
     CHECK(Value(local_path, "FrameLimiter", "unified_queue_law") == "false");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe") == "false");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe_source") == "0");
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(Config_DeveloperOverrides() == 3);
     ReleaseStart();CHECK(OwnerShutdown());
 
-    // A first launch (no INI at all) takes the defaults and writes version 7.
+    // A first launch (no INI at all) takes the defaults and writes version 8.
     Reset();
     CHECK(g_config.unified_queue_law && g_config.gpu_queue_probe && g_config.gpu_queue_probe_source == 1);
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     ReleaseStart();CHECK(OwnerShutdown());
 }
 
@@ -1542,7 +1539,7 @@ constexpr RemovedSetting removed_settings[] = {
     {"gpu_wait_headroom_us", "2000", "1000"}};
 static_assert(sizeof(removed_settings) / sizeof(removed_settings[0]) == 30, "the contract lists 30 removed settings");
 
-// No removed key is on the fake disk, in any section of the INI, and the INI is at version 7.
+// No removed key is on the fake disk, in any section of the INI, and the INI is at version 8.
 void CheckNoRemovedKeysOnDisk() {
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1554,7 +1551,8 @@ void CheckNoRemovedKeysOnDisk() {
     }
     for (const RemovedSetting& setting : removed_settings) CHECK(Value(local_path, "FrameLimiter", setting.key).empty());
     CHECK(Value(local_path, "FrameLimiter", "hook_installer_thread").empty());
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "reflex_inject").empty());
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
 }
 // A version-5 INI as an earlier build wrote it: the kept settings the user set, every removed key away from its default.
 std::vector<IniEntry> OldIniWithRemovedKeys(const char* developer_settings, const char* test_mode) {
@@ -1823,6 +1821,29 @@ void TestHookInstallerThreadKeyIsDropped() {
     CheckNoRemovedKeysOnDisk();
 }
 
+// config_version 8 removed reflex_inject: false (its old default) is dropped quietly; true is named once; neither returns.
+void TestReflexInjectKeyIsDropped() {
+    Reset(false, false, {{"config_version", "7"}, {"target_fps", "75"}, {"reflex_inject", "false"}});
+    CHECK(!Config_IsFirstLaunch() && RemovedInfoLine().empty() && g_config.target_fps == 75);
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+    CHECK(Value(local_path, "FrameLimiter", "target_fps") == "75");
+
+    Reset(false, false, {{"config_version", "7"}, {"hook_installer_thread", "false"}, {"reflex_inject", "true"}});
+    CHECK(RemovedInfoLine() == std::string(removed_info_prefix) + "reflex_inject=true");
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+    Relaunch(); // the rewritten file, at version 8
+    CHECK(RemovedInfoLine().empty());
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+
+    Reset(false, false, {{"config_version", "8"}, {"reflex_inject", "true"}});
+    CHECK(RemovedInfoLine().empty());
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+}
+
 // ── The preset key of the removed OSD element ──
 // The OSD_Preset_<n> sections live outside [FrameLimiter], so the start-up wipe never reached them: the version step
 // deletes show_adaptive_smoothing there (local INI and shared presets file) at every start, and writes nothing else.
@@ -1901,7 +1922,7 @@ void TestRemovedPresetKeyIsDropped() {
     CHECK(EntriesOf(shared_path) == 0);
     ReleaseStart();CHECK(OwnerShutdown());
     CHECK(PresetFields(local_path) == AsFields(PresetSections(local_path, false)));
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
 
     // (2) shared_presets on, the key in the SHARED presets file (and none in the local INI): gone there, the other
     // fields unchanged, the shared presets loaded intact.
@@ -1968,7 +1989,7 @@ void TestFailedPresetKeyDeletionIsRetriedAtTheNextStart() {
     CHECK(Value(shared_path, "OSD_Preset_1", "show_adaptive_smoothing") == "true");
     CHECK(Value(shared_path, "OSD_Preset_2", "show_adaptive_smoothing") == "false");
     CHECK(PresetFields(shared_path) == AsFields(PresetSections(shared_path, true)));
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(PresetFields(local_path).empty());
     ReleaseStart();CHECK(OwnerShutdown());
     fail_path.clear();
@@ -1986,7 +2007,7 @@ void TestFailedPresetKeyDeletionIsRetriedAtTheNextStart() {
     CHECK(WarnCount(warning) == 1 && WarnCount(local_path) == 1);
     CHECK(PresetFields(local_path) == AsFields(PresetSections(local_path, true)));
     CheckPresetsIntact();
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     ReleaseStart();CHECK(OwnerShutdown());
     fail_delete_path.clear();
     Relaunch();
@@ -2358,7 +2379,7 @@ const IniKey non_default_ini[] = {
     {"shared_presets", "false", "false"}, // true is the shared-file variant below
     {"osd_preset_prev_key", "F1", "F1"}, {"osd_preset_next_key", "F2", "F2"}, {"blackout_key", "F3", "F3"},
     {"pacing_preference", "smooth", "smooth"}, {"advanced_settings", "true", "true"},
-    {"developer_settings", "true", "true"}, {"config_version", "7", "7"}, {"flip_metering_off", "true", "true"},
+    {"developer_settings", "true", "true"}, {"config_version", "8", "8"}, {"flip_metering_off", "true", "true"},
     {"vtable_copy_at_present", "false", "false"},
     {"gpu_wait_late_guard", "true", "true"}, {"gpu_wait_present_first", "false", "false"},
     {"gpu_wait_start_limit", "false", "false"},
@@ -2369,7 +2390,7 @@ const IniKey non_default_ini[] = {
     {"pacing_test_mode", "driver_limiter", "driver_limiter"}, {"unified_hold_share", "0.125", "0.125000"},
     {"unified_queue_law", "false", "false"}, {"unified_queue_rank", "3", "3"}, {"unified_queue_need_frames", "6", "6"},
     {"unified_queue_upstream", "1", "1"}, {"unified_queue_margin_end", "0", "0"}, {"unified_queue_allow_us", "2500", "2500"},
-    {"control_file", "true", "true"}, {"dynamic_mfg_passthrough", "true", "true"}, {"reflex_inject", "true", "true"},
+    {"control_file", "true", "true"}, {"dynamic_mfg_passthrough", "true", "true"},
     {"flip_model_override", "true", "true"}, {"log_level", "debug", "debug"},
     {"csv_enabled", "true", "false"}, // telemetry needs an explicit activation each launch
     {"native_pcl_enabled", "true", "true"}, {"gpu_present_gate_probes", "false", "false"},
@@ -2377,7 +2398,7 @@ const IniKey non_default_ini[] = {
     {"hang_report", "true", "true"}, {"hang_report_dump", "false", "false"}, {"hang_report_test_after_s", "30", "30"},
     {"streamline_compat", "force_false", "force_false"}};
 constexpr size_t non_default_ini_count = sizeof(non_default_ini) / sizeof(non_default_ini[0]);
-static_assert(non_default_ini_count == 63, "the contract lists 63 further keys");
+static_assert(non_default_ini_count == 62, "the contract lists 62 further keys");
 bool IsKeybindKey(const std::string& key) {
     return key == "osd_preset_prev_key" || key == "osd_preset_next_key" || key == "blackout_key" ||
            key == "osd_position_cycle_key" || key == "oled_care_key" || key == "oled_care_all_monitors" ||
@@ -2454,7 +2475,7 @@ void TestIniWritesExactlyTheKeysThatExist() {
     CHECK(!g_config.gpu_queue_probe && g_config.gpu_queue_probe_source == 0 && g_config.unified_queue_margin_end == 0);
     CHECK(g_config.unified_hold_share == 0.125 && !g_config.unified_queue_law && g_config.unified_queue_rank == 3);
     CHECK(g_config.unified_queue_need_frames == 6 && g_config.unified_queue_upstream == 1 && g_config.unified_queue_allow_us == 2500);
-    CHECK(g_config.dynamic_mfg_passthrough && g_config.reflex_inject && g_config.flip_model_override);
+    CHECK(g_config.dynamic_mfg_passthrough && g_config.flip_model_override);
     CHECK(g_config.log_level == "debug" && g_config.native_pcl_enabled && !g_config.csv_enabled);
     CHECK(!g_config.dlss_info_hooks && !g_config.streamline_compat);
     for (const OsdToggle& toggle : osd_toggles)
@@ -2660,7 +2681,7 @@ void TestOnlyTheListedKeysAreLive() {
         CHECK(std::strstr(unknown, "not a live key") != nullptr);
         ++refused;
     }
-    CHECK(refused == 90 - 23); // every key of the section that is not a live one
+    CHECK(refused == 89 - 23); // every key of the section that is not a live one
     SaveConfig();
     CHECK(SectionFields(local_path, "FrameLimiter") == before); // nothing a refused key named changed
     ReleaseStart();CHECK(OwnerShutdown());
@@ -2720,12 +2741,11 @@ void TestDeveloperFieldsAreCountedAndResetOneByOne() {
     g_config.csv_enabled = true;
     g_config.log_level = "debug";
     g_config.osd_enabled = true;
-    g_config.reflex_inject = true;
     CHECK(Config_DeveloperOverrides() == 0);
     Config_ResetDeveloperSettings();
     CHECK(g_config.target_fps == 90 && g_config.pacing_preference == PacingPreference::Smooth);
     CHECK(g_config.developer_settings && g_config.advanced_settings && g_config.csv_enabled);
-    CHECK(g_config.log_level == "debug" && g_config.osd_enabled && g_config.reflex_inject);
+    CHECK(g_config.log_level == "debug" && g_config.osd_enabled);
     ReleaseStart();CHECK(OwnerShutdown());
 }
 
@@ -2970,6 +2990,7 @@ int main() {
     TestRemovedKeysAreNotLiveKeys();
     TestFirstLaunchAndDefaultValuedRemovedKeys();
     TestHookInstallerThreadKeyIsDropped();
+    TestReflexInjectKeyIsDropped();
     TestRemovedPresetKeyIsDropped();
     TestFailedPresetKeyDeletionIsRetriedAtTheNextStart();
     TestRetiredKeysIgnoredAndDropped();

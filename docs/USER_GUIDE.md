@@ -22,12 +22,11 @@ ReLimiter is a frame limiter and pacing tool for NVIDIA G-Sync/VRR displays. It 
 12. [Frame Generation Support](#frame-generation-support)
 13. [Dynamic MFG (DLSS 4.5)](#dynamic-mfg-dlss-45)
 14. [Advanced Settings](#advanced-settings)
-15. [Reflex Injection](#reflex-injection)
-16. [Flip Model Override (DX11)](#flip-model-override-dx11)
-17. [Streamline Compatibility](#streamline-compatibility)
-18. [Telemetry & Logging](#telemetry--logging)
-19. [INI Configuration Reference](#ini-configuration-reference)
-20. [Troubleshooting](#troubleshooting)
+15. [Flip Model Override (DX11)](#flip-model-override-dx11)
+16. [Streamline Compatibility](#streamline-compatibility)
+17. [Telemetry & Logging](#telemetry--logging)
+18. [INI Configuration Reference](#ini-configuration-reference)
+19. [Troubleshooting](#troubleshooting)
 
 Developer-only settings, status lines and log lines are in the [Developer Reference](DEVELOPER_REFERENCE.md).
 
@@ -485,14 +484,6 @@ While a test mode is on, the main view names it instead of the usual pacing line
 
 ---
 
-## Reflex Injection
-
-**Advanced → Inject Reflex Markers** supplies Reflex timing signals for games without native Reflex integration. Available in the 64-bit addon, it is optional, off by default and automatically gives way to native Reflex support.
-
-It enables driver-side Reflex pacing and GPU clock boost, and can provide data for compatible measurement tools. It does not make every game eligible for the GPU waits. If it causes problems, disable it and use the normal pacing fallback.
-
----
-
 ## Flip Model Override (DX11)
 
 **Advanced → Flip Model Override** asks older DX11 games to use modern flip-model presentation. It can help VRR work in games that use older presentation methods.
@@ -597,7 +588,7 @@ The developer keys (the queue measurement and flip metering keys and `pacing_tes
 
 #### Removed and migrated keys
 
-A `relimiter.ini` written by an earlier version (a `config_version` below 7) is read once at the next launch: the settings listed below no longer exist and are ignored, and ReLimiter rewrites the file without them and with `config_version=7`. Your caps (`target_fps`, `background_fps`, `fg_off_fps`), `pacing_preference` and every other setting that still exists are kept. Nothing in an old file enters a test mode: `pacing_test_mode` is never set by the rewrite. When a removed setting held a value other than its old default (for most users only `adaptive_cap=true`), the log names those keys with their values in one line at the `info` level (`Config: settings that no longer exist were ignored: ...`); nothing is logged for settings that held their defaults.
+A `relimiter.ini` written by an earlier version (a `config_version` below 8) is read once at the next launch: the settings listed below no longer exist and are ignored, and ReLimiter rewrites the file without them and with `config_version=8`. Your caps (`target_fps`, `background_fps`, `fg_off_fps`), `pacing_preference` and every other setting that still exists are kept. Nothing in an old file enters a test mode: `pacing_test_mode` is never set by the rewrite. When a removed setting held a value other than its old default (for most users only `adaptive_cap=true`), the log names those keys with their values in one line at the `info` level (`Config: settings that no longer exist were ignored: ...`); nothing is logged for settings that held their defaults.
 
 These keys no longer exist. ReLimiter always behaves as its defaults did, and drops the keys when it rewrites the INI:
 
@@ -608,6 +599,7 @@ These keys no longer exist. ReLimiter always behaves as its defaults did, and dr
 - Measurement experiments: `sleep_status_every_frame`, `gpu_start_probe`, `gpu_priority_probe` and `fg_presenter_probe_us`.
 - Pacer switches: `unified_pacer`, `unified_every_frame_service` and `unified_queue_target_us`. The pacer is on in 64-bit games unless a developer test mode takes over.
 - Hook installation: `hook_installer_thread` (removed at `config_version=7`). ReLimiter always patches from the calling thread, as `false` did: the helper thread that other tools could not pause kept add-ons that must reach every thread, such as MFG Unlock, from installing their hooks.
+- Reflex injection: `reflex_inject` (removed at `config_version=8`). The legacy Reflex marker synthesis feature was removed.
 - OSD readings: `osd_show_pqi`, `osd_show_pqi_breakdown` and `osd_show_smoothness`, and the `show_pqi`, `show_pqi_breakdown` and `show_smoothness` entries of the OSD presets. Jitter replaces PQI, its Breakdown and Smoothness: an INI or preset that had PQI or Smoothness on and has no Jitter setting gets `osd_show_jitter=true` (`show_jitter=true` in a preset). The INI is rewritten without the old keys at any `config_version`; a preset keeps its old entries, which are ignored, until it is saved again.
 - An INI saved before `config_version=5` also moved once to the defaults `unified_queue_law=true`, `gpu_queue_probe=true` and `gpu_queue_probe_source=1` (the queue-based pacer, which only does anything in 64-bit DirectX 12 games); those developer keys still exist, so set them to `false`, `false` and `0` to keep the report-based pacing.
 
@@ -625,7 +617,6 @@ Keys removed by earlier versions are dropped the same way: `pacing_method`, `smo
 | `oled_care_key` | Unassigned | Toggle manual OLED coverage |
 | `oled_care_all_monitors` | true | Cover all monitors during OLED Care |
 | `oled_care_idle_minutes` | 0 | 0 disables automatic activation; otherwise 1–120 minutes |
-| `reflex_inject` | false | Enable optional Reflex injection |
 | `flip_model_override` | false | DX11 flip-model compatibility; restart required |
 | `dlss_info_hooks` | true on 64-bit | DLSS information for the OSD; restart required |
 | `hang_report` | false | A watchdog writes `relimiter_<exe>.hang.txt` and `.hang.dmp` next to the log when no frame has been presented for 20 s (and again at 90 s, at most three per launch); send both files (see [The game stops responding](#the-game-stops-responding)). The report header says whether the game's window is responding, minimised or in the foreground, and how much CPU the process used in the last second, so a hang can be told from a pause (minimised, alt-tab, loading). While it is on, the log is kept at least at `info` for the first 120 s after start-up; a level you pick in the overlay meanwhile is kept and takes effect afterwards. While it is off, none of this runs. Restart required |

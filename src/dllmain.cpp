@@ -15,7 +15,6 @@
 #include "health.h"
 #include "nvapi_hooks.h"
 #include "feedback_device_identity.h"
-#include "reflex_inject.h"
 #include "pcl_hooks.h"
 #include "loadlib_hooks.h"
 #include "streamline_hooks.h"
@@ -868,7 +867,6 @@ static bool RollbackInitialization(HMODULE addon_module) {
     }
 
     if (s_minhook_initialised) {
-        ReflexInject_Shutdown();
         RestoreGameSleepMode();
         NvAPI_ClearFeedbackDevice();
         SwapMgr_ReleaseRuntimeReferences();
@@ -1013,7 +1011,6 @@ static void AddonUninitImpl(HMODULE addon_module) {
 
     // Typed trampolines remain valid after disable. Restore game/driver state
     // only after every admitted detour has drained.
-    ReflexInject_Shutdown();
     RestoreGameSleepMode();
     NvAPI_ClearFeedbackDevice();
     SwapMgr_ReleaseRuntimeReferences();

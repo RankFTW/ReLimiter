@@ -193,7 +193,6 @@ if(RELIMITER_64BIT)
         src/fg_input_observer.cpp
         src/fg_queue_observer.cpp
         src/pcl_hooks.cpp
-        src/reflex_inject.cpp
         src/dlss_presets.cpp
         src/gpu_readiness_d3d12.cpp
         src/gpu_readiness_d3d12_queue.cpp

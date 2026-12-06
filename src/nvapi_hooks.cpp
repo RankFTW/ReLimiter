@@ -2075,8 +2075,7 @@ static NvAPI_Status __cdecl Hook_SetLatencyMarker(IUnknown* dev, NV_LATENCY_MARK
     // render submit markers; any thread), and published here once the marker is the game's own on
     // the presenting device: a call that was suspended across another lifetime (an epoch change, a
     // reset) stamps nothing into it. With the key off: one load and a branch not taken at entry,
-    // nothing here. ReLimiter's own injected markers (reflex_inject.cpp) reach the driver through
-    // the trampoline, never this hook; RTSS markers are not the game's.
+    // nothing here. RTSS markers are not the game's.
     if (!from_rtss)
         MarkerStamps_Publish(stamp_capture, kMarkerDomainNvApi, marker_params.frameID,
                              [] { return FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain::NvApiFrame); });

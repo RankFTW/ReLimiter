@@ -27,7 +27,6 @@
 #include "nvapi_hooks.h"
 #include "vsync_control.h"
 #include "health.h"
-#include "reflex_inject.h"
 #include "presentation_gate.h"
 #include "flip_model.h"
 #include "hw_monitor.h"
@@ -229,9 +228,8 @@ static FgPendingFacts CollectFgPendingFacts() {
     facts.vrr_active = g_pacing_mode.load(std::memory_order_relaxed) == PacingMode::VRR;
     facts.nvapi_route_active = EnfDisp_GetActivePath() == EnforcementPath::NvAPIMarkers;
     facts.pcl_flowing = PCL_MarkersFlowing();
-    facts.reflex_inject_active = ReflexInject_IsActive();
     facts.context_supported = !RuntimeLifecycle_IsStopping() && facts.dx12_active &&
-        facts.nvapi_route_active && !facts.pcl_flowing && !facts.reflex_inject_active && facts.vrr_active;
+        facts.nvapi_route_active && !facts.pcl_flowing && facts.vrr_active;
     facts.streamline_compat = g_config.streamline_compat;
     facts.rtss_markers_active = NvAPI_RtssMarkersActive();
     facts.fg_present_order = g_config.fg_present_order;
@@ -438,10 +436,7 @@ static void DrawPacingSummaryLine(const PacingPipelineSnapshot& pipeline, bool h
     case PacingFallbackReason::NoNativeRoute:
         if (!holding) {
             ImGui::TextColored(gray, "Capped: frame generation pacing needs native NVIDIA Reflex (frames are not held)");
-            if (ReflexInject_IsActive()) {
-                DrawWrappedColoredLine(gray, "Cause: ",
-                    "Turn off Reflex Injection in Advanced settings when using frame generation");
-            } else if (pipeline.route == PacingRoute::PclMarkers || PCL_MarkersFlowing()) {
+            if (pipeline.route == PacingRoute::PclMarkers || PCL_MarkersFlowing()) {
                 DrawWrappedColoredLine(gray, "Cause: ",
                     "Game is using Streamline PCL markers instead of native DirectX 12 Reflex");
             }
@@ -1401,26 +1396,6 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     ImGui::Separator();
     if (g_config.advanced_settings && ImGui::CollapsingHeader("Advanced")) {
 #ifdef _WIN64
-        // Reflex Injection toggle
-        bool inject = g_config.reflex_inject;
-        if (ImGui::Checkbox("Inject Reflex Markers", &inject)) {
-            g_config.reflex_inject = inject;
-            ReflexInject_SetEnabled(inject);
-            config_dirty = true;
-        }
-        HelpTip("Synthesize NVIDIA Reflex markers for non-Reflex games. "
-                "Enables driver-side JIT pacing and GPU clock boost. "
-                "Auto-disables if the game has native Reflex support.");
-
-        // Status indicator
-        if (ReflexInject_IsActive()) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.2f, 0.9f, 0.2f, 1.0f), "(Active)");
-        } else if (g_config.reflex_inject) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "(Waiting for device)");
-        }
-
     #ifdef RELIMITER_DEVELOPER_SETTINGS
         // Native NVIDIA PC Latency collection
         ImGui::Spacing();
@@ -1581,13 +1556,11 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         const char* reflex_str = "None";
         if (native_reflex) reflex_str = "Native";
         else if (pcl_markers) reflex_str = "PCL";
-        else if (ReflexInject_IsActive()) reflex_str = "Injected";
 
         const char* enforce_mode = "None";
         if (native_reflex) enforce_mode = "Marker (SIM_START)";
         else if (pcl_markers) enforce_mode = "PCL (SIM_START)";
-        else if (ReflexInject_IsActive()) enforce_mode = "Injected (Present)";
-        else if (api == ActiveAPI::DX9 || api == ActiveAPI::DX11 || api == ActiveAPI::Vulkan || api == ActiveAPI::OpenGL) enforce_mode = "Present";
+        else if (api == ActiveAPI::DX12 || api == ActiveAPI::DX9 || api == ActiveAPI::DX11 || api == ActiveAPI::Vulkan || api == ActiveAPI::OpenGL) enforce_mode = "Present";
 
         ImGui::Text("API: %s (64-bit)  |  Reflex: %s  |  Streamline: %s",
                     api_name, reflex_str, IsStreamlinePresent() ? "Yes" : "No");
