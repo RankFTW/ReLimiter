@@ -24,9 +24,10 @@ ReLimiter is a frame limiter and pacing tool for NVIDIA G-Sync/VRR displays. It 
 14. [Advanced Settings](#advanced-settings)
 15. [Flip Model Override (DX11)](#flip-model-override-dx11)
 16. [Streamline Compatibility](#streamline-compatibility)
-17. [Telemetry & Logging](#telemetry--logging)
-18. [INI Configuration Reference](#ini-configuration-reference)
-19. [Troubleshooting](#troubleshooting)
+17. [Game Streaming (External Frame Limiters)](#game-streaming-external-frame-limiters)
+18. [Telemetry & Logging](#telemetry--logging)
+19. [INI Configuration Reference](#ini-configuration-reference)
+20. [Troubleshooting](#troubleshooting)
 
 Developer-only settings, status lines and log lines are in the [Developer Reference](DEVELOPER_REFERENCE.md).
 
@@ -502,6 +503,18 @@ For manual INI editing, `streamline_compat=true` uses the normal compatibility p
 
 ---
 
+## Game Streaming (External Frame Limiters)
+
+Game-streaming hosts such as Sunshine-based servers (Vibepollo, Apollo) can cap the game's frame rate to the client's stream rate with RTSS or the NVIDIA driver limiter. Two limiters on one game fight: ReLimiter answers the game's Reflex Sleep itself while it paces, so a Reflex-based external limit never reaches the driver and the game can run far above the stream rate.
+
+While a streaming host signals that its limiter is active, ReLimiter stands aside: it paces nothing and lets the game's own Reflex calls reach the driver, exactly like the developer test mode `reflex_only`. When the signal goes (the stream ends, the client disconnects, or the host exits or crashes), ReLimiter paces again within a fraction of a second, without restarting the game. Your saved settings are never changed, and a game started during a stream starts with ReLimiter standing aside.
+
+The overlay shows `Streaming: the host's frame limiter holds the cap` while this applies (Details adds `Owner: external frame limiter (host signal)`), and at `log_level=info` the log records each change (`Streaming host frame limiter active` / `ended`).
+
+For streaming hosts: the signal is a named kernel object called `ReLimiter_ExternalFrameLimiter` in the `Global\` (preferred; needs a service or an elevated process) or `Local\` namespace. Create it (an event, by convention) when your limiter takes over and close the handle when you give the limit back; it lives exactly as long as your handle, so it also disappears if your process exits. Give it a DACL that lets interactive users open it with `SYNCHRONIZE`.
+
+Nothing changes while no program raises the signal. To keep ReLimiter pacing during streams, set `external_pacing=false` in `relimiter.ini` (read at launch).
+
 ## Telemetry & Logging
 
 Neither recording nor latency collection is required for normal pacing.
@@ -583,6 +596,7 @@ Most settings can be changed through the overlay. For manual changes, close the 
 | `fg_off_fps` | 0 | 0 disables the override; otherwise 30–360 FPS via INI |
 | `vsync_mode` | game | `game`, `off`, `on` |
 | `dynamic_mfg_passthrough` | false | Manual Dynamic MFG compatibility option |
+| `external_pacing` | true | Stand aside while a streaming host's frame limiter is active; see [Game Streaming](#game-streaming-external-frame-limiters). Read at launch. |
 
 The developer keys (the queue measurement and flip metering keys and `pacing_test_mode`) are listed in the [Developer Reference](DEVELOPER_REFERENCE.md#developer-ini-keys). Leave them at their defaults for normal play.
 

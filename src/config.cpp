@@ -452,6 +452,7 @@ void LoadConfig(HMODULE hModule) {
     g_config.unified_queue_margin_end=ReadINIInt(S,"unified_queue_margin_end",kPacingUnifiedQueueMarginEndDefault,P);
     g_config.unified_queue_allow_us=ReadINIInt(S,"unified_queue_allow_us",kPacingUnifiedQueueAllowDefaultUs,P);
     g_config.control_file=ReadINIBool(S,"control_file",false,P);
+    g_config.external_pacing=ReadINIBool(S,"external_pacing",true,P);
     g_config.flip_model_override     = ReadINIBool(S, "flip_model_override", false, P);
     g_config.shared_presets          = ReadINIBool(S, "shared_presets", false, P);
     g_config.dynamic_mfg_passthrough = ReadINIBool(S, "dynamic_mfg_passthrough", false, P);
@@ -678,6 +679,7 @@ static void WriteConfigSnapshot(const ConfigSaveSnapshot& snapshot) {
     WriteINIInt(S, "unified_queue_margin_end", config.unified_queue_margin_end, P);
     WriteINIInt(S, "unified_queue_allow_us", config.unified_queue_allow_us, P);
     WriteINIBool(S, "control_file", config.control_file, P);
+    WriteINIBool(S, "external_pacing", config.external_pacing, P);
 
     // ── Frame Generation ──
     WriteINIBool(S, "dynamic_mfg_passthrough", config.dynamic_mfg_passthrough, P);
@@ -919,6 +921,16 @@ static PacingPipelineConfig PacingPipelineConfigFrom(const Config& config) {
     return pipeline;
 }
 
+// External frame limiter (Config_SetExternalPacing): runtime state, never saved.
+static std::atomic<bool> s_external_pacing{false};
+
+void Config_SetExternalPacing(bool active) {
+    s_external_pacing.store(active, std::memory_order_relaxed);
+    Config_ApplyPacingPipeline();
+}
+
+bool Config_ExternalPacing() noexcept { return s_external_pacing.load(std::memory_order_relaxed); }
+
 void Config_ApplyPacingPipeline() {
     PacingPipelineConfig pipeline = PacingPipelineConfigFrom(g_config);
     // The pacing preference meets the developer keys here, once: the pipeline carries only the effective rank, hold
@@ -937,7 +949,11 @@ void Config_ApplyPacingPipeline() {
     // queue law's probe and feed) follow the same state. It is noted for the Sleep-mode reconcile BEFORE the
     // pipeline exposes it, so a hook that can see the new owner already sees the reconcile pending (an unchanged
     // owner is one load and a branch).
-    pipeline.test_mode = PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings);
+    // An external frame limiter's signal (external_pacing.h) makes the owner reflex_only for its length, leaving the
+    // saved mode as it is.
+    pipeline.test_mode = PacingPipeline_ExternalTestMode(
+        PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings),
+        s_external_pacing.load(std::memory_order_relaxed));
     const bool unified = PacingPipeline_ClampConfig(pipeline).unified;
     NvAPI_PrepareUnifiedKey(unified);
     PacingPipeline_SetConfig(pipeline);
@@ -1186,7 +1202,9 @@ void ApplyConfig() {
         g_config.gpu_present_gate_probes ? 1u : 0u,
         PacingPreference_Text(g_config.pacing_preference), applied.unified_queue_rank, applied.unified_hold_share,
         applied.fg_lead_coverage, applied.fg_lead_floor ? 1u : 0u, PacingTestMode_Text(applied.test_mode));
-    if (applied.test_mode != PacingTestMode::Off)
+    if (Config_ExternalPacing())
+        LOG_INFO("Streaming host frame limiter active: ReLimiter yields pacing (settings unchanged)");
+    else if (applied.test_mode != PacingTestMode::Off)
         LOG_WARN("Diagnostic pacing test mode %s: ReLimiter %s", PacingTestMode_Text(applied.test_mode),
             applied.test_mode == PacingTestMode::ReflexOnly
                 ? "paces nothing, the game's own Reflex runs"
