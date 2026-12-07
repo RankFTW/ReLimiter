@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.1.14
+
+### Presentation and windowing
+
+- **Flip Model Override now upgrades `FLIP_SEQUENTIAL` swapchains to `FLIP_DISCARD` on DirectX 11 and DirectX 12.** Previously, DirectX 11 `FLIP_SEQUENTIAL` swapchains only received `ALLOW_TEARING` and DirectX 12 swapchains were skipped. With **Advanced → Flip Model Override** enabled (still off by default, restart required), both now switch to `FLIP_DISCARD` so DXGI and the driver do not need to preserve back buffer contents after Present. On DirectX 12, only the swap effect changes — buffer count, flags (including `ALLOW_TEARING`), and fullscreen state remain untouched, and the overlay keeps showing `(Active)` across swapchain resizes.
+- **Fixed Fake Fullscreen being skipped when Flip Model Override is also enabled.** Fake Fullscreen now runs before Flip Model Override during swapchain creation so exclusive-fullscreen requests still trigger the borderless window resize.
+
 ## 4.1.13
 
 ### Compatibility
