@@ -22,9 +22,9 @@ ReLimiter is a frame limiter and pacing tool for NVIDIA G-Sync/VRR displays. It 
 12. [Frame Generation Support](#frame-generation-support)
 13. [Dynamic MFG (DLSS 4.5)](#dynamic-mfg-dlss-45)
 14. [Advanced Settings](#advanced-settings)
-15. [Reflex Injection](#reflex-injection)
-16. [Flip Model Override](#flip-model-override)
-17. [Streamline Compatibility](#streamline-compatibility)
+15. [Flip Model Override](#flip-model-override)
+16. [Streamline Compatibility](#streamline-compatibility)
+17. [Game Streaming (External Frame Limiters)](#game-streaming-external-frame-limiters)
 18. [Telemetry & Logging](#telemetry--logging)
 19. [INI Configuration Reference](#ini-configuration-reference)
 20. [Troubleshooting](#troubleshooting)
@@ -485,14 +485,6 @@ While a test mode is on, the main view names it instead of the usual pacing line
 
 ---
 
-## Reflex Injection
-
-**Advanced → Inject Reflex Markers** supplies Reflex timing signals for games without native Reflex integration. Available in the 64-bit addon, it is optional, off by default and automatically gives way to native Reflex support.
-
-It enables driver-side Reflex pacing and GPU clock boost, and can provide data for compatible measurement tools. It does not make every game eligible for the GPU waits. If it causes problems, disable it and use the normal pacing fallback.
-
----
-
 ## Flip Model Override
 
 **Advanced → Flip Model Override** asks older DX11 games to use modern flip-model presentation (`FLIP_DISCARD`). It replaces both the older bitblt presentation methods and the sequential flip model (`FLIP_SEQUENTIAL`), and adds the tearing flag VRR needs where a flip-model game lacks it. It can help VRR work in games that use older presentation methods.
@@ -512,6 +504,18 @@ If FG detection is wrong or missing, try **Advanced → Proactive Streamline Hoo
 For manual INI editing, `streamline_compat=true` uses the normal compatibility preference; `force_false` enables proactive hooks. This is a compatibility option, not routine performance tuning.
 
 ---
+
+## Game Streaming (External Frame Limiters)
+
+Game-streaming hosts such as Sunshine-based servers (Vibepollo, Apollo) can cap the game's frame rate to the client's stream rate with RTSS or the NVIDIA driver limiter. Two limiters on one game fight: ReLimiter answers the game's Reflex Sleep itself while it paces, so a Reflex-based external limit never reaches the driver and the game can run far above the stream rate.
+
+While a streaming host signals that its limiter is active, ReLimiter stands aside: it paces nothing and lets the game's own Reflex calls reach the driver, exactly like the developer test mode `reflex_only`. When the signal goes (the stream ends, the client disconnects, or the host exits or crashes), ReLimiter paces again within a fraction of a second, without restarting the game. Your saved settings are never changed, and a game started during a stream starts with ReLimiter standing aside.
+
+The overlay shows `Streaming: the host's frame limiter holds the cap` while this applies (Details adds `Owner: external frame limiter (host signal)`), and at `log_level=info` the log records each change (`Streaming host frame limiter active` / `ended`).
+
+For streaming hosts: the signal is a named kernel object called `ReLimiter_ExternalFrameLimiter` in the `Global\` (preferred; needs a service or an elevated process) or `Local\` namespace. Create it (an event, by convention) when your limiter takes over and close the handle when you give the limit back; it lives exactly as long as your handle, so it also disappears if your process exits. Give it a DACL that lets interactive users open it with `SYNCHRONIZE`.
+
+Nothing changes while no program raises the signal. To keep ReLimiter pacing during streams, set `external_pacing=false` in `relimiter.ini` (read at launch).
 
 ## Telemetry & Logging
 
@@ -594,12 +598,13 @@ Most settings can be changed through the overlay. For manual changes, close the 
 | `fg_off_fps` | 0 | 0 disables the override; otherwise 30–360 FPS via INI |
 | `vsync_mode` | game | `game`, `off`, `on` |
 | `dynamic_mfg_passthrough` | false | Manual Dynamic MFG compatibility option |
+| `external_pacing` | true | Stand aside while a streaming host's frame limiter is active; see [Game Streaming](#game-streaming-external-frame-limiters). Read at launch. |
 
 The developer keys (the queue measurement and flip metering keys and `pacing_test_mode`) are listed in the [Developer Reference](DEVELOPER_REFERENCE.md#developer-ini-keys). Leave them at their defaults for normal play.
 
 #### Removed and migrated keys
 
-A `relimiter.ini` written by an earlier version (a `config_version` below 7) is read once at the next launch: the settings listed below no longer exist and are ignored, and ReLimiter rewrites the file without them and with `config_version=7`. Your caps (`target_fps`, `background_fps`, `fg_off_fps`), `pacing_preference` and every other setting that still exists are kept. Nothing in an old file enters a test mode: `pacing_test_mode` is never set by the rewrite. When a removed setting held a value other than its old default (for most users only `adaptive_cap=true`), the log names those keys with their values in one line at the `info` level (`Config: settings that no longer exist were ignored: ...`); nothing is logged for settings that held their defaults.
+A `relimiter.ini` written by an earlier version (a `config_version` below 8) is read once at the next launch: the settings listed below no longer exist and are ignored, and ReLimiter rewrites the file without them and with `config_version=8`. Your caps (`target_fps`, `background_fps`, `fg_off_fps`), `pacing_preference` and every other setting that still exists are kept. Nothing in an old file enters a test mode: `pacing_test_mode` is never set by the rewrite. When a removed setting held a value other than its old default (for most users only `adaptive_cap=true`), the log names those keys with their values in one line at the `info` level (`Config: settings that no longer exist were ignored: ...`); nothing is logged for settings that held their defaults.
 
 These keys no longer exist. ReLimiter always behaves as its defaults did, and drops the keys when it rewrites the INI:
 
@@ -610,6 +615,7 @@ These keys no longer exist. ReLimiter always behaves as its defaults did, and dr
 - Measurement experiments: `sleep_status_every_frame`, `gpu_start_probe`, `gpu_priority_probe` and `fg_presenter_probe_us`.
 - Pacer switches: `unified_pacer`, `unified_every_frame_service` and `unified_queue_target_us`. The pacer is on in 64-bit games unless a developer test mode takes over.
 - Hook installation: `hook_installer_thread` (removed at `config_version=7`). ReLimiter always patches from the calling thread, as `false` did: the helper thread that other tools could not pause kept add-ons that must reach every thread, such as MFG Unlock, from installing their hooks.
+- Reflex injection: `reflex_inject` (removed at `config_version=8`). The legacy Reflex marker synthesis feature was removed.
 - OSD readings: `osd_show_pqi`, `osd_show_pqi_breakdown` and `osd_show_smoothness`, and the `show_pqi`, `show_pqi_breakdown` and `show_smoothness` entries of the OSD presets. Jitter replaces PQI, its Breakdown and Smoothness: an INI or preset that had PQI or Smoothness on and has no Jitter setting gets `osd_show_jitter=true` (`show_jitter=true` in a preset). The INI is rewritten without the old keys at any `config_version`; a preset keeps its old entries, which are ignored, until it is saved again.
 - An INI saved before `config_version=5` also moved once to the defaults `unified_queue_law=true`, `gpu_queue_probe=true` and `gpu_queue_probe_source=1` (the queue-based pacer, which only does anything in 64-bit DirectX 12 games); those developer keys still exist, so set them to `false`, `false` and `0` to keep the report-based pacing.
 
@@ -627,7 +633,6 @@ Keys removed by earlier versions are dropped the same way: `pacing_method`, `smo
 | `oled_care_key` | Unassigned | Toggle manual OLED coverage |
 | `oled_care_all_monitors` | true | Cover all monitors during OLED Care |
 | `oled_care_idle_minutes` | 0 | 0 disables automatic activation; otherwise 1–120 minutes |
-| `reflex_inject` | false | Enable optional Reflex injection |
 | `flip_model_override` | false | DX11 flip-model compatibility and DX12 `FLIP_DISCARD`; restart required |
 | `dlss_info_hooks` | true on 64-bit | DLSS information for the OSD; restart required |
 | `hang_report` | false | A watchdog writes `relimiter_<exe>.hang.txt` and `.hang.dmp` next to the log when no frame has been presented for 20 s (and again at 90 s, at most three per launch); send both files (see [The game stops responding](#the-game-stops-responding)). The report header says whether the game's window is responding, minimised or in the foreground, and how much CPU the process used in the last second, so a hang can be told from a pause (minimised, alt-tab, loading). While it is on, the log is kept at least at `info` for the first 120 s after start-up; a level you pick in the overlay meanwhile is kept and takes effect afterwards. While it is off, none of this runs. Restart required |

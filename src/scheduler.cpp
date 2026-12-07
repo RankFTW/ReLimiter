@@ -19,7 +19,6 @@
 #include "streamline_hooks.h"
 #include "streamline_proxy_probe.h"
 #include "pcl_hooks.h"
-#include "reflex_inject.h"
 #include "focus_lock.h"
 #include "blackout.h"
 #include "period_governor.h"
@@ -1893,7 +1892,7 @@ void OnMarker(
     NativeGate_ObserveFrameGeneration(fg_divisor_raw, FrameTimeline_CurrentControllerGeneration());
     runtime.fg_presenting = fg_divisor_raw > 1;
     runtime.fg_smooth_motion = runtime.fg_presenting && IsNvSmoothMotionActive();
-    runtime.native_context_blocked = PCL_MarkersFlowing() || ReflexInject_IsActive();
+    runtime.native_context_blocked = PCL_MarkersFlowing();
     runtime.fg_dynamic = runtime.fg_presenting && !runtime.fg_smooth_motion &&
         Streamline_RouteRejection() == FgRouteRejection::Dynamic;
 

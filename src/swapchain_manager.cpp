@@ -10,7 +10,6 @@
 #include "flush.h"
 #include "health.h"
 #include "vk_enforce.h"
-#include "reflex_inject.h"
 #include "pcl_hooks.h"
 #include "streamline_hooks.h"
 #include "wake_guard.h"
@@ -250,7 +249,6 @@ static void NotifySubsystemsInit(uint64_t native_handle, ActiveAPI api, HWND hwn
     if (api == ActiveAPI::DX12 || api == ActiveAPI::DX11) {
         OnInitSwapchain(reinterpret_cast<void*>(native_handle));
         VkEnforce_Init();  // present-based fallback for non-marker games
-        ReflexInject_Init();
     } else if (api == ActiveAPI::DX9) {
         VkEnforce_Init();  // present-based enforcement (API-agnostic)
 
@@ -260,7 +258,6 @@ static void NotifySubsystemsInit(uint64_t native_handle, ActiveAPI api, HWND hwn
     } else if (api == ActiveAPI::Vulkan) {
         SetVkSwapchainValid(true);
         VkEnforce_Init();
-        ReflexInject_Init();
 
         // Vulkan has no DXGI — the correlator's GetFrameStatistics,
         // PresentCount, and SyncQPCTime don't exist. Disable it up front
@@ -291,7 +288,6 @@ static void NotifySubsystemsDestroy(bool full_teardown, ActiveAPI old_api) {
     if (full_teardown) {
         StopVBlankThread();
         DispRes_OnSwapchainDestroy();
-        ReflexInject_Shutdown();
         Streamline_ResetLifetime();
     }
     FLC_OnSwapchainDestroy();
@@ -309,7 +305,6 @@ static void NotifySubsystemsDestroy(bool full_teardown, ActiveAPI old_api) {
         }
     } else if (old_api == ActiveAPI::Vulkan) {
         if (full_teardown) {
-            ReflexInject_Shutdown();
             VkEnforce_Shutdown();
             SetVkSwapchainValid(false);
         }

@@ -110,6 +110,8 @@ set(ADDON_SOURCES
     src/gpu_present_gate.cpp
     src/control_file.cpp
     src/control_file.h
+    src/external_pacing.cpp
+    src/external_pacing.h
     src/nvapi_marker_census.h
     src/present_association.cpp
     src/vsync_control.cpp
@@ -193,7 +195,6 @@ if(RELIMITER_64BIT)
         src/fg_input_observer.cpp
         src/fg_queue_observer.cpp
         src/pcl_hooks.cpp
-        src/reflex_inject.cpp
         src/dlss_presets.cpp
         src/gpu_readiness_d3d12.cpp
         src/gpu_readiness_d3d12_queue.cpp

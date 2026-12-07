@@ -15,7 +15,6 @@
 #include "health.h"
 #include "nvapi_hooks.h"
 #include "feedback_device_identity.h"
-#include "reflex_inject.h"
 #include "pcl_hooks.h"
 #include "loadlib_hooks.h"
 #include "streamline_hooks.h"
@@ -54,6 +53,7 @@
 #include "native_present_gate.h"
 #include "gpu_present_gate.h"
 #include "control_file.h"
+#include "external_pacing.h"
 #include "gpu_queue_probe.h"
 #include "fg_present_order.h"
 #include "gpu_hold_order.h"
@@ -365,6 +365,10 @@ static void on_present_impl(reshade::api::command_queue* queue,
     // Developer control file: queued harness commands run here, on the
     // thread that owns g_config, as the OSD's edits do.
     ControlFile_OnPresent();
+
+    // External frame limiter (a streaming host's limit): a raised or cleared
+    // signal is applied here, on the thread that owns g_config.
+    ExternalPacing_OnPresent();
 
     // Native PCL waits for meaningful latency activity so the ETW session
     // does not ingest the game's unrelated startup burst. Markerless games
@@ -723,6 +727,7 @@ static bool DoInit(HMODULE hModule, HMODULE reshade_module) {
         }
         if(!GpuPresent_Start())LOG_WARN("GPU Present deadline worker unavailable; experimental gate disabled");
         if(!ControlFile_Start(hModule))LOG_WARN("Control file unavailable");
+        if(!ExternalPacing_Start())LOG_WARN("External frame limiter watch unavailable; ReLimiter keeps pacing");
         // Publish callbacks only after every fallible worker/subsystem has been
         // created, minimizing partial-initialization rollback exposure.
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
@@ -799,6 +804,7 @@ static bool StopOwnedProducers() {
     auxiliary_workers_stopped = GpuQueueProbe_Shutdown(5000) && auxiliary_workers_stopped;
     auxiliary_workers_stopped = FgPresentOrder_Shutdown(2000) && auxiliary_workers_stopped;
     auxiliary_workers_stopped = ControlFile_Stop() && auxiliary_workers_stopped;
+    auxiliary_workers_stopped = ExternalPacing_Stop() && auxiliary_workers_stopped;
     auxiliary_workers_stopped =
         NGXHooks_BeginShutdown() && auxiliary_workers_stopped;
     auxiliary_workers_stopped =
@@ -873,7 +879,6 @@ static bool RollbackInitialization(HMODULE addon_module) {
     }
 
     if (s_minhook_initialised) {
-        ReflexInject_Shutdown();
         RestoreGameSleepMode();
         NvAPI_ClearFeedbackDevice();
         SwapMgr_ReleaseRuntimeReferences();
@@ -1018,7 +1023,6 @@ static void AddonUninitImpl(HMODULE addon_module) {
 
     // Typed trampolines remain valid after disable. Restore game/driver state
     // only after every admitted detour has drained.
-    ReflexInject_Shutdown();
     RestoreGameSleepMode();
     NvAPI_ClearFeedbackDevice();
     SwapMgr_ReleaseRuntimeReferences();
