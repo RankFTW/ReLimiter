@@ -1,5 +1,5 @@
-// Production flip_model.cpp tests (C++17, Windows): which DX11 swap effects the Flip Model
-// Override replaces with FLIP_DISCARD, the buffer count, tearing flag and fullscreen state it
+// Production flip_model.cpp tests (C++17, Windows): which DX11 and D3D12 swap effects the Flip
+// Model Override replaces with FLIP_DISCARD, the buffer count, tearing flag and fullscreen state it
 // writes back, and its Active/Native status. They do not create a swapchain, check the factory's
 // tearing support, or prove that a game runs with the upgraded descriptor; that needs a live game.
 #include "flip_model.h"
@@ -96,6 +96,30 @@ void TestFlipDiscardIsNative() {
     CHECK(FlipModel_WasApplied());
 }
 
+void TestD3D12() {
+    g_config.flip_model_override = false;
+    uint32_t off = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    CHECK(!FlipModel_TryUpgradeD3D12(off));
+    CHECK(off == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+
+    g_config.flip_model_override = true;
+    Desc reset{DXGI_SWAP_EFFECT_FLIP_DISCARD, kAllowTearing, 2, false};  // clears the applied status
+    CHECK(!Upgrade(&reset));
+    CHECK(!FlipModel_WasApplied());
+
+    uint32_t sequential = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    CHECK(FlipModel_TryUpgradeD3D12(sequential));
+    CHECK(sequential == DXGI_SWAP_EFFECT_FLIP_DISCARD);
+    CHECK(FlipModel_WasApplied());
+
+    // ResizeBuffers re-enters with the upgraded swap effect: unchanged, still reported as applied.
+    uint32_t resized = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    CHECK(!FlipModel_TryUpgradeD3D12(resized));
+    CHECK(resized == DXGI_SWAP_EFFECT_FLIP_DISCARD);
+    CHECK(FlipModel_WasApplied());
+    CHECK(FlipModel_IsNativeFlip());
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +127,7 @@ int main() {
     TestBitbltUpgrades();
     TestFlipSequentialUpgrades();  // before the FLIP_DISCARD case: native status is sticky
     TestFlipDiscardIsNative();
+    TestD3D12();
     std::puts("flip_model: all tests passed");
     return 0;
 }

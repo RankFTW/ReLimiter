@@ -2,10 +2,11 @@
 
 #include <cstdint>
 
-// DX11 flip model override — forces bitblt and FLIP_SEQUENTIAL swapchains to
-// FLIP_DISCARD to enable true VRR operation and eliminate DWM composition latency.
+// Flip model override — forces DX11 bitblt and FLIP_SEQUENTIAL swapchains to
+// FLIP_DISCARD to enable true VRR operation and eliminate DWM composition latency,
+// and D3D12 FLIP_SEQUENTIAL swapchains to FLIP_DISCARD.
 
-// Attempt to upgrade a bitblt or FLIP_SEQUENTIAL swapchain descriptor to FLIP_DISCARD.
+// DX11: attempt to upgrade a bitblt or FLIP_SEQUENTIAL swapchain descriptor to FLIP_DISCARD.
 // A FLIP_DISCARD swapchain only gets the ALLOW_TEARING flag added when it lacks it.
 // Called from the ReShade create_swapchain event before the swapchain is created.
 // Parameters are the raw DXGI_SWAP_EFFECT and DXGI_SWAP_CHAIN_FLAG values
@@ -14,6 +15,11 @@
 // Returns true if the descriptor was modified (caller should apply changes).
 bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
                            uint32_t& buffer_count, bool& fullscreen_state);
+
+// D3D12: upgrade a FLIP_SEQUENTIAL swapchain descriptor to FLIP_DISCARD.
+// Changes the swap effect only; flags, buffer count and fullscreen state are left
+// as the game set them. Returns true if the descriptor was modified.
+bool FlipModel_TryUpgradeD3D12(uint32_t& swap_effect);
 
 // Returns true if the last swapchain creation was upgraded to FLIP_DISCARD
 // (or had ALLOW_TEARING added).

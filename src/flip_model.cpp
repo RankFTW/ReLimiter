@@ -145,6 +145,24 @@ bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
     return true;
 }
 
+bool FlipModel_TryUpgradeD3D12(uint32_t& swap_effect) {
+    if (!g_config.flip_model_override) return false;
+
+    // ResizeBuffers re-enters here with the swapchain's current (already upgraded)
+    // swap effect, so s_applied is only ever set, never cleared, on this path.
+    if (swap_effect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) {
+        LOG_INFO("FlipModel: D3D12 swapchain uses %s, no override needed", SwapEffectName(swap_effect));
+        s_native_flip.store(true, std::memory_order_relaxed);
+        return false;
+    }
+
+    // Swap effect only: buffer count, flags and fullscreen state stay as the game set them.
+    swap_effect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    LOG_INFO("FlipModel: upgraded D3D12 FLIP_SEQUENTIAL → FLIP_DISCARD");
+    s_applied.store(true, std::memory_order_relaxed);
+    return true;
+}
+
 bool FlipModel_WasApplied() {
     return s_applied.load(std::memory_order_relaxed);
 }
