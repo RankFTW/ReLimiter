@@ -34,7 +34,6 @@ struct FgPendingFacts {
     bool dx12_active = true;
     bool nvapi_route_active = true;
     bool pcl_flowing = false;
-    bool reflex_inject_active = false;
     bool streamline_compat = false;
     bool rtss_markers_active = false;
 
@@ -281,9 +280,6 @@ inline void FgPending_FormatCause(const FgPendingFacts& facts, char* out, size_t
             std::snprintf(out, size, "Frame generation pacing needs DirectX 12");
         } else if (!facts.vrr_active) {
             std::snprintf(out, size, "Frame generation pacing needs VRR / G-Sync");
-        } else if (facts.reflex_inject_active) {
-            std::snprintf(out, size,
-                "Turn off Reflex Injection in Advanced settings — frame generation pacing needs native NVIDIA Reflex");
         } else if (facts.pcl_flowing || !facts.nvapi_route_active) {
             std::snprintf(out, size, "Frame generation pacing needs native DirectX 12 NVIDIA Reflex markers");
         } else {

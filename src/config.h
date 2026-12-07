@@ -79,6 +79,7 @@ struct Config {
     bool gpu_present_gate_probes = true;              // developer: GPU queue-wait pre/post timestamp bracket
     bool flip_metering_off = false; // developer: off (default) | on; NvAPI_D3D12_SetFlipConfig is hidden from the game, so frame generation never asks the driver to space a batch, presents each frame itself and is paced by present-first ordering and the flip gate (64-bit, from the next launch); for a system whose driver accepts a frame generation batch and does not space its flips, and to reproduce that state; where the driver spaces the batch it costs frame rate and latency (nvapi_hooks.cpp, the flip metering block)
     bool vtable_copy_at_present = true; // on (default) | off, the developer A/B value; on, a native swapchain object that has no copy yet gets ReLimiter's private vtable (the native Present entry, vtable_copy.h) at its first present event instead of at its selection during swapchain creation, so a layer above that inspects the native object when the creation call returns to it (MFG Unlocker takes only an object whose vtable is DXGI's own) finds it as DXGI made it (DXGI swapchains, from the next swapchain). Saved, as fg_flip_gate_cover
+    bool external_pacing = true; // on (default) | off; while a program that limits the frame rate itself (a game-streaming host's RTSS or driver limiter) raises the named signal of external_pacing.h, ReLimiter paces nothing, as pacing_test_mode reflex_only, and paces again when the signal goes; nothing changes while no program raises it; the saved settings are never touched (from the next launch)
     bool control_file = false; // developer: off (default) | on; a test harness drives ReLimiter through relimiter_control.txt next to the INI (control_file.h) (from the next launch)
     bool gpu_queue_probe = kPacingGpuQueueProbeDefault; // developer measurement: on (default) | off; 64-bit DX12; per frame the presenting queue's submissions, empty time and margins (pacing CSV gq_*); nothing runs without a Direct3D 12 presenting queue
     int gpu_queue_probe_source = kPacingGpuQueueProbeSourceDefault; // developer: 0–1, default 1; 1 lets the queue probe adopt the queue that carries the frame's rendering by following per-frame fence dependencies from the presenting queue (64-bit DX12; effective only with the probe on; 0 on Win32)
@@ -114,9 +115,6 @@ struct Config {
     int unified_queue_upstream = kPacingUnifiedQueueUpstreamDefault; // developer: 0–1, default 0 (off); 1 stamps the game's render markers locally as telemetry, no decision reads them (64-bit only; 0 on Win32); a saved 2 or 3 loads as 1
     int unified_queue_margin_end = kPacingUnifiedQueueMarginEndDefault; // developer: 0–1, default 1; the queue probe's margin scalar of a frame is the minimum of the per-submission bracket lower ends (1) or of their midpoints (0, a comparison) (64-bit DX12; 0 on Win32)
     int unified_queue_allow_us = kPacingUnifiedQueueAllowDefaultUs; // developer: 0–20000 µs, default 4000; with the queue law, the queue margin M the law allows
-
-    // Reflex Injection
-    bool reflex_inject = false;         // Synthesize Reflex markers for non-Reflex games
 
     // Flip Model Override (DX11)
     bool flip_model_override = false;   // Force DXGI_SWAP_EFFECT_FLIP_DISCARD on DX11 bitblt and FLIP_SEQUENTIAL swapchains
@@ -321,6 +319,13 @@ void Config_ApplyPacingPipeline();
 // in error for an unknown or launch-only key or an unparsable value. The
 // caller holds the config owner lock (below).
 bool Config_SetLiveKey(const char* key, const char* value, char* error, size_t error_size);
+
+// External frame limiter (external_pacing.h): while true, Config_ApplyPacingPipeline publishes pacing_test_mode
+// reflex_only whatever the saved mode (PacingPipeline_ExternalTestMode), so ReLimiter paces nothing; g_config and the
+// INI keep their values. Set only by the config owner (under the owner lock below); it publishes the pipeline at once.
+// Read anywhere.
+void Config_SetExternalPacing(bool active);
+bool Config_ExternalPacing() noexcept;
 
 // Serializes the live editors of g_config across threads: the OSD callbacks
 // (DrawSettings and DrawOSD, run by every ReShade runtime on its own present

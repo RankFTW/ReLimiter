@@ -234,6 +234,15 @@ constexpr PacingTestMode PacingPipeline_EffectiveTestMode(PacingTestMode saved, 
         : PacingTestMode::Off;
 }
 
+// The owner of pacing while an external frame limiter claims the frame rate (external_pacing.h): reflex_only, so
+// ReLimiter paces nothing and the game's Reflex Sleep reaches the driver, whose Sleep a Reflex-based external limit
+// (RTSS's Reflex limiter, the driver's own) needs; a developer test mode yields to it. Without the signal, the
+// effective test mode as it is.
+constexpr PacingTestMode PacingPipeline_ExternalTestMode(PacingTestMode effective, bool external) noexcept
+{
+    return external ? PacingTestMode::ReflexOnly : effective;
+}
+
 // The interval a Reflex report poll clamps its stage samples against while no effective interval is known: the cap's,
 // else 60 FPS. Test mode reflex_only reads no cap (its frames are uncapped pass-through, the saved cap stays untouched),
 // so it gets the uncapped fallback.

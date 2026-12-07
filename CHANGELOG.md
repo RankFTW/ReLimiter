@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.1.13
+
+### Compatibility
+
+- **Stands aside for game-streaming frame limiters.** While a streaming host (for example Vibepollo) signals that its RTSS or NVIDIA driver frame limiter is active, ReLimiter paces nothing and lets the game's Reflex calls reach the driver, so the stream's cap holds instead of the game running far above it. ReLimiter paces again as soon as the signal goes, including when the host disconnects or exits, without a game restart and without changing saved settings. Nothing changes unless a host raises the signal; `external_pacing=false` opts out.
+
+## 4.1.12
+
+### Cleanup
+
+- **Removed legacy Reflex Injection (`Advanced -> Inject Reflex Markers` / `reflex_inject`).** The old marker-synthesis toggle did not implement real Reflex pacing and could conflict with ReLimiter's own timing; it has been removed from the overlay, configuration (`config_version=8`), and runtime. Existing `relimiter.ini` files drop `reflex_inject` automatically on next launch.
+- **Details readout for non-Reflex DirectX 12 games.** DirectX 12 titles without native Reflex markers now report `Enforce: Present` instead of `None`.
+
 ## 4.1.11
 
 ### Frame generation

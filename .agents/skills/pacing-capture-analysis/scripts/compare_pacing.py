@@ -86,7 +86,7 @@ INI_KEYS = frozenset({
     "gpu_wait_ab_interleave_s", "gpu_queue_probe", "gpu_queue_probe_source", "pacing_test_mode",
     "unified_hold_share", "unified_queue_law", "unified_queue_rank", "unified_queue_need_frames",
     "unified_queue_upstream", "unified_queue_margin_end", "unified_queue_allow_us", "control_file",
-    "dynamic_mfg_passthrough", "reflex_inject", "flip_model_override", "log_level", "csv_enabled",
+    "external_pacing", "dynamic_mfg_passthrough", "flip_model_override", "log_level", "csv_enabled",
     "native_pcl_enabled", "gpu_present_gate_probes", "dlss_info_hooks", "hang_report", "hang_report_dump",
     "hang_report_test_after_s", "streamline_compat",
     "osd_show_clock",

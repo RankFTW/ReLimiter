@@ -136,11 +136,6 @@ void TestRouteRejectionAndContext() {
 
     facts = HealthyBaseline();
     facts.context_supported = false;
-    facts.reflex_inject_active = true;
-    CHECK(Contains(CauseOf(facts), "Reflex Injection"));
-
-    facts = HealthyBaseline();
-    facts.context_supported = false;
     facts.pcl_flowing = true;
     CHECK(Contains(CauseOf(facts), "native DirectX 12 NVIDIA Reflex"));
 

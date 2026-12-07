@@ -7,7 +7,6 @@
 #include "pacing_resolver.h"
 #include "pcl_hooks.h"
 #include "presentation_gate.h"
-#include "reflex_inject.h"
 #include "runtime_lifecycle.h"
 #include "streamline_hooks.h"
 #include "swapchain_manager.h"
@@ -27,7 +26,7 @@ NativeGateContext NativeGate_GetContext(int64_t now_qpc) noexcept
     context.supported = !RuntimeLifecycle_IsStopping() &&
         SwapMgr_GetActiveAPI() == ActiveAPI::DX12 &&
         EnfDisp_GetActivePath() == EnforcementPath::NvAPIMarkers &&
-        !PCL_MarkersFlowing() && !ReflexInject_IsActive() &&
+        !PCL_MarkersFlowing() &&
         g_pacing_mode.load(std::memory_order_relaxed) == PacingMode::VRR;
     // Reuse the scheduler's already-resolved FG/DRS/Smooth Motion snapshot.
     // Never query the loader or spin on a DRS seqlock from the native wait.

@@ -197,9 +197,6 @@ void OLEDCare_SetConfig(bool, int) {}
 // display_state.cpp publishes the limiter's cap from the saved one; here no display is detected, so it is the saved one.
 void DisplayState_PublishTargetFps() noexcept { g_user_target_fps.store(g_config.target_fps); }
 void VSync_ApplyOpenGL() {}
-#ifdef _WIN64
-void ReflexInject_SetEnabled(bool) noexcept {}
-#endif
 void Log_SetLevel(LogLevel level) { config_test::applied_log_level = static_cast<int>(level); }
 LogLevel Log_ParseLevel(const char* text) {
     for (const LogLevel level : { LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug }) {
@@ -444,8 +441,10 @@ bool ListedInLine(const std::string& line, const char* key, const char* value) {
 void CheckPipelineMatchesConfig() {
     const PacingPipelineConfig pipeline = PacingPipeline_GetConfig();
     const bool is64 = sizeof(void*) == 8;
-    // The owner is derived from the effective test mode (developer_settings gate): 64-bit and no test mode.
-    const PacingTestMode mode = PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings);
+    // The owner is derived from the effective test mode (developer_settings gate, then an external frame limiter's
+    // signal, which makes it reflex_only): 64-bit and no test mode.
+    const PacingTestMode mode = PacingPipeline_ExternalTestMode(
+        PacingPipeline_EffectiveTestMode(g_config.pacing_test_mode, g_config.developer_settings), Config_ExternalPacing());
     const bool unified = is64 && mode == PacingTestMode::Off;
     CHECK(pipeline.test_mode == mode);
     CHECK(pipeline.unified == unified);
@@ -498,6 +497,7 @@ void TestPacingPipelineDefaults() {
     CHECK(PacingPipeline_Unified() == is64 && PacingPipeline_TestMode() == PacingTestMode::Off);
     CHECK(PacingPipeline_SleepBypass());
     CHECK(!g_config.flip_metering_off && !g_config.control_file);
+    CHECK(g_config.external_pacing && !Config_ExternalPacing()); // watched by default, no signal until one is raised
     // The queue probe, the queue law and the probe's source key are on by default (one constant each).
     CHECK(g_config.gpu_queue_probe && kPacingGpuQueueProbeDefault);
     CHECK(g_config.unified_hold_share == 0.0 && kPacingUnifiedHoldShareDefault == 0.0);
@@ -548,7 +548,7 @@ void TestPacingPipelineDefaults() {
     CHECK(Value(local_path, "FrameLimiter", "flip_metering_off") == "false");
     CHECK(Value(local_path, "FrameLimiter", "control_file") == "false");
     CHECK(Value(local_path, "FrameLimiter", "developer_settings") == "false");
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(Value(local_path, "FrameLimiter", "pacing_preference") == "balanced");
     CHECK(Value(local_path, "FrameLimiter", "pacing_test_mode") == "off");
     CHECK(Value(local_path, "FrameLimiter", "gpu_present_gate_probes") == "true");
@@ -570,7 +570,7 @@ void TestQueueDefaultsMigration() {
     CheckPipelineMatchesConfig();
     CHECK(g_gpu_queue_probe.load() == is64 && g_gpu_queue_law_feed.load() == is64);
     CHECK(g_gpu_queue_probe_source.load() == (is64 ? 1 : 0));
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(Value(local_path, "FrameLimiter", "unified_queue_law") == "true");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe") == "true");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe_source") == "1");
@@ -581,7 +581,7 @@ void TestQueueDefaultsMigration() {
     Reset(false, false, {{"gpu_queue_probe_source", "0"}});
     CHECK(g_config.unified_queue_law && g_config.gpu_queue_probe && g_config.gpu_queue_probe_source == 1);
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe_source") == "1");
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     ReleaseStart();CHECK(OwnerShutdown());
 
     // Keys the old INI does not carry take the new defaults.
@@ -598,14 +598,14 @@ void TestQueueDefaultsMigration() {
     CHECK(Value(local_path, "FrameLimiter", "unified_queue_law") == "false");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe") == "false");
     CHECK(Value(local_path, "FrameLimiter", "gpu_queue_probe_source") == "0");
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(Config_DeveloperOverrides() == 3);
     ReleaseStart();CHECK(OwnerShutdown());
 
-    // A first launch (no INI at all) takes the defaults and writes version 7.
+    // A first launch (no INI at all) takes the defaults and writes version 8.
     Reset();
     CHECK(g_config.unified_queue_law && g_config.gpu_queue_probe && g_config.gpu_queue_probe_source == 1);
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     ReleaseStart();CHECK(OwnerShutdown());
 }
 
@@ -1427,6 +1427,59 @@ void TestPacingPreference() {
 // counted in the developer overrides and reset by the developer reset; the effective mode takes the ownership from
 // the unified pacer and the Reflex Sleep bypass, and each mode leaves every other published observer as the production
 // default does except the two the owner gates (the law's feed and `unified`).
+// External frame limiter (external_pacing.h): while its signal is applied the owner is reflex_only (nothing paced,
+// the driver's Sleep runs), whatever the saved or the developer mode; when it goes, the configured owner is back. The
+// saved settings never change: no developer override is counted and the INI keeps the saved mode.
+void TestExternalPacingYieldsWithoutTouchingSettings() {
+    const bool wide = sizeof(void*) == 8;
+    Reset();
+    CHECK(!Config_ExternalPacing() && PacingPipeline_TestMode() == PacingTestMode::Off);
+    Config_SetExternalPacing(true);
+    CHECK(Config_ExternalPacing());
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::ReflexOnly);
+    CHECK(!PacingPipeline_Unified() && !PacingPipeline_SleepBypass());
+    CHECK(g_config.pacing_test_mode == PacingTestMode::Off && !g_config.developer_settings);
+    CHECK(Config_DeveloperOverrides() == 0);
+    CheckPipelineMatchesConfig();
+    // A live edit while the signal is up publishes through the same rule: still reflex_only.
+    {
+        char error[128] = {};
+        CHECK(Config_SetLiveKey("target_fps", "90", error, sizeof(error)));
+        CHECK(PacingPipeline_TestMode() == PacingTestMode::ReflexOnly);
+        CheckPipelineMatchesConfig();
+    }
+    Config_SetExternalPacing(false);
+    CHECK(!Config_ExternalPacing());
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::Off && PacingPipeline_Unified() == wide);
+    CHECK(PacingPipeline_SleepBypass());
+    CheckProductionDefaults();
+    // Saved while the signal was up, the INI holds the user's mode, never reflex_only.
+    Config_SetExternalPacing(true);
+    ReleaseStart();CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "pacing_test_mode") == "off");
+    CHECK(Value(local_path, "FrameLimiter", "developer_settings") == "false");
+    Config_SetExternalPacing(false);
+
+    // A developer test mode yields to the signal and is back after it.
+    Reset(false, false, {{"developer_settings", "true"}, {"pacing_test_mode", "driver_limiter"}});
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::DriverLimiter);
+    Config_SetExternalPacing(true);
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::ReflexOnly);
+    CHECK(g_config.pacing_test_mode == PacingTestMode::DriverLimiter);
+    CheckPipelineMatchesConfig();
+    Config_SetExternalPacing(false);
+    CHECK(PacingPipeline_TestMode() == PacingTestMode::DriverLimiter);
+    CheckPipelineMatchesConfig();
+    ReleaseStart();CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "pacing_test_mode") == "driver_limiter");
+
+    // The key: on by default, saved as loaded.
+    Reset(false, false, {{"external_pacing", "false"}});
+    CHECK(!g_config.external_pacing);
+    ReleaseStart();CHECK(OwnerShutdown());
+    CHECK(Value(local_path, "FrameLimiter", "external_pacing") == "false");
+}
+
 void TestPacingTestMode() {
     const bool wide = sizeof(void*) == 8;
     struct Case { const char* text; PacingTestMode expected; };
@@ -1542,7 +1595,7 @@ constexpr RemovedSetting removed_settings[] = {
     {"gpu_wait_headroom_us", "2000", "1000"}};
 static_assert(sizeof(removed_settings) / sizeof(removed_settings[0]) == 30, "the contract lists 30 removed settings");
 
-// No removed key is on the fake disk, in any section of the INI, and the INI is at version 7.
+// No removed key is on the fake disk, in any section of the INI, and the INI is at version 8.
 void CheckNoRemovedKeysOnDisk() {
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1554,7 +1607,8 @@ void CheckNoRemovedKeysOnDisk() {
     }
     for (const RemovedSetting& setting : removed_settings) CHECK(Value(local_path, "FrameLimiter", setting.key).empty());
     CHECK(Value(local_path, "FrameLimiter", "hook_installer_thread").empty());
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "reflex_inject").empty());
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
 }
 // A version-5 INI as an earlier build wrote it: the kept settings the user set, every removed key away from its default.
 std::vector<IniEntry> OldIniWithRemovedKeys(const char* developer_settings, const char* test_mode) {
@@ -1823,6 +1877,29 @@ void TestHookInstallerThreadKeyIsDropped() {
     CheckNoRemovedKeysOnDisk();
 }
 
+// config_version 8 removed reflex_inject: false (its old default) is dropped quietly; true is named once; neither returns.
+void TestReflexInjectKeyIsDropped() {
+    Reset(false, false, {{"config_version", "7"}, {"target_fps", "75"}, {"reflex_inject", "false"}});
+    CHECK(!Config_IsFirstLaunch() && RemovedInfoLine().empty() && g_config.target_fps == 75);
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+    CHECK(Value(local_path, "FrameLimiter", "target_fps") == "75");
+
+    Reset(false, false, {{"config_version", "7"}, {"hook_installer_thread", "false"}, {"reflex_inject", "true"}});
+    CHECK(RemovedInfoLine() == std::string(removed_info_prefix) + "reflex_inject=true");
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+    Relaunch(); // the rewritten file, at version 8
+    CHECK(RemovedInfoLine().empty());
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+
+    Reset(false, false, {{"config_version", "8"}, {"reflex_inject", "true"}});
+    CHECK(RemovedInfoLine().empty());
+    ReleaseStart();CHECK(OwnerShutdown());
+    CheckNoRemovedKeysOnDisk();
+}
+
 // ── The preset key of the removed OSD element ──
 // The OSD_Preset_<n> sections live outside [FrameLimiter], so the start-up wipe never reached them: the version step
 // deletes show_adaptive_smoothing there (local INI and shared presets file) at every start, and writes nothing else.
@@ -1901,7 +1978,7 @@ void TestRemovedPresetKeyIsDropped() {
     CHECK(EntriesOf(shared_path) == 0);
     ReleaseStart();CHECK(OwnerShutdown());
     CHECK(PresetFields(local_path) == AsFields(PresetSections(local_path, false)));
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
 
     // (2) shared_presets on, the key in the SHARED presets file (and none in the local INI): gone there, the other
     // fields unchanged, the shared presets loaded intact.
@@ -1968,7 +2045,7 @@ void TestFailedPresetKeyDeletionIsRetriedAtTheNextStart() {
     CHECK(Value(shared_path, "OSD_Preset_1", "show_adaptive_smoothing") == "true");
     CHECK(Value(shared_path, "OSD_Preset_2", "show_adaptive_smoothing") == "false");
     CHECK(PresetFields(shared_path) == AsFields(PresetSections(shared_path, true)));
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     CHECK(PresetFields(local_path).empty());
     ReleaseStart();CHECK(OwnerShutdown());
     fail_path.clear();
@@ -1986,7 +2063,7 @@ void TestFailedPresetKeyDeletionIsRetriedAtTheNextStart() {
     CHECK(WarnCount(warning) == 1 && WarnCount(local_path) == 1);
     CHECK(PresetFields(local_path) == AsFields(PresetSections(local_path, true)));
     CheckPresetsIntact();
-    CHECK(Value(local_path, "FrameLimiter", "config_version") == "7");
+    CHECK(Value(local_path, "FrameLimiter", "config_version") == "8");
     ReleaseStart();CHECK(OwnerShutdown());
     fail_delete_path.clear();
     Relaunch();
@@ -2358,7 +2435,7 @@ const IniKey non_default_ini[] = {
     {"shared_presets", "false", "false"}, // true is the shared-file variant below
     {"osd_preset_prev_key", "F1", "F1"}, {"osd_preset_next_key", "F2", "F2"}, {"blackout_key", "F3", "F3"},
     {"pacing_preference", "smooth", "smooth"}, {"advanced_settings", "true", "true"},
-    {"developer_settings", "true", "true"}, {"config_version", "7", "7"}, {"flip_metering_off", "true", "true"},
+    {"developer_settings", "true", "true"}, {"config_version", "8", "8"}, {"flip_metering_off", "true", "true"},
     {"vtable_copy_at_present", "false", "false"},
     {"gpu_wait_late_guard", "true", "true"}, {"gpu_wait_present_first", "false", "false"},
     {"gpu_wait_start_limit", "false", "false"},
@@ -2369,7 +2446,7 @@ const IniKey non_default_ini[] = {
     {"pacing_test_mode", "driver_limiter", "driver_limiter"}, {"unified_hold_share", "0.125", "0.125000"},
     {"unified_queue_law", "false", "false"}, {"unified_queue_rank", "3", "3"}, {"unified_queue_need_frames", "6", "6"},
     {"unified_queue_upstream", "1", "1"}, {"unified_queue_margin_end", "0", "0"}, {"unified_queue_allow_us", "2500", "2500"},
-    {"control_file", "true", "true"}, {"dynamic_mfg_passthrough", "true", "true"}, {"reflex_inject", "true", "true"},
+    {"control_file", "true", "true"}, {"external_pacing", "false", "false"}, {"dynamic_mfg_passthrough", "true", "true"},
     {"flip_model_override", "true", "true"}, {"log_level", "debug", "debug"},
     {"csv_enabled", "true", "false"}, // telemetry needs an explicit activation each launch
     {"native_pcl_enabled", "true", "true"}, {"gpu_present_gate_probes", "false", "false"},
@@ -2448,13 +2525,14 @@ void TestIniWritesExactlyTheKeysThatExist() {
     CHECK(!g_config.shared_presets && g_config.advanced_settings && g_config.developer_settings);
     CHECK(g_config.pacing_preference == PacingPreference::Smooth && g_config.pacing_test_mode == PacingTestMode::DriverLimiter);
     CHECK(g_config.flip_metering_off && g_config.control_file && !g_config.gpu_present_gate_probes);
+    CHECK(!g_config.external_pacing);
     CHECK(g_config.gpu_wait_late_guard && !g_config.gpu_wait_present_first && g_config.gpu_wait_ab_interleave_s == 30);
     CHECK(!g_gpu_wait_present_first.load());
     CHECK(!g_config.lead_queue_correction && !g_lead_queue_correction.load());
     CHECK(!g_config.gpu_queue_probe && g_config.gpu_queue_probe_source == 0 && g_config.unified_queue_margin_end == 0);
     CHECK(g_config.unified_hold_share == 0.125 && !g_config.unified_queue_law && g_config.unified_queue_rank == 3);
     CHECK(g_config.unified_queue_need_frames == 6 && g_config.unified_queue_upstream == 1 && g_config.unified_queue_allow_us == 2500);
-    CHECK(g_config.dynamic_mfg_passthrough && g_config.reflex_inject && g_config.flip_model_override);
+    CHECK(g_config.dynamic_mfg_passthrough && g_config.flip_model_override);
     CHECK(g_config.log_level == "debug" && g_config.native_pcl_enabled && !g_config.csv_enabled);
     CHECK(!g_config.dlss_info_hooks && !g_config.streamline_compat);
     for (const OsdToggle& toggle : osd_toggles)
@@ -2720,12 +2798,11 @@ void TestDeveloperFieldsAreCountedAndResetOneByOne() {
     g_config.csv_enabled = true;
     g_config.log_level = "debug";
     g_config.osd_enabled = true;
-    g_config.reflex_inject = true;
     CHECK(Config_DeveloperOverrides() == 0);
     Config_ResetDeveloperSettings();
     CHECK(g_config.target_fps == 90 && g_config.pacing_preference == PacingPreference::Smooth);
     CHECK(g_config.developer_settings && g_config.advanced_settings && g_config.csv_enabled);
-    CHECK(g_config.log_level == "debug" && g_config.osd_enabled && g_config.reflex_inject);
+    CHECK(g_config.log_level == "debug" && g_config.osd_enabled);
     ReleaseStart();CHECK(OwnerShutdown());
 }
 
@@ -2965,11 +3042,13 @@ int main() {
     TestLiveKeySetter();
     TestPacingPreference();
     TestPacingTestMode();
+    TestExternalPacingYieldsWithoutTouchingSettings();
     TestRemovedKeysMigrationMatrix();
     TestSaveNeverResurrectsRemovedKeys();
     TestRemovedKeysAreNotLiveKeys();
     TestFirstLaunchAndDefaultValuedRemovedKeys();
     TestHookInstallerThreadKeyIsDropped();
+    TestReflexInjectKeyIsDropped();
     TestRemovedPresetKeyIsDropped();
     TestFailedPresetKeyDeletionIsRetriedAtTheNextStart();
     TestRetiredKeysIgnoredAndDropped();
