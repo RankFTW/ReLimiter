@@ -1450,9 +1450,10 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
             g_config.flip_model_override = flip_override;
             config_dirty = true;
         }
-        HelpTip("Force DX11 games from bitblt to flip model presentation. "
+        HelpTip("Force DX11 games from bitblt or FLIP_SEQUENTIAL to FLIP_DISCARD presentation. "
                 "Enables true VRR/G-Sync operation and eliminates DWM composition stutter. "
-                "May break some games that use GDI interop or MSAA. "
+                "May break some games that use GDI interop, MSAA, or rely on the previous "
+                "frame's back buffer contents. "
                 "Requires game restart to take effect.");
         if (FlipModel_WasApplied()) {
             ImGui::SameLine();

@@ -487,9 +487,9 @@ While a test mode is on, the main view names it instead of the usual pacing line
 
 ## Flip Model Override (DX11)
 
-**Advanced → Flip Model Override** asks older DX11 games to use modern flip-model presentation. It can help VRR work in games that use older presentation methods.
+**Advanced → Flip Model Override** asks older DX11 games to use modern flip-model presentation (`FLIP_DISCARD`). It replaces both the older bitblt presentation methods and the sequential flip model (`FLIP_SEQUENTIAL`), and adds the tearing flag VRR needs where a flip-model game lacks it. It can help VRR work in games that use older presentation methods.
 
-The control is available in the 64-bit addon, is off by default and **requires a game restart**. Some games using GDI drawing or swapchain multisampling may be incompatible. Disable it if the game crashes, flickers or displays incorrectly.
+The control is available in the 64-bit addon, is off by default and **requires a game restart**. Some games using GDI drawing, swapchain multisampling or the previous frame's image in the back buffer may be incompatible. Disable it if the game crashes, flickers or displays incorrectly.
 
 ---
 
