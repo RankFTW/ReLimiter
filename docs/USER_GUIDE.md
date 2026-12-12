@@ -67,6 +67,8 @@ Open the ReShade overlay, normally with **Home**, and find ReLimiter's settings 
 
 The FPS controls are at the top, followed by the pacing status (with its **Details**) and **Pacing preference** (64-bit). **OSD** and **Screen** follow. **Enable advanced settings** reveals compatibility options; most users can leave it unchecked.
 
+The small coloured squares at the top right of the panel pick its look: the first keeps ReShade's own style (the default), the others give the panel a dark Ultra+ style in one of five colour pairs (Violet, Magenta, Ocean, Ember, Emerald). Hover a square to see its name. The theme changes only ReLimiter's panel, never the game, ReShade or other add-ons.
+
 ReLimiter ships the recommended defaults and you are not expected to tune pacing: the output point is chosen automatically, and there is no separate setup for frame generation. Settings save automatically. Existing caps and compatible preferences are carried forward when upgrading; see [Removed and migrated keys](#removed-and-migrated-keys).
 
 ---
@@ -654,6 +656,7 @@ Keys removed by earlier versions are dropped the same way: `pacing_method`, `smo
 | `osd_opacity` | 0.6 | Opacity from 0.0–1.0 |
 | `osd_drop_shadow` | true | Text drop shadow |
 | `osd_text_brightness` | 1.0 | Brightness from 0.0–1.0 |
+| `ui_theme` | 0 | Settings panel look: 0 = ReShade, 1–5 = Ultra+ Violet, Magenta, Ocean, Ember, Emerald |
 | `osd_show_native_pcl` | false | Show PC latency when collection is available |
 | `osd_show_native_pcl_breakdown` | false | Show PC latency components |
 | `osd_show_pacing_quality` | false | Show Frame Pacing (frame time, jitter, hitches and the latency lines, from ETW, DXGI, the flip gate or the real frames entering frame generation) |

@@ -553,6 +553,7 @@ config_key osd_opacity
 config_key osd_scale
 config_key osd_drop_shadow
 config_key osd_text_brightness
+config_key ui_theme
 config_key osd_toggle_key
 config_key osd_position_cycle_key
 config_key shared_presets
