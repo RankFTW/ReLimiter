@@ -48,6 +48,7 @@ set(ADDON_SOURCES
     src/reflex_adaptation_queue.h
     src/pacing_sleep.h
     src/swapchain_selection_policy.h
+    src/ui_theme.h
     src/background_tasks.cpp
     src/frame_time_adaptation.cpp
     src/dllmain.cpp

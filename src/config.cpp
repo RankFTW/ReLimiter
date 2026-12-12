@@ -406,6 +406,7 @@ void LoadConfig(HMODULE hModule) {
     g_config.osd_show_pacing_quality = ReadINIBool(S, "osd_show_pacing_quality", false, P);
     g_config.osd_scale               = static_cast<float>(ReadINIDouble(S, "osd_scale", 1.0, P));
     g_config.osd_drop_shadow         = ReadINIBool(S, "osd_drop_shadow", true, P);
+    g_config.ui_theme                = ReadINIInt(S, "ui_theme", 0, P);  // ui_theme.h clamps it where it is used
     g_config.osd_text_brightness     = static_cast<float>(ReadINIDouble(S, "osd_text_brightness", 1.0, P));
     g_config.window_mode             = ReadINIString(S, "window_mode", "default", P);
     g_config.fake_fullscreen         = ReadINIBool(S, "fake_fullscreen", false, P);
@@ -596,6 +597,7 @@ static void WriteConfigSnapshot(const ConfigSaveSnapshot& snapshot) {
     WriteINIDouble(S, "osd_opacity", config.osd_opacity, P);
     WriteINIDouble(S, "osd_scale", config.osd_scale, P);
     WriteINIBool(S, "osd_drop_shadow", config.osd_drop_shadow, P);
+    WriteINIInt(S, "ui_theme", config.ui_theme, P);
     WriteINIDouble(S, "osd_text_brightness", config.osd_text_brightness, P);
     WriteINIString(S, "osd_toggle_key", config.osd_toggle_key.c_str(), P);
 
