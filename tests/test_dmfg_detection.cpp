@@ -214,11 +214,51 @@ static bool run_fg_authority_tests() {
         if (!FrameGeneration_ResolveState(ngx_no_ai_missing).presenting)
             fail("NGX fallback must stay active with Unavailable AI when positive AI was never seen");
 
-        // Missing AI (Unavailable) without legacy_presenting resolves not presenting.
+        // Missing AI (Unavailable) without legacy_presenting resolves not presenting,
+        // while preserving confirmed non-presenting GetState 1x (legacy_actual == 1).
         FgFacts ai_missing = ai_cfg4;
         ai_missing.ai_evidence = ReflexAiEvidence::Unavailable;
         if (FrameGeneration_ResolveState(ai_missing).presenting)
             fail("missing AI without legacy_presenting must not present");
+
+        FgFacts getstate_one = ai_missing;
+        getstate_one.legacy_presenting = false;
+        getstate_one.legacy_getstate_confirmed = false;
+        getstate_one.legacy_actual = 1;
+        e = FrameGeneration_ResolveState(getstate_one);
+        if (e.presenting || e.actual != 1 || e.generated != 3 ||
+            FrameGeneration_ResolveOffCapState(1, getstate_one.mode_known, getstate_one.mode,
+                e.statement_authority, e.actual, true, ReflexAiEvidence::Unavailable) != FgOffCapState::Off)
+            fail("confirmed non-presenting GetState 1x must be preserved after AI expiry");
+
+        // Single-word FgCommittedFacts_Pack / FgCommittedFacts_Unpack boundary round-trip.
+        const uint64_t high_even_life = (uint64_t{1} << 39) - 2ull;
+        FgFacts max_facts;
+        max_facts.mode_known = true;
+        max_facts.mode = 3;
+        max_facts.configured_generated = 5;
+        max_facts.legacy_presenting = true;
+        max_facts.legacy_getstate_confirmed = true;
+        max_facts.legacy_actual = 6;
+        max_facts.statement_fresh = true;
+        max_facts.statement = 15;
+        max_facts.dmfg = true;
+        max_facts.ai_seen_in_lifetime = true;
+        const uint64_t packed = FgCommittedFacts_Pack(max_facts, high_even_life);
+        FgFacts unpacked{};
+        if (!FgCommittedFacts_Unpack(packed, high_even_life, &unpacked) ||
+            !unpacked.mode_known || unpacked.mode != 3 || unpacked.configured_generated != 5 ||
+            !unpacked.legacy_presenting || !unpacked.legacy_getstate_confirmed ||
+            unpacked.legacy_actual != 6 || !unpacked.statement_fresh || unpacked.statement != 15 ||
+            !unpacked.dmfg || !unpacked.ai_seen_in_lifetime ||
+            unpacked.ai_evidence != ReflexAiEvidence::Unavailable)
+            fail("FgCommittedFacts_Pack/Unpack boundary round-trip");
+        // Mismatched, zero, or odd lifetimes must fail unpack and yield empty facts.
+        if (FgCommittedFacts_Unpack(packed, high_even_life + 2, &unpacked) || unpacked.mode_known ||
+            FgCommittedFacts_Unpack(packed, high_even_life + 1, &unpacked) || unpacked.mode_known ||
+            FgCommittedFacts_Unpack(packed, 0, &unpacked) || unpacked.mode_known ||
+            FgCommittedFacts_Unpack(0, 2, &unpacked) || unpacked.mode_known)
+            fail("FgCommittedFacts_Unpack must reject mismatched/odd/zero lifetimes");
     }
 
     // The route predicate, in its order.

@@ -44,9 +44,9 @@ void Streamline_RecordReflexSyncStatement(uint32_t stated, bool disable) noexcep
 bool Streamline_StatementAuthority() noexcept;
 FgRouteRejection Streamline_RouteRejection() noexcept;
 
-// Coherent snapshot for ComputeFGDivisorRaw: uses published globals when AI
-// sync succeeded and resolves locally through FrameGeneration_ResolveState on
-// non-blocking writer contention so fresh AI never mixes with stale globals.
+// Coherent snapshot for ComputeFGDivisorRaw: resolved from ONE single-word
+// committed FgFacts snapshot plus ONE validated ReflexAiSample so concurrent
+// publications or producer resets never mix stale globals with fresh AI time.
 struct FgDivisorSnapshot {
     FgEffective effective{};
     bool mode_known = false;
@@ -54,10 +54,9 @@ struct FgDivisorSnapshot {
     double reflex_ai_us = 0.0;
 };
 
-// Syncs live Reflex AI evidence into the single FG authority (always non-blocking:
-// steady-state frames pay no locks or writes, and writers revalidate AI inside
-// the publication sequence). Returns the current ReflexAiEvidence.
-ReflexAiEvidence FrameGeneration_SyncAiEvidence(double* out_ai_us = nullptr) noexcept;
+// Best-effort non-blocking AI sync into published globals (OSD, route), then
+// lock-free resolution of divisor state from committed facts + live AI sample.
+void FrameGeneration_SyncAiEvidence() noexcept;
 FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept;
 
 // Current-lifetime evidence for the FG-Off FPS cap (fg_state_policy.h).
@@ -119,10 +118,7 @@ struct FgDivisorSnapshot {
     double reflex_ai_us = 0.0;
 };
 
-inline ReflexAiEvidence FrameGeneration_SyncAiEvidence(double* out_ai_us = nullptr) noexcept {
-    if (out_ai_us) *out_ai_us = 0.0;
-    return ReflexAiEvidence::Unavailable;
-}
+inline void FrameGeneration_SyncAiEvidence() noexcept {}
 inline FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept { return {}; }
 inline uint64_t Streamline_CurrentLifetimeGeneration() noexcept { return 0; }
 inline bool FrameGeneration_EverPresentingInLifetime() noexcept { return false; }

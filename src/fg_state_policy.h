@@ -107,12 +107,12 @@ struct FgEffective {
 // 3. Live Positive Reflex AI confirms active presentation dynamically (without latching
 //    legacy_presenting), preserving configured (e.g. 4x) and DRS-forced multipliers,
 //    FG input route eligibility, and OSD readout.
-// 4. Once this lifetime has demonstrated working positive AI reporting and
-//    live GetState has not confirmed presenting, keep NGX/deferred-only
-//    legacy_presenting suspended across both FreshZero (pause -> Off) and
-//    Unavailable/missing AI (expired telemetry -> Unknown), so stale NGX
-//    creation never resurrects 4x without positive AI. Games that never report
-//    AI (ai_seen_in_lifetime == false) keep NGX/deferred fallback intact.
+// 4. Once this lifetime has demonstrated working positive AI reporting,
+//    suspend inferred (NGX/deferred-only) presenting states across both
+//    FreshZero (pause -> Off) and Unavailable/missing AI (expired telemetry ->
+//    Unknown), so stale NGX creation never resurrects 4x without positive AI,
+//    while preserving confirmed non-presenting GetState 1x (legacy_presenting
+//    already false, legacy_actual == 1) and live GetState presenting.
 // 5. Legacy fallback (GetState, NGX/deferred inference for games without AI, or Vulkan).
 inline FgEffective FrameGeneration_ResolveState(const FgFacts& facts) noexcept {
     FgEffective effective;
@@ -140,7 +140,7 @@ inline FgEffective FrameGeneration_ResolveState(const FgFacts& facts) noexcept {
         effective.generated = configured;
         return effective;
     }
-    if (facts.ai_seen_in_lifetime && !facts.legacy_getstate_confirmed) {
+    if (facts.ai_seen_in_lifetime && facts.legacy_presenting && !facts.legacy_getstate_confirmed) {
         effective.presenting = false;
         effective.actual = 0;
         effective.generated = configured;
@@ -244,6 +244,50 @@ struct ReflexPollGuard {
 // stable active lifetime; odd generations denote teardown in progress.
 inline bool FgLifetime_IsActive(uint64_t generation) noexcept {
     return generation != 0 && (generation & 1u) == 0;
+}
+
+// Single-word atomic snapshot of all committed non-AI FgFacts fields plus the
+// low 40 bits of the active lifetime generation (18 + 40 = 58 bits). Published
+// LAST inside PublishLocked so lock-free readers never observe half-written
+// effective globals or torn configuration fields while a writer is active.
+inline uint64_t FgCommittedFacts_Pack(const FgFacts& facts, uint64_t lifetime) noexcept {
+    const uint64_t mode = static_cast<uint64_t>(std::min<uint32_t>(facts.mode, 3u));
+    const uint64_t configured = static_cast<uint64_t>(std::clamp(facts.configured_generated, 0, 5));
+    const uint64_t actual = static_cast<uint64_t>(std::clamp(facts.legacy_actual, 0, 6));
+    const uint64_t statement = static_cast<uint64_t>(std::min<uint32_t>(facts.statement, 15u));
+    return (facts.mode_known ? 1ull : 0ull) |
+        (mode << 1) |
+        (configured << 3) |
+        ((facts.legacy_presenting ? 1ull : 0ull) << 6) |
+        ((facts.legacy_getstate_confirmed ? 1ull : 0ull) << 7) |
+        (actual << 8) |
+        ((facts.statement_fresh ? 1ull : 0ull) << 11) |
+        (statement << 12) |
+        ((facts.dmfg ? 1ull : 0ull) << 16) |
+        ((facts.ai_seen_in_lifetime ? 1ull : 0ull) << 17) |
+        ((lifetime & kFgStatementLifetimeMask) << 18);
+}
+
+inline bool FgCommittedFacts_Unpack(
+    uint64_t word,
+    uint64_t expected_lifetime,
+    FgFacts* out_facts) noexcept {
+    if (!out_facts) return false;
+    *out_facts = FgFacts{};
+    if (!FgLifetime_IsActive(expected_lifetime)) return false;
+    const uint64_t stored_lifetime = (word >> 18) & kFgStatementLifetimeMask;
+    if (stored_lifetime != (expected_lifetime & kFgStatementLifetimeMask)) return false;
+    out_facts->mode_known = (word & 1ull) != 0;
+    out_facts->mode = static_cast<uint32_t>((word >> 1) & 3ull);
+    out_facts->configured_generated = static_cast<int>(std::min<uint64_t>((word >> 3) & 7ull, 5ull));
+    out_facts->legacy_presenting = ((word >> 6) & 1ull) != 0;
+    out_facts->legacy_getstate_confirmed = ((word >> 7) & 1ull) != 0;
+    out_facts->legacy_actual = static_cast<int>(std::min<uint64_t>((word >> 8) & 7ull, 6ull));
+    out_facts->statement_fresh = ((word >> 11) & 1ull) != 0;
+    out_facts->statement = static_cast<uint32_t>((word >> 12) & 15ull);
+    out_facts->dmfg = ((word >> 16) & 1ull) != 0;
+    out_facts->ai_seen_in_lifetime = ((word >> 17) & 1ull) != 0;
+    return true;
 }
 
 // Lock-free monotonic lifetime-generation latch. Callers sample

@@ -25,12 +25,16 @@ void ApplyFeedbackResetRequests() noexcept;
 // only when the newly accepted report contained cadence data.
 bool PollReflexLatencyReport(double effective_interval_us);
 
-// Returns current Reflex AI evidence in the exact current NvAPI producer epoch
-// and bounded report-association horizon, distinguishing a completed zero-AI
-// report (FreshZero) from lost/expired/unowned evidence (Unavailable).
+// Coherent Reflex AI snapshot read from ONE validated seqlock sample
+// (generation, floor, producer epoch, and bounded report-association horizon).
+struct ReflexAiSample {
+    ReflexAiEvidence evidence = ReflexAiEvidence::Unavailable;
+    double frame_time_us = 0.0; // > 0.0 iff evidence == ReflexAiEvidence::Positive, else 0.0
+};
+
+ReflexAiSample GetCurrentReflexAiSample() noexcept;
+// Thin wrappers over GetCurrentReflexAiSample().
 ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us = nullptr) noexcept;
-// Returns positive AI frame time only while its accepted report remains in the
-// exact current NvAPI producer epoch and bounded report-association horizon.
 double GetCurrentReflexAiFrameTimeUs() noexcept;
 void ResetReflexAiEvidence() noexcept;
 

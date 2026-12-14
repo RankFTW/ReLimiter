@@ -1438,13 +1438,13 @@ void ResetReflexAiEvidence() noexcept {
     ReleaseSRWLockExclusive(&s_reflex_ai_reset_lock);
 }
 
-ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
-    if (out_ai_us) *out_ai_us = 0.0;
+ReflexAiSample GetCurrentReflexAiSample() noexcept {
+    ReflexAiSample result{};
     // Soft correlator flushes (e.g. OnFGStateChange -> ResetFeedbackAccumulators)
     // intentionally preserve current-lifetime AI evidence so an AI-driven
     // transition does not immediately invalidate itself; hard producer resets
     // and ResetReflexAiEvidence() invalidate via both this check and reset_gen.
-    if (IsFeedbackHardResetPending()) return ReflexAiEvidence::Unavailable;
+    if (IsFeedbackHardResetPending()) return result;
 
     uint64_t reset_gen = 0;
     uint32_t floor_epoch = 0;
@@ -1460,7 +1460,7 @@ ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
     bool snapshot_ok = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         reset_gen = s_reflex_ai_reset_gen.load(std::memory_order_acquire);
-        if (!FgLifetime_IsActive(reset_gen)) return ReflexAiEvidence::Unavailable;
+        if (!FgLifetime_IsActive(reset_gen)) return result;
         floor_epoch = s_reflex_ai_floor_producer_epoch.load(std::memory_order_acquire);
         floor_frame_id = s_reflex_ai_floor_frame_id.load(std::memory_order_acquire);
 
@@ -1483,17 +1483,17 @@ ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
         release_producer_epoch = s_latest_reflex_release_producer_epoch.load(std::memory_order_relaxed);
         release_qpc = s_latest_reflex_release_qpc.load(std::memory_order_relaxed);
         if (reset_gen != s_reflex_ai_reset_gen.load(std::memory_order_acquire)) {
-            return ReflexAiEvidence::Unavailable;
+            return result;
         }
         snapshot_ok = true;
         break;
     }
     if (!snapshot_ok || sample_reset_gen != reset_gen) {
-        return ReflexAiEvidence::Unavailable;
+        return result;
     }
     if (floor_epoch != 0 && floor_epoch == ai_producer_epoch &&
         ai_frame_id <= floor_frame_id) {
-        return ReflexAiEvidence::Unavailable;
+        return result;
     }
     const uint32_t current_producer_epoch =
         FrameTimeline_CurrentProducerEpoch(
@@ -1508,20 +1508,25 @@ ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
         release_qpc <= 0 || now.QuadPart < release_qpc ||
         qpc_to_us(now.QuadPart - release_qpc) >=
             MARKER_FLOW_TIMEOUT_US) {
-        return ReflexAiEvidence::Unavailable;
+        return result;
     }
     if (std::isfinite(ai_us) && ai_us > 0.0) {
-        if (out_ai_us) *out_ai_us = ai_us;
-        return ReflexAiEvidence::Positive;
+        result.evidence = ReflexAiEvidence::Positive;
+        result.frame_time_us = ai_us;
+        return result;
     }
-    return ReflexAiEvidence::FreshZero;
+    result.evidence = ReflexAiEvidence::FreshZero;
+    return result;
+}
+
+ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
+    const ReflexAiSample sample = GetCurrentReflexAiSample();
+    if (out_ai_us) *out_ai_us = sample.frame_time_us;
+    return sample.evidence;
 }
 
 double GetCurrentReflexAiFrameTimeUs() noexcept {
-    double ai_us = 0.0;
-    return GetCurrentReflexAiEvidence(&ai_us) == ReflexAiEvidence::Positive
-        ? ai_us
-        : 0.0;
+    return GetCurrentReflexAiSample().frame_time_us;
 }
 
 void DiscardReflexFrameTimeSamples() noexcept {
