@@ -100,7 +100,9 @@ private:
 // Only corner-to-corner gradients, which the GPU blends smoothly: a dark shade of `a` at the top left, of `b` at
 // the bottom right, near black between, and a faint light of `a` along the top.
 inline void Backdrop(int theme) {
-    const Palette& p = kPalettes[Clamp(theme)];
+    theme = Clamp(theme);
+    if (theme == kReShade) return;
+    const Palette& p = kPalettes[theme];
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 min = ImGui::GetWindowPos();
     const ImVec2 size = ImGui::GetWindowSize();

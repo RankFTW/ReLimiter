@@ -641,7 +641,7 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         }
     }
 
-    if (g_config.ui_theme != ui_theme::kReShade) ui_theme::Backdrop(g_config.ui_theme);
+    ui_theme::Backdrop(g_config.ui_theme);
     if (ui_theme::Header(&g_config.ui_theme, "ReLimiter", RELIMITER_VERSION_STRING)) config_dirty = true;
 
     // ════════════════════════════════════════════
