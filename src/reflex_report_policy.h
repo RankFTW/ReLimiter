@@ -55,3 +55,26 @@ inline ReflexReportAdmission ReflexReport_SelectAdmission(
         ai_frame_time_us != 0;
     return admission;
 }
+
+enum class ReflexReportAiSignal : uint8_t { None, Zero, Positive };
+
+// Classifies whether a Reflex frame report carries authoritative AI evidence:
+// - Positive when ai_frame_time_us > 0.
+// - Zero only when GPU completion evidence is present (positive GPU render
+//   duration, GPU active render time, or GPU frame time), so a CPU-only
+//   in-progress report cannot impersonate a completed non-FG frame.
+// - None otherwise.
+inline ReflexReportAiSignal ReflexReport_ClassifyAiSignal(
+    uint64_t gpu_render_start_us,
+    uint64_t gpu_render_end_us,
+    uint32_t gpu_active_render_us,
+    uint32_t gpu_frame_time_us,
+    uint32_t ai_frame_time_us) noexcept
+{
+    if (ai_frame_time_us > 0) return ReflexReportAiSignal::Positive;
+    const bool gpu_completed =
+        (gpu_render_start_us > 0 && gpu_render_end_us > gpu_render_start_us) ||
+        gpu_active_render_us > 0 ||
+        gpu_frame_time_us > 0;
+    return gpu_completed ? ReflexReportAiSignal::Zero : ReflexReportAiSignal::None;
+}

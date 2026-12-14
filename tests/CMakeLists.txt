@@ -19,6 +19,22 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     target_compile_definitions(test_streamline_discovery PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     set_property(TARGET test_streamline_discovery PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_test(NAME streamline_discovery COMMAND test_streamline_discovery)
+    add_executable(test_fg_lifecycle
+        test_fg_lifecycle.cpp
+        test_fg_lifecycle_ngx.cpp
+        test_fg_lifecycle_feedback.cpp
+        ${CMAKE_SOURCE_DIR}/src/fg_divisor.cpp
+        ${CMAKE_SOURCE_DIR}/src/frame_time_adaptation.cpp
+        ${CMAKE_SOURCE_DIR}/src/lead_controller.cpp
+        ${CMAKE_SOURCE_DIR}/src/reflex_clock_map.cpp)
+    set_target_properties(test_fg_lifecycle PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+    target_include_directories(test_fg_lifecycle PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/deps/reshade/deps/minhook/include ${CMAKE_SOURCE_DIR}/deps/reshade/include)
+    target_compile_definitions(test_fg_lifecycle PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN RELIMITER_FG_LIFECYCLE_TEST)
+    target_compile_options(test_fg_lifecycle PRIVATE /W4 /utf-8 /permissive-)
+    target_link_libraries(test_fg_lifecycle PRIVATE Synchronization)
+    set_property(TARGET test_fg_lifecycle PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_test(NAME fg_lifecycle COMMAND test_fg_lifecycle)
+    set_tests_properties(fg_lifecycle PROPERTIES TIMEOUT 15)
     add_executable(test_streamline_plugin test_streamline_plugin.cpp)
     set_target_properties(test_streamline_plugin PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
     target_include_directories(test_streamline_plugin PRIVATE ${CMAKE_SOURCE_DIR}/src)

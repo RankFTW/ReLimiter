@@ -284,6 +284,22 @@ namespace
         CHECK(!ReflexReport_SelectAdmission(105, 104, 0, NAN, 0).ingest);
     }
 
+    void TestReflexReportClassifyAiSignalRequiresGpuCompletion()
+    {
+        // Positive AI always reports Positive, even without cadence fields.
+        CHECK(ReflexReport_ClassifyAiSignal(0, 0, 0, 0, 3000) == ReflexReportAiSignal::Positive);
+        CHECK(ReflexReport_ClassifyAiSignal(100, 9000, 8000, 8000, 1434) == ReflexReportAiSignal::Positive);
+        // CPU-only report (zero GPU duration, active time, cadence, and AI) is None, never Zero.
+        CHECK(ReflexReport_ClassifyAiSignal(1000, 1000, 0, 0, 0) == ReflexReportAiSignal::None);
+        CHECK(ReflexReport_ClassifyAiSignal(1000, 900, 0, 0, 0) == ReflexReportAiSignal::None);
+        CHECK(ReflexReport_ClassifyAiSignal(0, 8000, 0, 0, 0) == ReflexReportAiSignal::None);
+        CHECK(ReflexReport_ClassifyAiSignal(0, 0, 0, 0, 0) == ReflexReportAiSignal::None);
+        // Completed GPU evidence with zero AI reports Zero.
+        CHECK(ReflexReport_ClassifyAiSignal(1000, 9000, 0, 0, 0) == ReflexReportAiSignal::Zero);
+        CHECK(ReflexReport_ClassifyAiSignal(0, 0, 8000, 0, 0) == ReflexReportAiSignal::Zero);
+        CHECK(ReflexReport_ClassifyAiSignal(0, 0, 0, 8000, 0) == ReflexReportAiSignal::Zero);
+    }
+
 
     void TestRenderSubmissionUsesEarliestPairedBoundary()
     {
@@ -545,6 +561,7 @@ int main()
     TestFrameSpanDemand();
     TestReflexReportBurstSelectionPreservesOrder();
     TestReflexReportAdmissionDoesNotRequireCadence();
+    TestReflexReportClassifyAiSignalRequiresGpuCompletion();
     TestRenderSubmissionUsesEarliestPairedBoundary();
     TestControllerResidenceIsSubtractedOnce();
     TestSimulationStartCorrectsOnlySimulationStage();

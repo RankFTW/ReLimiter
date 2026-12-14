@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fg_state_policy.h"
 #include "lead_controller.h"
 #include "pacing_core_types.h"
 
@@ -24,10 +25,21 @@ void ApplyFeedbackResetRequests() noexcept;
 // only when the newly accepted report contained cadence data.
 bool PollReflexLatencyReport(double effective_interval_us);
 
-// Returns positive AI frame time only while its accepted report remains in the
-// exact current NvAPI producer epoch and bounded report-association horizon.
+// Coherent Reflex AI snapshot read from ONE validated seqlock sample
+// (generation, floor, producer epoch, and bounded report-association horizon).
+struct ReflexAiSample {
+    ReflexAiEvidence evidence = ReflexAiEvidence::Unavailable;
+    double frame_time_us = 0.0;        // > 0.0 iff evidence == ReflexAiEvidence::Positive, else 0.0
+    bool positive_seen = false;        // this NvAPI producer reported positive AI in this swapchain lifetime
+    uint64_t reset_generation = 0;     // current active even feedback reset generation (0 when unavailable / reset pending)
+};
+
+ReflexAiSample GetCurrentReflexAiSample() noexcept;
+// Thin wrappers over GetCurrentReflexAiSample().
+ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us = nullptr) noexcept;
 double GetCurrentReflexAiFrameTimeUs() noexcept;
-void ResetReflexAiEvidence() noexcept;
+enum class ReflexAiReset { ModeChange, Lifetime };
+void ResetReflexAiEvidence(ReflexAiReset scope = ReflexAiReset::Lifetime) noexcept;
 
 struct ReflexFrameTimeSample {
 	uint64_t sequence = 0;

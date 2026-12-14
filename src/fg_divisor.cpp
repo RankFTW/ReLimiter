@@ -39,31 +39,40 @@ static double SmoothTransition(double current, double target) {
     return s_ramp_from + (s_ramp_target - s_ramp_from) * t;
 }
 
-int ComputeFGDivisorRaw() {
-    bool presenting = g_fg_presenting.load(std::memory_order_relaxed);
-    int mult = g_fg_multiplier.load(std::memory_order_relaxed);
-    int actual = g_fg_actual_multiplier.load(std::memory_order_relaxed);
-    const bool streamline_has_mode_data = Streamline_HasModeData();
-    int mode = g_fg_mode.load(std::memory_order_relaxed);
+int ComputeFGDivisorRaw(bool* out_smooth_motion, FgOffCapState* out_off_cap_state) {
+    const bool smooth_motion = IsNvSmoothMotionActive();
+    if (out_smooth_motion) *out_smooth_motion = smooth_motion;
+    const FgDivisorSnapshot snap = FrameGeneration_ResolveDivisorSnapshot();
 
     // Driver-forced MFG override (from NVIDIA Profile Inspector / NVIDIA App).
     // DRS setting 0x104D6667: 0=app-controlled, 1=2x, 2=3x, 3=4x, 4=5x, 5=6x.
     // When presenting, a higher nonzero profile multiplier overrides lower
     // Streamline runtime/configured observations.
     DLSSPresets presets = DLSSPresets_Get();
-    return FrameGeneration_SelectDivisor(
-        IsNvSmoothMotionActive(),
-        presenting,
-        mult,
-        actual,
+    const int divisor = FrameGeneration_SelectDivisor(
+        smooth_motion,
+        snap.effective.presenting,
+        snap.effective.generated,
+        snap.effective.actual,
         presets.available,
         presets.mfg_generation_factor,
-        streamline_has_mode_data,
-        mode,
-        GetCurrentReflexAiFrameTimeUs(),
+        snap.mode_known,
+        snap.mode,
+        snap.reflex_ai_us,
         // The published effective state came from Streamline's in-band statement: its multiplier decides.
-        Streamline_StatementAuthority(),
-        actual);
+        snap.effective.statement_authority,
+        snap.effective.actual);
+    if (out_off_cap_state) {
+        *out_off_cap_state = FrameGeneration_ResolveOffCapState(
+            divisor,
+            snap.mode_known,
+            static_cast<uint32_t>(std::clamp(snap.mode, 0, 3)),
+            snap.effective.statement_authority,
+            snap.effective.actual,
+            snap.ever_presenting_in_lifetime,
+            snap.ai_evidence);
+    }
+    return divisor;
 }
 
 double ComputeFGDivisor() {

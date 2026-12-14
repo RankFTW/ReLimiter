@@ -3,6 +3,7 @@
 #include "osd_cadence_policy.h"
 #include "osd_overlay_policy.h"
 #include "config.h"
+#include "ui_theme.h"
 #include "scheduler.h"
 #include "pacing_resolver.h"
 #include "fg_pending_diagnosis.h"
@@ -640,7 +641,8 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         }
     }
 
-    ImGui::TextDisabled("ReLimiter %s", RELIMITER_VERSION_STRING);
+    ui_theme::Backdrop(g_config.ui_theme);
+    if (ui_theme::Header(&g_config.ui_theme, "ReLimiter", RELIMITER_VERSION_STRING)) config_dirty = true;
 
     // ════════════════════════════════════════════
     // SECTION 1: FPS
@@ -1747,7 +1749,10 @@ static void DrawSettings(reshade::api::effect_runtime* runtime) {
         auto* capture = s_capture_runtime.load(std::memory_order_relaxed);
         const bool editable = !capture || capture == runtime;
         if (editable) s_binding_drawn = false;
-        DrawSettingsImpl(runtime, editable);
+        {
+            const ui_theme::Scope theme(g_config.ui_theme);
+            DrawSettingsImpl(runtime, editable);
+        }
         if (editable && s_binding_drawn) {
             s_capture_runtime.store(runtime, std::memory_order_release);
             Hotkeys_SetSuppressed(true);
@@ -2154,8 +2159,10 @@ static void ApplyHotkeys() {
     Hotkeys_PollFallback();
     if (!Hotkeys_HasPending()) return;
     Hotkeys_BeginDrain();
-    if (Hotkeys_Take(HotkeySlot::OsdToggle))
+    if (Hotkeys_Take(HotkeySlot::OsdToggle)) {
         g_config.osd_enabled = !g_config.osd_enabled;
+        RequestSaveConfig();  // many games exit without AddonUninit, which would save it
+    }
 
     // ── Preset cycling keybind polling ──
     const bool prev = Hotkeys_Take(HotkeySlot::PresetPrev);

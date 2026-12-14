@@ -2414,7 +2414,7 @@ const OsdToggle osd_toggles[] = {
 constexpr size_t osd_toggle_count = sizeof(osd_toggles) / sizeof(osd_toggles[0]);
 static_assert(osd_toggle_count == 27, "the contract lists 27 OSD element toggles");
 
-// The 63 keys of the [FrameLimiter] section that are not OSD element toggles (90 with the 27 toggles), each with a value
+// The 64 keys of the [FrameLimiter] section that are not OSD element toggles (91 with the 27 toggles), each with a value
 // away from its default as an earlier launch left it, and the value the clean rewrite saves back. The keybind keys are
 // written to the local INI only while the presets are not shared. Derived by running the writer, then pinned. Which keys
 // exist is not decided here: ExpectedIniKeys reads the config_key lines of the shared fixture.
@@ -2431,7 +2431,7 @@ const IniKey non_default_ini[] = {
     {"oled_care_key", "F11", "F11"}, {"oled_care_all_monitors", "false", "false"}, {"oled_care_idle_minutes", "5", "5"},
     {"osd_enabled", "true", "true"}, {"osd_x", "0.25", "0.250000"}, {"osd_y", "0.75", "0.750000"},
     {"osd_opacity", "0.5", "0.500000"}, {"osd_scale", "1.5", "1.500000"}, {"osd_drop_shadow", "false", "false"},
-    {"osd_text_brightness", "0.5", "0.500000"}, {"osd_toggle_key", "F9", "F9"}, {"osd_position_cycle_key", "F10", "F10"},
+    {"osd_text_brightness", "0.5", "0.500000"}, {"ui_theme", "3", "3"}, {"osd_toggle_key", "F9", "F9"}, {"osd_position_cycle_key", "F10", "F10"},
     {"shared_presets", "false", "false"}, // true is the shared-file variant below
     {"osd_preset_prev_key", "F1", "F1"}, {"osd_preset_next_key", "F2", "F2"}, {"blackout_key", "F3", "F3"},
     {"pacing_preference", "smooth", "smooth"}, {"advanced_settings", "true", "true"},
@@ -2454,7 +2454,7 @@ const IniKey non_default_ini[] = {
     {"hang_report", "true", "true"}, {"hang_report_dump", "false", "false"}, {"hang_report_test_after_s", "30", "30"},
     {"streamline_compat", "force_false", "force_false"}};
 constexpr size_t non_default_ini_count = sizeof(non_default_ini) / sizeof(non_default_ini[0]);
-static_assert(non_default_ini_count == 63, "the contract lists 63 further keys");
+static_assert(non_default_ini_count == 64, "the contract lists 64 further keys");
 bool IsKeybindKey(const std::string& key) {
     return key == "osd_preset_prev_key" || key == "osd_preset_next_key" || key == "blackout_key" ||
            key == "osd_position_cycle_key" || key == "oled_care_key" || key == "oled_care_all_monitors" ||
@@ -2519,7 +2519,7 @@ void TestIniWritesExactlyTheKeysThatExist() {
     CHECK(g_config.initial_wake_guard_us == 1200.0 && g_config.selected_monitor == 2 && g_config.oled_care_idle_minutes == 5);
     CHECK(g_config.fake_fullscreen && g_config.focus_lock && !g_config.oled_care_all_monitors && g_config.osd_enabled);
     CHECK(g_config.osd_x == 0.25f && g_config.osd_y == 0.75f && g_config.osd_opacity == 0.5f && g_config.osd_scale == 1.5f);
-    CHECK(!g_config.osd_drop_shadow && g_config.osd_text_brightness == 0.5f);
+    CHECK(!g_config.osd_drop_shadow && g_config.osd_text_brightness == 0.5f && g_config.ui_theme == 3);
     CHECK(g_config.osd_toggle_key == "F9" && g_config.osd_position_cycle_key == "F10" && g_config.oled_care_key == "F11");
     CHECK(g_config.osd_preset_prev_key == "F1" && g_config.osd_preset_next_key == "F2" && g_config.blackout_key == "F3");
     CHECK(!g_config.shared_presets && g_config.advanced_settings && g_config.developer_settings);
@@ -2538,7 +2538,9 @@ void TestIniWritesExactlyTheKeysThatExist() {
     for (const OsdToggle& toggle : osd_toggles)
         CHECK(g_config.*(toggle.config_field) == (std::strcmp(toggle.config_key, "osd_show_fps") != 0));
 #ifdef _WIN64
-    g_fg_mode.store(0); // dynamic_mfg_passthrough took the mode over
+    // dynamic_mfg_passthrough is a routing override (IsDmfgActive) and must
+    // leave the observed application FG mode (g_fg_mode) untouched.
+    CHECK(g_fg_mode.load() == 0);
 #endif
     ReleaseStart();CHECK(OwnerShutdown());
     const Fields saved = SectionFields(local_path, "FrameLimiter");
@@ -2547,7 +2549,7 @@ void TestIniWritesExactlyTheKeysThatExist() {
     Relaunch();
     CHECK(SectionFields(local_path, "FrameLimiter") == saved);
 #ifdef _WIN64
-    g_fg_mode.store(0);
+    CHECK(g_fg_mode.load() == 0);
 #endif
     ReleaseStart();CHECK(OwnerShutdown());
     CHECK(SectionFields(local_path, "FrameLimiter") == saved);
@@ -2738,7 +2740,7 @@ void TestOnlyTheListedKeysAreLive() {
         CHECK(std::strstr(unknown, "not a live key") != nullptr);
         ++refused;
     }
-    CHECK(refused == 90 - 23); // every key of the section that is not a live one
+    CHECK(refused == 91 - 23); // every key of the section that is not a live one
     SaveConfig();
     CHECK(SectionFields(local_path, "FrameLimiter") == before); // nothing a refused key named changed
     ReleaseStart();CHECK(OwnerShutdown());
@@ -3018,6 +3020,61 @@ void TestStoppedEntryPointsDoNoIo() {
     ReleaseStart();CHECK(OwnerShutdown());
     CHECK(Value(local_path, "FrameLimiter", "target_fps") == "98");
 }
+
+// Invalid ui_theme values clamp cleanly to kUiThemeReShade (0) in ValidateConfig()
+// and do not survive a clean INI rewrite on load.
+void TestUiThemeValidationAndSave() {
+    g_config = {};
+    g_config.ui_theme = -1;
+    ValidateConfig();
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+
+    for (int theme = kUiThemeReShade; theme < kUiThemeCount; ++theme) {
+        g_config.ui_theme = theme;
+        ValidateConfig();
+        CHECK(g_config.ui_theme == theme);
+    }
+
+    g_config.ui_theme = kUiThemeCount;
+    ValidateConfig();
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+
+    g_config.ui_theme = 99;
+    ValidateConfig();
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+
+    Reset(false, false, {{"config_version", "8"}, {"ui_theme", "99"}});
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+    CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "0");
+    ReleaseStart();CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"}, {"ui_theme", "-5"}});
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+    CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "0");
+    ReleaseStart();CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"}, {"ui_theme", "5"}});
+    CHECK(g_config.ui_theme == 5);
+    CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "5");
+    ReleaseStart();CHECK(OwnerShutdown());
+}
+
+// Enabling dynamic_mfg_passthrough must not clobber the observed Streamline
+// application mode (g_fg_mode), so explicit SetOptions(Off) still qualifies
+// for FG-Off capping under manual DMFG.
+void TestDynamicMfgPassthroughPreservesObservedFgMode() {
+#ifdef _WIN64
+    g_fg_mode.store(0, std::memory_order_relaxed);
+    Reset(false, false, {{"config_version", "8"}, {"dynamic_mfg_passthrough", "true"}});
+    CHECK(g_config.dynamic_mfg_passthrough);
+    CHECK(g_fg_mode.load(std::memory_order_relaxed) == 0);
+    g_fg_mode.store(1, std::memory_order_relaxed);
+    ApplyConfig();
+    CHECK(g_fg_mode.load(std::memory_order_relaxed) == 1);
+    g_fg_mode.store(0, std::memory_order_relaxed);
+    ReleaseStart();CHECK(OwnerShutdown());
+#endif
+}
 } // namespace config_test
 
 int main() {
@@ -3065,6 +3122,8 @@ int main() {
     TestUiRequestsDoNoCallerIo();
     TestSyncSaveAndReloadDrainQueuedWritesFirst();
     TestStoppedEntryPointsDoNoIo();
+    TestUiThemeValidationAndSave();
+    TestDynamicMfgPassthroughPreservesObservedFgMode();
     TestImmutableCoalescingAndDestinations();
     TestBlockedIOTimeoutAndInFlightReplacement();
     TestFailedOnlyRetry(true, false);

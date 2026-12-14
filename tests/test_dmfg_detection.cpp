@@ -134,6 +134,136 @@ static bool run_fg_authority_tests() {
     if (FrameGeneration_SelectDivisor(false, true, 1, 2, true, 3, true, 1, 0.0, true, 2) != 4)
         fail("a higher DRS override under a 2x statement");
 
+    // Live Reflex AI in the single FG authority:
+    // - Positive AI dynamically confirms presentation for configured 4x and DRS 4x + route eligibility.
+    {
+        FgFacts ai_cfg4;
+        ai_cfg4.mode_known = true;
+        ai_cfg4.mode = 1;
+        ai_cfg4.configured_generated = 3;
+        ai_cfg4.ai_evidence = ReflexAiEvidence::Positive;
+        ai_cfg4.ai_seen_in_lifetime = true;
+        e = FrameGeneration_ResolveState(ai_cfg4);
+        if (!e.presenting || e.generated != 3 || e.actual != 0 || e.statement_authority ||
+            FrameGeneration_RouteRejection(false, true, 1, e.presenting, e.generated) != FgRouteRejection::None ||
+            FrameGeneration_SelectDivisor(false, e.presenting, e.generated, e.actual, false, 0, true, 1, 3000.0) != 4)
+            fail("live positive AI configured 4x and route eligibility");
+
+        FgFacts ai_drs4;
+        ai_drs4.mode_known = true;
+        ai_drs4.mode = 1;
+        ai_drs4.configured_generated = 1;
+        ai_drs4.ai_evidence = ReflexAiEvidence::Positive;
+        ai_drs4.ai_seen_in_lifetime = true;
+        e = FrameGeneration_ResolveState(ai_drs4);
+        if (!e.presenting || e.generated != 1 ||
+            FrameGeneration_RouteRejection(false, true, 1, e.presenting, e.generated) != FgRouteRejection::None ||
+            FrameGeneration_SelectDivisor(false, e.presenting, e.generated, e.actual, true, 3, true, 1, 3000.0) != 4)
+            fail("live positive AI DRS-forced 4x and route eligibility");
+
+        // Explicit Off and fresh 1x statement still outrank live Positive AI.
+        FgFacts ai_explicit_off = ai_cfg4;
+        ai_explicit_off.mode = 0;
+        if (FrameGeneration_ResolveState(ai_explicit_off).presenting)
+            fail("explicit Off must outrank live Positive AI");
+
+        FgFacts ai_stmt_one = ai_cfg4;
+        ai_stmt_one.statement_fresh = true;
+        ai_stmt_one.statement = 1;
+        e = FrameGeneration_ResolveState(ai_stmt_one);
+        if (e.presenting || !e.statement_authority || e.actual != 1)
+            fail("fresh 1x statement must outrank live Positive AI");
+
+        // FreshZero suspends NGX/deferred-only legacy_presenting once AI has been seen in this lifetime,
+        // while preserving live GetState confirmation and NGX fallback when AI was never seen.
+        FgFacts ngx_pause;
+        ngx_pause.mode_known = true;
+        ngx_pause.mode = 1;
+        ngx_pause.configured_generated = 1;
+        ngx_pause.legacy_presenting = true;
+        ngx_pause.legacy_getstate_confirmed = false;
+        ngx_pause.ai_evidence = ReflexAiEvidence::FreshZero;
+        ngx_pause.ai_seen_in_lifetime = true;
+        if (FrameGeneration_ResolveState(ngx_pause).presenting)
+            fail("FreshZero AI must suspend NGX-only legacy_presenting after prior positive AI");
+
+        // Missing AI (Unavailable) also keeps NGX-only legacy_presenting suspended once
+        // positive AI has been seen in this lifetime (never resurrects 4x without positive AI).
+        FgFacts ngx_missing = ngx_pause;
+        ngx_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (FrameGeneration_ResolveState(ngx_missing).presenting)
+            fail("Unavailable AI must keep NGX-only legacy_presenting suspended after prior positive AI");
+
+        // Live GetState confirmation still survives both FreshZero and Unavailable AI.
+        FgFacts getstate_active = ngx_pause;
+        getstate_active.legacy_getstate_confirmed = true;
+        getstate_active.legacy_actual = 2;
+        if (!FrameGeneration_ResolveState(getstate_active).presenting)
+            fail("live GetState confirmation must not be suspended by FreshZero");
+        FgFacts getstate_missing = getstate_active;
+        getstate_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (!FrameGeneration_ResolveState(getstate_missing).presenting)
+            fail("live GetState confirmation must not be suspended by Unavailable AI");
+
+        FgFacts ngx_no_ai = ngx_pause;
+        ngx_no_ai.ai_seen_in_lifetime = false;
+        if (!FrameGeneration_ResolveState(ngx_no_ai).presenting)
+            fail("NGX fallback must stay active for games that never report positive AI");
+        FgFacts ngx_no_ai_missing = ngx_no_ai;
+        ngx_no_ai_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (!FrameGeneration_ResolveState(ngx_no_ai_missing).presenting)
+            fail("NGX fallback must stay active with Unavailable AI when positive AI was never seen");
+
+        // Missing AI (Unavailable) without legacy_presenting resolves not presenting,
+        // while preserving confirmed non-presenting GetState 1x (legacy_actual == 1).
+        FgFacts ai_missing = ai_cfg4;
+        ai_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (FrameGeneration_ResolveState(ai_missing).presenting)
+            fail("missing AI without legacy_presenting must not present");
+
+        FgFacts getstate_one = ai_missing;
+        getstate_one.legacy_presenting = false;
+        getstate_one.legacy_getstate_confirmed = false;
+        getstate_one.legacy_actual = 1;
+        e = FrameGeneration_ResolveState(getstate_one);
+        if (e.presenting || e.actual != 1 || e.generated != 3 ||
+            FrameGeneration_ResolveOffCapState(1, getstate_one.mode_known, getstate_one.mode,
+                e.statement_authority, e.actual, true, ReflexAiEvidence::Unavailable) != FgOffCapState::Off)
+            fail("confirmed non-presenting GetState 1x must be preserved after AI expiry");
+
+        // Single-word FgCommittedFacts_Pack / FgCommittedFacts_Unpack boundary round-trip.
+        const uint64_t high_even_life = (uint64_t{1} << 40) - 2ull;
+        FgFacts max_facts;
+        max_facts.mode_known = true;
+        max_facts.mode = 3;
+        max_facts.configured_generated = 5;
+        max_facts.legacy_presenting = true;
+        max_facts.legacy_getstate_confirmed = true;
+        max_facts.legacy_actual = 6;
+        max_facts.statement_fresh = true;
+        max_facts.statement = 15;
+        max_facts.dmfg = true;
+        const uint64_t packed = FgCommittedFacts_Pack(max_facts, high_even_life);
+        max_facts.ai_evidence = ReflexAiEvidence::Positive;
+        max_facts.ai_seen_in_lifetime = true;
+        if (FgCommittedFacts_Pack(max_facts, high_even_life) != packed)
+            fail("committed facts must exclude live Reflex AI and producer history");
+        FgFacts unpacked{};
+        if (!FgCommittedFacts_Unpack(packed, high_even_life, &unpacked) ||
+            !unpacked.mode_known || unpacked.mode != 3 || unpacked.configured_generated != 5 ||
+            !unpacked.legacy_presenting || !unpacked.legacy_getstate_confirmed ||
+            unpacked.legacy_actual != 6 || !unpacked.statement_fresh || unpacked.statement != 15 ||
+            !unpacked.dmfg || unpacked.ai_seen_in_lifetime ||
+            unpacked.ai_evidence != ReflexAiEvidence::Unavailable)
+            fail("FgCommittedFacts_Pack/Unpack boundary round-trip");
+        // Mismatched, zero, or odd lifetimes must fail unpack and yield empty facts.
+        if (FgCommittedFacts_Unpack(packed, high_even_life + 2, &unpacked) || unpacked.mode_known ||
+            FgCommittedFacts_Unpack(packed, high_even_life + 1, &unpacked) || unpacked.mode_known ||
+            FgCommittedFacts_Unpack(packed, 0, &unpacked) || unpacked.mode_known ||
+            FgCommittedFacts_Unpack(0, 2, &unpacked) || unpacked.mode_known)
+            fail("FgCommittedFacts_Unpack must reject mismatched/odd/zero lifetimes");
+    }
+
     // The route predicate, in its order.
     if (FrameGeneration_RouteRejection(true, true, 0, false, 0) != FgRouteRejection::Dmfg ||
         FrameGeneration_RouteRejection(false, true, 0, true, 1) != FgRouteRejection::Off ||
@@ -145,6 +275,228 @@ static bool run_fg_authority_tests() {
         FrameGeneration_RouteRejection(false, true, 2, true, 3) != FgRouteRejection::None ||
         FrameGeneration_RouteRejection(false, true, 1, true, 5) != FgRouteRejection::None)
         fail("the route predicate");
+    return ok;
+}
+
+static bool run_fg_off_cap_state_tests() {
+    bool ok = true;
+    const auto fail = [&ok](const char* what) { std::printf("FAIL: %s\n", what); ok = false; };
+
+    // Unknown / Reflex-only: no SetOptions, never presented, divisor 1 -> Unknown, cap must NOT apply.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, false, 0, false, 0, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("Reflex-only / unknown state should not apply FG-Off cap");
+    }
+    // Without SetOptions and without ever presenting, even stale/stray 1x fields stay Unknown.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, false, 0, true, 1, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("unconfigured session with no presentation must stay Unknown");
+    }
+    // Explicit SetOptions(mode=0) before any On (e.g. startup menus) -> Off, cap applies immediately.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 0, false, 0, false);
+        if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("explicit SetOptions(mode=0) should apply FG-Off cap");
+    }
+    // SetOptions(mode=1/2/3) while initializing (actual==0, !statement_authority, !ever_presenting) -> Unknown.
+    for (uint32_t mode : {1u, 2u, 3u}) {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, mode, false, 0, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("initializing FG mode must stay Unknown and not cap prematurely");
+    }
+    // SetOptions(mode=1) with GetState actual==1 (non-FG menu while FG enabled in settings) -> Off, cap applies.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 1, false, 1, false);
+        if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("SetOptions(mode=1) with actual==1 should apply FG-Off cap");
+    }
+    // SetOptions(mode=1) with fresh in-band 1x statement -> Off, cap applies.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 1, true, 1, false);
+        if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("SetOptions(mode=1) with fresh statement_authority 1x should apply FG-Off cap");
+    }
+    // Fresh >=2x (or 0) statement_authority must NEVER resolve Off even if paired with stale raw=1.
+    {
+        if (FrameGeneration_ResolveOffCapState(1, true, 1, true, 2, false) != FgOffCapState::Unknown ||
+            FrameGeneration_ResolveOffCapState(1, true, 1, true, 2, true, ReflexAiEvidence::FreshZero) != FgOffCapState::Unknown ||
+            FrameGeneration_ResolveOffCapState(1, true, 1, true, 0, true, ReflexAiEvidence::FreshZero) != FgOffCapState::Unknown)
+            fail("non-1x statement_authority must never resolve Off");
+    }
+    // Active generation (divisor 2..6) -> Presenting, cap must NOT apply even if ever_presenting or mode==0.
+    for (int divisor = 2; divisor <= 6; ++divisor) {
+        for (bool mode_known : {false, true}) {
+            for (bool ever : {false, true}) {
+                const FgOffCapState s = FrameGeneration_ResolveOffCapState(divisor, mode_known, 0, true, 1, ever);
+                if (s != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s))
+                    fail("active FG divisor > 1 must resolve to Presenting without FG-Off cap");
+            }
+        }
+    }
+    // Transition 2x -> 1x -> 2x with Streamline mode_known=true (mode=1) and ever_presenting=true:
+    // - Streamline 1x confirmation (statement_authority or actual==1) or completed zero-AI -> Off.
+    // - Missing AI evidence without Streamline 1x confirmation (Case C: 257 report gaps) -> Unknown.
+    {
+        const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(2, true, 1, false, 2, true);
+        const FgOffCapState s_missing = FrameGeneration_ResolveOffCapState(
+            1, true, 1, false, 0, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s_zero = FrameGeneration_ResolveOffCapState(
+            1, true, 1, false, 0, true, ReflexAiEvidence::FreshZero);
+        const FgOffCapState s_stmt = FrameGeneration_ResolveOffCapState(
+            1, true, 1, true, 1, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s_getstate = FrameGeneration_ResolveOffCapState(
+            1, true, 1, false, 1, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(2, true, 1, false, 2, true);
+        if (s1 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s1) ||
+            s_missing != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s_missing) ||
+            s_zero != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_zero) ||
+            s_stmt != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_stmt) ||
+            s_getstate != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_getstate) ||
+            s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
+            fail("Streamline mode_known=true 2x -> missing/zero/1x -> 2x transition");
+    }
+    // Transition 2x -> 1x -> 2x without Streamline (mode_known=false, ever_presenting=true):
+    // Fresh zero AI report confirms Off; lost/unavailable AI report stays Unknown so
+    // missing telemetry cannot trap the session at the FG-Off cap.
+    {
+        const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(
+            2, false, 0, false, 0, true, ReflexAiEvidence::Positive);
+        const FgOffCapState s_lost = FrameGeneration_ResolveOffCapState(
+            1, false, 0, false, 0, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s_zero = FrameGeneration_ResolveOffCapState(
+            1, false, 0, false, 0, true, ReflexAiEvidence::FreshZero);
+        const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(
+            2, false, 0, false, 0, true, ReflexAiEvidence::Positive);
+        if (s1 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s1) ||
+            s_lost != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s_lost) ||
+            s_zero != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_zero) ||
+            s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
+            fail("non-Streamline 2x -> lost/zero -> 2x transition");
+    }
+    // Reflex-only game with fresh zero AI report (never presented, no SetOptions) stays Unknown.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(
+            1, false, 0, false, 0, false, ReflexAiEvidence::FreshZero);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("Reflex-only fresh zero AI must stay Unknown");
+    }
+    // Pre-poll policy: preserves one-poll-per-frame while guaranteeing AI-only FG-Off
+    // sessions still pre-poll at 1x even when fg_loaded is false.
+    {
+        if (!FrameGeneration_ShouldPrePollReflex(false, true, 1, true) ||
+            !FrameGeneration_ShouldPrePollReflex(false, true, 1, false) ||
+            FrameGeneration_ShouldPrePollReflex(false, true, 2, true) ||
+            FrameGeneration_ShouldPrePollReflex(false, true, 2, false) ||
+            FrameGeneration_ShouldPrePollReflex(false, false, 1, true) ||
+            FrameGeneration_ShouldPrePollReflex(false, false, 1, false) ||
+            !FrameGeneration_ShouldPrePollReflex(true, false, 1, true) ||
+            !FrameGeneration_ShouldPrePollReflex(true, false, 2, false) ||
+            FrameGeneration_ShouldPrePollReflex(true, false, 2, true))
+            fail("FrameGeneration_ShouldPrePollReflex");
+    }
+    // ReflexPollGuard: enforces single poll per invocation including Fixed driver_limiter
+    // failure falling back to run_test_passthrough when pre-poll did not run.
+    {
+        int poll_count = 0;
+        ReflexPollGuard guard;
+        const bool pre_poll = FrameGeneration_ShouldPrePollReflex(false, true, 2, false);
+        if (pre_poll) fail("AI-only 2x Fixed without DLL should not pre-poll");
+        // Fixed mode polls once before DrainReflexReports / ApplyDriverLimiter.
+        if (!guard.PollOnce([&] { ++poll_count; })) fail("Fixed first poll should run");
+        // Driver limiter fails and falls back to run_test_passthrough -> must NOT poll again.
+        if (guard.PollOnce([&] { ++poll_count; }) || poll_count != 1)
+            fail("Fixed driver_limiter fallback must not poll Reflex twice");
+
+        int pre_poll_count = 0;
+        ReflexPollGuard pre_guard;
+        if (!FrameGeneration_ShouldPrePollReflex(false, true, 1, false))
+            fail("AI-only 1x Fixed should pre-poll");
+        if (!pre_guard.PollOnce([&] { ++pre_poll_count; }) ||
+            pre_guard.PollOnce([&] { ++pre_poll_count; }) ||
+            pre_poll_count != 1)
+            fail("Pre-polled frame must not poll Reflex a second time");
+    }
+    // Odd/even generation-tagged lifetime latch: rejects 0 and odd (teardown-in-progress)
+    // generations, and prevents a paused reader from G or G+1 from arming G+2.
+    {
+        std::atomic<uint64_t> current_gen{2};
+        std::atomic<uint64_t> latched{0};
+        if (FgLifetime_IsActive(0) || FgLifetime_IsActive(1) || FgLifetime_IsActive(3) ||
+            !FgLifetime_IsActive(2) || !FgLifetime_IsActive(4))
+            fail("FgLifetime_IsActive parity");
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should start unset");
+        if (!FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
+            !FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should mark in even generation 2");
+        // Teardown begins: 2 -> 3 (odd).
+        current_gen.fetch_add(1, std::memory_order_acq_rel);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("odd teardown generation must read unset");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 3) ||
+            FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("odd teardown generation must reject marks");
+        // Teardown finishes: 3 -> 4 (even).
+        current_gen.fetch_add(1, std::memory_order_acq_rel);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("new even generation 4 must start unset");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
+            FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("stale generation 2 commit must not arm generation 4");
+        // Even if a mid-commit race wrote 2 while current_gen moved to 4, 2 != 4 stays false.
+        latched.store(2, std::memory_order_release);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("mid-commit write of G must not read as set in G+2");
+        if (!FgLifetimeLatch_Mark(&latched, current_gen, 4) ||
+            !FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should mark in even generation 4");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
+            latched.load(std::memory_order_acquire) != 4)
+            fail("stale generation 2 must not downgrade generation 4");
+    }
+    // Single-timestamp generation-gated NGX creation publication.
+    {
+        FgGenerationTimestamp ts;
+        if (ts.IsPublished() || ts.CurrentTimestamp() != 0)
+            fail("FgGenerationTimestamp initial state");
+        const uint64_t gen1 = ts.BeginObservation();
+        ts.ClearLocked(); // teardown while CreateFeature is in flight
+        if (ts.TryPublishLocked(gen1, 12345) || ts.IsPublished() || ts.CurrentTimestamp() != 0)
+            fail("stale NGX creation must not publish after teardown");
+        const uint64_t gen2 = ts.BeginObservation();
+        if (!ts.TryPublishLocked(gen2, 54321) || !ts.IsPublished() || ts.CurrentTimestamp() != 54321)
+            fail("fresh NGX creation should publish");
+        ts.ClearLocked();
+        if (ts.IsPublished() || ts.CurrentTimestamp() != 0)
+            fail("ClearLocked must clear NGX creation and timestamp");
+    }
+    // Compatibility-mode late passive evidence re-arming predicate.
+    {
+        if (!FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 1, 7, 7, true))
+            fail("compat late evidence should re-arm deferred inference");
+        if (FrameGeneration_ShouldRearmCompatInference(false, true, false, false, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, false, false, false, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, true, false, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, true, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 0, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 0, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 1, 7, 8, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 1, 7, 7, false))
+            fail("compat late evidence guards");
+    }
+    // Disabled cap (<= 0) never applies even in Off.
+    if (FrameGeneration_ShouldApplyOffCap(0, FgOffCapState::Off) ||
+        FrameGeneration_ShouldApplyOffCap(-30, FgOffCapState::Off))
+        fail("fg_off_cap <= 0 must never apply");
+    // Text mapping.
+    if (std::strcmp(FgOffCapState_Text(FgOffCapState::Unknown), "unknown") != 0 ||
+        std::strcmp(FgOffCapState_Text(FgOffCapState::Off), "off") != 0 ||
+        std::strcmp(FgOffCapState_Text(FgOffCapState::Presenting), "presenting") != 0 ||
+        std::strcmp(FgOffCapState_Text(static_cast<FgOffCapState>(99)), "unknown") != 0)
+        fail("FgOffCapState_Text");
+
     return ok;
 }
 
@@ -333,6 +685,11 @@ int main() {
         std::printf("FAILED: FG state authority\n");
         ++failures;
     }
-    std::printf("=== Summary: %d/5 test groups passed ===\n", 5 - failures);
+    std::printf("=== FG-Off cap state policy ===\n");
+    if (!run_fg_off_cap_state_tests()) {
+        std::printf("FAILED: FG-Off cap state policy\n");
+        ++failures;
+    }
+    std::printf("=== Summary: %d/6 test groups passed ===\n", 6 - failures);
     return failures > 0 ? 1 : 0;
 }

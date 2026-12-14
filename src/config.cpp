@@ -187,6 +187,8 @@ void ValidateConfig() {
     g_config.osd_opacity          = Clamp(g_config.osd_opacity, 0.0f, 1.0f);
     g_config.osd_scale            = Clamp(g_config.osd_scale, 0.5f, 2.0f);
     g_config.osd_text_brightness  = Clamp(g_config.osd_text_brightness, 0.0f, 1.0f);
+    if (g_config.ui_theme < kUiThemeReShade || g_config.ui_theme >= kUiThemeCount)
+        g_config.ui_theme = kUiThemeReShade;
 
     g_config.oled_care_idle_minutes = Clamp(g_config.oled_care_idle_minutes, 0, 120);
 
@@ -406,6 +408,7 @@ void LoadConfig(HMODULE hModule) {
     g_config.osd_show_pacing_quality = ReadINIBool(S, "osd_show_pacing_quality", false, P);
     g_config.osd_scale               = static_cast<float>(ReadINIDouble(S, "osd_scale", 1.0, P));
     g_config.osd_drop_shadow         = ReadINIBool(S, "osd_drop_shadow", true, P);
+    g_config.ui_theme                = ReadINIInt(S, "ui_theme", kUiThemeReShade, P);  // clamped in ValidateConfig()
     g_config.osd_text_brightness     = static_cast<float>(ReadINIDouble(S, "osd_text_brightness", 1.0, P));
     g_config.window_mode             = ReadINIString(S, "window_mode", "default", P);
     g_config.fake_fullscreen         = ReadINIBool(S, "fake_fullscreen", false, P);
@@ -596,6 +599,7 @@ static void WriteConfigSnapshot(const ConfigSaveSnapshot& snapshot) {
     WriteINIDouble(S, "osd_opacity", config.osd_opacity, P);
     WriteINIDouble(S, "osd_scale", config.osd_scale, P);
     WriteINIBool(S, "osd_drop_shadow", config.osd_drop_shadow, P);
+    WriteINIInt(S, "ui_theme", config.ui_theme, P);
     WriteINIDouble(S, "osd_text_brightness", config.osd_text_brightness, P);
     WriteINIString(S, "osd_toggle_key", config.osd_toggle_key.c_str(), P);
 
@@ -1188,10 +1192,6 @@ void ApplyConfig() {
     g_adaptive_wake_guard.base = g_config.initial_wake_guard_us;
     VSync_ApplyOpenGL();
     Log_SetLevel(Log_ParseLevel(g_config.log_level.c_str()));
-
-    // Force DMFG passthrough mode when config toggle is enabled
-    if (g_config.dynamic_mfg_passthrough)
-        g_fg_mode.store(2, std::memory_order_relaxed);
 
     Config_ApplyPacingPipeline();
     LOG_INFO("Reflex Sleep bypass: %s (applies while ReLimiter paces a positive cap)",

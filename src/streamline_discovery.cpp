@@ -15,6 +15,7 @@ struct DiscoveryIdentity {
 DiscoveryIdentity last_identity; // installer-worker owned
 bool identity_observed = false;
 std::atomic<uint64_t> discovery_revision{0};
+std::atomic<bool> dlssg_resolved{false};
 
 int ResolveFeature(StreamlineFeatureResolver resolve, const char* name, void** output) noexcept {
     *output = nullptr;
@@ -72,6 +73,7 @@ StreamlineResolvedFeatures StreamlineDiscovery_Resolve(
     const bool changed = identity_observed;
     last_identity = {interposer, functions};
     identity_observed = true;
+    dlssg_resolved.store(functions.set_options != nullptr, std::memory_order_release);
     const auto revision = discovery_revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     StreamlineQueue_SetFeatureModule(functions.set_options, functions.get_state);
     const char* capability = functions.set_options && functions.get_state ? "resolved" :
@@ -82,6 +84,10 @@ StreamlineResolvedFeatures StreamlineDiscovery_Resolve(
     LogFunctionOwner("slDLSSGSetOptions", functions.set_options);
     LogFunctionOwner("slDLSSGGetState", functions.get_state);
     return functions;
+}
+
+bool StreamlineDiscovery_HasDlssG() noexcept {
+    return dlssg_resolved.load(std::memory_order_acquire);
 }
 
 void StreamlineDiscovery_RecordBoundary(const StreamlineBoundaryEvidence& evidence) noexcept {

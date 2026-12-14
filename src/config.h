@@ -10,6 +10,10 @@
 // INI configuration — live fields only.
 // Loaded in AddonInit outside loader lock, exposed as a global struct.
 
+// Settings tab theme (ui_theme.h): 0 = ReShade (default), 1..kUiThemeCount-1 = Ultra+ palettes.
+constexpr int kUiThemeReShade = 0;
+constexpr int kUiThemeCount = 6;
+
 struct Config {
     // Pacing pipeline: the pacing settings that used to be configured here are constants (pacing_resolver.h, kPacing*).
     bool advanced_settings = false;
@@ -51,6 +55,9 @@ struct Config {
     float osd_scale = 1.0f;                // 0.5 – 2.0 (50% – 200%)
     bool  osd_drop_shadow = true;
     float osd_text_brightness = 1.0f;      // 0.0 – 1.0
+
+    // Settings tab theme (ui_theme.h): 0 = ReShade (default), 1 and up = an Ultra+ colour pair
+    int ui_theme = kUiThemeReShade;
 
     // Window mode
     std::string window_mode = "default";    // default | borderless | fullscreen

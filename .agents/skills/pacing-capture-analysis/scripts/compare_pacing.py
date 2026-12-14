@@ -79,7 +79,7 @@ INI_KEYS = frozenset({
     "target_fps", "background_fps", "fg_off_fps", "vsync_mode", "enforcement_marker", "initial_wake_guard_us",
     "window_mode", "fake_fullscreen", "selected_monitor", "focus_lock", "oled_care_key", "oled_care_all_monitors",
     "oled_care_idle_minutes", "osd_enabled", "osd_x", "osd_y", "osd_opacity", "osd_scale", "osd_drop_shadow",
-    "osd_text_brightness", "osd_toggle_key", "osd_position_cycle_key", "shared_presets", "osd_preset_prev_key",
+    "osd_text_brightness", "ui_theme", "osd_toggle_key", "osd_position_cycle_key", "shared_presets", "osd_preset_prev_key",
     "osd_preset_next_key", "blackout_key", "pacing_preference", "advanced_settings", "developer_settings",
     "config_version", "flip_metering_off", "vtable_copy_at_present", "gpu_wait_late_guard", "gpu_wait_present_first",
     "gpu_wait_start_limit", "lead_queue_correction", "fg_flip_gate_cover", "fg_flip_gate_entry", "fg_flip_gate_fit",
