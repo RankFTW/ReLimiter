@@ -9,9 +9,9 @@
 #include "reflex_clock_map.h"
 #include "test_fg_lifecycle.h"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
@@ -31,6 +31,8 @@ uint32_t g_fake_nvapi_epoch = 1;
 
 static int s_fake_device_dummy = 0;
 static std::atomic<uint32_t> s_controller_gen{1};
+static std::atomic<bool> s_reset_handoff_entered{false};
+static bool s_on_fg_state_change_flushes = false;
 
 void Log_Write(LogLevel, const char*, ...) {}
 bool Log_IsEnabled(LogLevel) noexcept { return false; }
@@ -62,9 +64,17 @@ bool ModulePresence_FrameGenerationRuntime() noexcept { return fg_lifecycle_test
 bool ModulePresence_SmoothMotion() noexcept { return fg_lifecycle_test::g_fake_smooth_motion; }
 StreamlineResolvedFeatures StreamlineDiscovery_Resolve(HMODULE, StreamlineFeatureResolver) noexcept { return {}; }
 bool StreamlineDiscovery_HasDlssG() noexcept { return fg_lifecycle_test::g_fake_discovery_dlssg; }
-void StreamlineHandoff_Invalidate(const char*, uint64_t) noexcept {}
+void StreamlineHandoff_Invalidate(const char* reason, uint64_t) noexcept {
+    if (reason && std::strcmp(reason, "streamline_lifetime_reset") == 0) {
+        s_reset_handoff_entered.store(true, std::memory_order_release);
+    }
+}
 void StreamlineQueue_BlockFeature() noexcept {}
-void OnFGStateChange() {}
+void OnFGStateChange() {
+    if (s_on_fg_state_change_flushes) {
+        ResetFeedbackAccumulators();
+    }
+}
 ActiveAPI SwapMgr_GetActiveAPI() { return ActiveAPI::DX12; }
 HWND SwapMgr_GetHWND() { return nullptr; }
 
@@ -134,6 +144,8 @@ void ResetAllTestState() {
     fg_lifecycle_test::g_fake_drs_mfg_mode = 0;
     fg_lifecycle_test::g_fake_drs_mfg_factor = 0;
     fg_lifecycle_test::g_fake_nvapi_epoch = 1;
+    s_on_fg_state_change_flushes = false;
+    s_reset_handoff_entered.store(false, std::memory_order_release);
     s_orig_SetOptions.store(&FakeSetOptionsOrig, std::memory_order_release);
     fg_lifecycle_test::Ngx_InstallFakeOriginals();
     fg_lifecycle_test::Feedback_InstallFakeGetLatency();
@@ -524,13 +536,19 @@ void TestCaseB_TeardownGenerationOrderingBothSides() {
     const uint64_t w = BeginOptionsStateWrite();
     const uint64_t before = Streamline_CurrentLifetimeGeneration();
     CHECK(FgLifetime_IsActive(before));
+    s_reset_handoff_entered.store(false, std::memory_order_release);
     std::thread reset([] { Streamline_ResetLifetime(); });
-    // Yield briefly to let reset thread block on BeginOptionsStateWrite().
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Deterministic handshake: wait until reset thread has entered Streamline_ResetLifetime()
+    // and is blocking on BeginOptionsStateWrite() without any wall-clock sleep.
+    while (!s_reset_handoff_entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
     // Generation MUST NOT advance to the new lifetime while the writer still holds old state!
     const uint64_t during_blocked_writer = Streamline_CurrentLifetimeGeneration();
     CHECK(during_blocked_writer == before);
     bool sm = false;
+    // ComputeFGDivisorRaw uses non-blocking TryBeginOptionsStateWrite so calling it while
+    // the options writer is held never deadlocks.
     const int raw_while_held = ComputeFGDivisorRaw(&sm);
     CHECK(raw_while_held == 2);
     FrameGeneration_NotePresentingDivisor(during_blocked_writer, raw_while_held, sm);
@@ -763,6 +781,210 @@ void TestFixedDriverLimiterFallbackSinglePoll() {
     CHECK(fg_lifecycle_test::Feedback_PollCount() - polls_before == 1);
 }
 
+// 12. Compat mode configured 4x, DRS-forced 4x, and 2x with live Reflex AI (and real
+//     OnFGStateChange soft-flush): positive -> zero -> positive -> missing reports, plus
+//     earlier NGX creation suspended by confirmed zero-AI pause.
+void TestCompatLiveAiMultipliersAndRouteEligibility() {
+    struct CaseSpec {
+        int num_frames;
+        bool drs;
+        int drs_factor;
+        bool earlier_ngx;
+        int expected_mult;
+    };
+    const CaseSpec cases[] = {
+        {3, false, 0, false, 4}, // configured 4x, no NGX
+        {1, true,  3, false, 4}, // DRS-forced 4x, no NGX
+        {1, false, 0, false, 2}, // configured 2x, no NGX
+        {1, false, 0, true,  2}, // earlier NGX creation + live AI pause
+    };
+
+    for (const CaseSpec& c : cases) {
+        ResetAllTestState();
+        // Exercise real soft-flush behavior (OnFGStateChange -> ResetFeedbackAccumulators)
+        // to prove AI-driven state transitions never invalidate their own AI evidence.
+        s_on_fg_state_change_flushes = true;
+        g_config.streamline_compat = true;
+        fg_lifecycle_test::g_fake_discovery_dlssg = true;
+        if (c.drs) {
+            fg_lifecycle_test::g_fake_drs_available = true;
+            fg_lifecycle_test::g_fake_drs_mfg_mode = 2;
+            fg_lifecycle_test::g_fake_drs_mfg_factor = c.drs_factor;
+        }
+        int dummy_handle = 42;
+        void* out = nullptr;
+        if (c.earlier_ngx) {
+            fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+            CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u);
+            CHECK(NGXHooks_IsFGCreated());
+        }
+
+        FakeViewport vp{};
+        FakeOptions on{};
+        on.mode = 1;
+        on.num_frames = c.num_frames;
+        CHECK(Detour_SetOptions_Compat(&vp, &on) == sl_eOk);
+        ResetFeedbackAccumulators();
+        ApplyFeedbackResetRequests();
+
+        // Live positive AI before the 3s window expires -> presenting=true, full multiplier, route eligible.
+        PublishAndPollFrame(1, 8000, 3000);
+        CHECK(g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+        CHECK(ComputeFGDivisorRaw() == c.expected_mult);
+        CHECK(FrameGeneration_GetOffCapState(c.expected_mult) == FgOffCapState::Presenting);
+
+        // Expire 3s confirmation window and keep positive AI -> full multiplier and route remain intact.
+        const int64_t four_sec_ticks = GetQPCFrequency() * 4;
+        s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+        FrameGeneration_OnPresent();
+        PublishAndPollFrame(2, 8000, 3000);
+        CHECK(s_legacy_presenting.load(std::memory_order_acquire) == c.earlier_ngx);
+        CHECK(g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+        CHECK(ComputeFGDivisorRaw() == c.expected_mult);
+
+        // Menu pause: completed FreshZero AI drops to 1x / Off (even when earlier NGX promoted legacy!).
+        PublishAndPollFrame(3, 8000, 0);
+        FrameGeneration_OnPresent();
+        PublishAndPollFrame(4, 8000, 0);
+        FrameGeneration_OnPresent();
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+        CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(ComputeFGDivisorRaw() == 1);
+        CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+        CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+
+        // Gameplay resumes: positive AI immediately restores full multiplier and route eligibility.
+        PublishAndPollFrame(5, 8000, 3000);
+        FrameGeneration_OnPresent();
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+        CHECK(g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+        CHECK(ComputeFGDivisorRaw() == c.expected_mult);
+        CHECK(FrameGeneration_GetOffCapState(c.expected_mult) == FgOffCapState::Presenting);
+
+        // For non-NGX compat cases, 257 releases without reports (Unavailable AI) must resolve Unknown.
+        if (!c.earlier_ngx) {
+            fg_lifecycle_test::Feedback_ClearRing();
+            for (uint64_t id = 6; id <= 263; ++id) {
+                PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                        PacingSourceMarker::SimulationStart, 0.0);
+                PollReflexLatencyReport(16666.7);
+            }
+            FrameGeneration_OnPresent();
+            CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+            CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+            CHECK(ComputeFGDivisorRaw() == 1);
+            CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+        }
+    }
+}
+
+// 13. Late NGX CreateFeature(11) during a confirmed zero-AI pause after prior positive AI
+//     must NOT cancel the menu cap while zero-AI reports continue, and must resume cleanly.
+void TestCompatLateNgxDuringZeroAiPause() {
+    ResetAllTestState();
+    s_on_fg_state_change_flushes = true;
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+
+    FakeViewport vp{};
+    FakeOptions on{};
+    on.mode = 1;
+    on.num_frames = 3; // configured 4x
+    CHECK(Detour_SetOptions_Compat(&vp, &on) == sl_eOk);
+    ResetFeedbackAccumulators();
+    ApplyFeedbackResetRequests();
+
+    // Positive AI in the first confirmation window establishes ai_seen_in_lifetime.
+    PublishAndPollFrame(1, 8000, 3000);
+    CHECK(g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(ComputeFGDivisorRaw() == 4);
+    const int64_t four_sec_ticks = GetQPCFrequency() * 4;
+    s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+    FrameGeneration_OnPresent();
+
+    // Enter menu pause with completed zero-AI -> Off.
+    PublishAndPollFrame(2, 8000, 0);
+    FrameGeneration_OnPresent();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+
+    // Late CreateFeature(11) succeeds during the pause and completes its confirmation window.
+    int dummy_handle = 42;
+    void* out = nullptr;
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u);
+    FrameGeneration_OnPresent();
+    CHECK(s_fg_inference_pending.load(std::memory_order_acquire));
+
+    PublishAndPollFrame(3, 8000, 0);
+    s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+    FrameGeneration_OnPresent();
+    PublishAndPollFrame(4, 8000, 0);
+    FrameGeneration_OnPresent();
+
+    // Continued zero-AI reports MUST keep the menu cap active (FreshZero suspends NGX-only legacy).
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+
+    // Resuming gameplay with positive AI immediately restores 4x + eligible route.
+    PublishAndPollFrame(5, 8000, 3000);
+    FrameGeneration_OnPresent();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+    CHECK(ComputeFGDivisorRaw() == 4);
+    CHECK(FrameGeneration_GetOffCapState(4) == FgOffCapState::Presenting);
+}
+
+// 14. Feedback edge probes: zero -> CPU-only partial -> positive completion with zero
+//     duplicate adaptation, plus independent generation vs floor rejection.
+void TestFeedbackZeroPartialPositiveAndGenFloorIndependence() {
+    // Zero -> partial CPU-only -> positive completion on same frame ID.
+    ResetAllTestState();
+    PublishAndPollFrame(1, 8000, 0);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+
+    PublishAndPollFrame(2, 0, 0);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+
+    FakeFeedbackReport complete2{2, 8000, 4500};
+    fg_lifecycle_test::Feedback_SetRing(&complete2, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(GetCurrentReflexAiFrameTimeUs() == 4500.0);
+    CHECK(ComputeFGDivisorRaw() == 2);
+
+    // Independent generation vs floor rejection:
+    // 1. Old generation with above-floor frame ID -> rejected by generation check.
+    // 2. Current generation with at-floor frame ID -> rejected by floor check.
+    // 3. Current generation with above-floor frame ID -> accepted.
+    ResetAllTestState();
+    const uint32_t epoch = fg_lifecycle_test::g_fake_nvapi_epoch;
+    PublishAndPollFrame(20, 8000, 3000);
+    const uint64_t gen = fg_lifecycle_test::Feedback_CurrentAiResetGen();
+    ResetReflexAiEvidence(); // floor_fid = 20, reset_gen = gen + 2
+    PublishReflexOwnedSleep(21, epoch, PacingSourceMarker::SimulationStart, 0.0);
+
+    fg_lifecycle_test::Feedback_SimulateDelayedAiSampleStore(gen, epoch, 21, 3500.0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+
+    fg_lifecycle_test::Feedback_SimulateDelayedAiSampleStore(gen + 2, epoch, 20, 3500.0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+
+    fg_lifecycle_test::Feedback_SimulateDelayedAiSampleStore(gen + 2, epoch, 21, 3500.0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+}
+
 } // namespace
 
 int main() {
@@ -779,6 +1001,9 @@ int main() {
     TestCaseCD_CompatAiOnlyMissingReportsAndPause();
     TestCaseE_ForzaLikeSequence();
     TestFixedDriverLimiterFallbackSinglePoll();
+    TestCompatLiveAiMultipliersAndRouteEligibility();
+    TestCompatLateNgxDuringZeroAiPause();
+    TestFeedbackZeroPartialPositiveAndGenFloorIndependence();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

@@ -92,8 +92,10 @@ static std::atomic<int64_t> s_latest_reflex_release_qpc{ 0 };
 
 // Authoritative Reflex AI evidence:
 // - `s_reflex_ai_reset_gen` uses an odd/even protocol (even >= 2 active,
-//   odd = reset in progress), serialized across cold reset callers by
-//   `s_reflex_ai_reset_lock` (never taken by hot-path polls or readers).
+//   odd = reset in progress), serialized across cold reset callers
+//   (`ResetReflexAiEvidence`, `ResetFeedbackProducerLifecycle`, and the
+//   scheduler hard-reset path in `ApplyFeedbackResetRequests`) by
+//   `s_reflex_ai_reset_lock` (never taken on routine per-frame polls or reads).
 // - Each committed AI sample carries `sample_reset_gen` under single-writer
 //   seqlock `s_reflex_ai_sample_seq` (written only under `s_reflex_poll_active`).
 //   An in-flight poll paused before storing writes its older generation, which
@@ -119,6 +121,10 @@ static void StoreReflexAiSample(
 {
     const uint64_t seq = s_reflex_ai_sample_seq.load(std::memory_order_relaxed);
     s_reflex_ai_sample_seq.store(seq + 1, std::memory_order_release);
+    // Portable C++ seqlock release fence: orders the odd-sequence publication
+    // before the relaxed payload stores below, pairing with readers' acquire
+    // fences so a torn snapshot cannot be accepted under the prior even seq.
+    std::atomic_thread_fence(std::memory_order_release);
     s_reflex_ai_sample_reset_gen.store(captured_reset_gen, std::memory_order_relaxed);
     s_reflex_ai_sample_producer_epoch.store(sample_producer_epoch, std::memory_order_relaxed);
     s_reflex_ai_sample_frame_id.store(frame_id, std::memory_order_relaxed);
@@ -140,6 +146,7 @@ struct ReflexOwnedSleepSlot {
     std::atomic<uint8_t> marker{
         static_cast<uint8_t>(PacingSourceMarker::Unknown) };
     std::atomic<uint32_t> producer_epoch{ 0 };
+    std::atomic<uint32_t> reset_sequence{ 0 };
     std::atomic<uint64_t> frame_id{ 0 };
 };
 
@@ -246,6 +253,9 @@ void PublishReflexOwnedSleep(
         static_cast<uint8_t>(marker),
         std::memory_order_relaxed);
     slot.producer_epoch.store(producer_epoch, std::memory_order_release);
+    slot.reset_sequence.store(
+        s_feedback_reset_request_sequence.load(std::memory_order_acquire),
+        std::memory_order_relaxed);
     slot.frame_id.store(frame_id, std::memory_order_release);
 }
 
@@ -442,6 +452,12 @@ static bool IsFeedbackResetPending() noexcept
         s_feedback_reset_applied_sequence.load(std::memory_order_acquire);
 }
 
+static bool IsFeedbackHardResetPending() noexcept
+{
+    return s_feedback_hard_reset_request_sequence.load(std::memory_order_acquire) !=
+        s_feedback_hard_reset_applied_sequence.load(std::memory_order_acquire);
+}
+
 void ApplyFeedbackResetRequests() noexcept
 {
     const uint32_t requested_sequence =
@@ -492,12 +508,20 @@ void ApplyFeedbackResetRequests() noexcept
     g_reflex_total_frame_cost_us.store(0.0, std::memory_order_relaxed);
     g_reflex_present_end_qpc.store(0, std::memory_order_relaxed);
     for (ReflexOwnedSleepSlot& slot : s_reflex_owned_sleep) {
+        if (!hard_reset &&
+            slot.frame_id.load(std::memory_order_acquire) != 0 &&
+            slot.reset_sequence.load(std::memory_order_acquire) == requested_sequence) {
+            // Preserve slots published AFTER this soft reset was requested
+            // (e.g. a VRR frame released after OnFGStateChange queued a flush).
+            continue;
+        }
         slot.frame_id.store(0, std::memory_order_release);
         slot.owned_sleep_us.store(0.0, std::memory_order_relaxed);
         slot.marker.store(
             static_cast<uint8_t>(PacingSourceMarker::Unknown),
             std::memory_order_relaxed);
         slot.producer_epoch.store(0, std::memory_order_relaxed);
+        slot.reset_sequence.store(0, std::memory_order_relaxed);
     }
     const auto clear_owned_duration = [](ReflexOwnedDurationSlot* slots) {
         for (size_t index = 0;
@@ -1406,7 +1430,11 @@ void ResetReflexAiEvidence() noexcept {
 
 ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
     if (out_ai_us) *out_ai_us = 0.0;
-    if (IsFeedbackResetPending()) return ReflexAiEvidence::Unavailable;
+    // Soft correlator flushes (e.g. OnFGStateChange -> ResetFeedbackAccumulators)
+    // intentionally preserve current-lifetime AI evidence so an AI-driven
+    // transition does not immediately invalidate itself; hard producer resets
+    // and ResetReflexAiEvidence() invalidate via both this check and reset_gen.
+    if (IsFeedbackHardResetPending()) return ReflexAiEvidence::Unavailable;
 
     uint64_t reset_gen = 0;
     uint32_t floor_epoch = 0;

@@ -70,20 +70,30 @@ inline uint32_t FgStatement_Accept(uint64_t raw, uint64_t lifetime, uint32_t pre
     return (previous_lifetime & kFgStatementLifetimeMask) == lifetime ? previous_accepted : 0;
 }
 
+// Freshness-aware Reflex AI report evidence (feedback.h/.cpp). Distinguishes a
+// completed current-epoch zero-AI report (FreshZero) from lost/expired/unowned
+// telemetry (Unavailable) so missing driver reports cannot trap an AI-only
+// session in FgOffCap and live AI evidence can feed the single FG authority.
+enum class ReflexAiEvidence : uint8_t { Unavailable, FreshZero, Positive };
+
 // ── One authority for frame generation's state ──
 // The facts of each source, kept apart: Streamline's options (SetOptions: mode, configured generated frames), the
-// legacy evidence (GetState, the deferred inference: presenting, actual multiplier), the in-band statement while it
-// is fresh, and Dynamic MFG (DRS override or the passthrough setting). The resolver decides; consumers read only its
-// result (the published globals in streamline_hooks.h).
+// legacy evidence (GetState vs NGX/deferred inference: presenting, actual multiplier), the in-band statement while it
+// is fresh, live Reflex AI evidence (plus whether this lifetime has ever demonstrated working positive AI), and
+// Dynamic MFG (DRS override or the passthrough setting). The resolver decides; consumers read only its result (the
+// published globals in streamline_hooks.h).
 struct FgFacts {
-    bool mode_known = false;          // SetOptions was seen in this Streamline lifetime
-    uint32_t mode = 0;                // its DLSSGMode: 0 off, 1 on, 2 auto, 3 dynamic
-    int configured_generated = 0;     // its numFramesToGenerate
-    bool legacy_presenting = false;   // GetState / the deferred inference / NGX evidence
-    int legacy_actual = 0;            // GetState's numFramesActuallyPresented
-    bool statement_fresh = false;     // the accepted in-band statement is current
-    uint32_t statement = 0;           // the accepted stated multiplier
-    bool dmfg = false;                // Dynamic MFG passthrough
+    bool mode_known = false;              // SetOptions was seen in this Streamline lifetime
+    uint32_t mode = 0;                    // its DLSSGMode: 0 off, 1 on, 2 auto, 3 dynamic
+    int configured_generated = 0;         // its numFramesToGenerate
+    bool legacy_presenting = false;       // GetState or deferred-inference presenting
+    bool legacy_getstate_confirmed = false; // true only when live GetState confirmed presenting (not NGX/deferred-only)
+    int legacy_actual = 0;                // GetState's numFramesActuallyPresented
+    bool statement_fresh = false;         // the accepted in-band statement is current
+    uint32_t statement = 0;               // the accepted stated multiplier
+    bool dmfg = false;                    // Dynamic MFG passthrough
+    ReflexAiEvidence ai_evidence = ReflexAiEvidence::Unavailable; // live Reflex AI report state
+    bool ai_seen_in_lifetime = false;     // true once Positive AI was observed in this lifetime
 };
 struct FgEffective {
     bool presenting = false;          // generated frames are presented
@@ -91,8 +101,16 @@ struct FgEffective {
     int generated = 0;                // generated frames per real frame (the route and the present order key on it)
     bool statement_authority = false; // the in-band statement decided
 };
-// Explicit Off wins; a fresh statement decides unless Dynamic MFG or Streamline's dynamic mode stands aside (the
-// multiplier may change every frame there); otherwise the legacy evidence decides exactly as before.
+// Priority order:
+// 1. Explicit Streamline Off always wins.
+// 2. Fresh in-band statement decides unless Dynamic MFG or Streamline Dynamic stands aside.
+// 3. Live Positive Reflex AI confirms active presentation dynamically (without latching
+//    legacy_presenting), preserving configured (e.g. 4x) and DRS-forced multipliers,
+//    FG input route eligibility, and OSD readout.
+// 4. Completed FreshZero AI suspends NGX/deferred-only legacy_presenting when this
+//    lifetime has already demonstrated working positive AI reporting and live GetState
+//    has not confirmed presenting (so an idle created NGX feature cannot cancel a pause).
+// 5. Legacy fallback (GetState, NGX/deferred inference for games without AI, or Vulkan).
 inline FgEffective FrameGeneration_ResolveState(const FgFacts& facts) noexcept {
     FgEffective effective;
     const int configured = std::clamp(facts.configured_generated, 0, 5);
@@ -111,6 +129,20 @@ inline FgEffective FrameGeneration_ResolveState(const FgFacts& facts) noexcept {
         } else {
             effective.actual = 1; // Streamline states that nothing is generated
         }
+        return effective;
+    }
+    if (facts.ai_evidence == ReflexAiEvidence::Positive) {
+        effective.presenting = true;
+        effective.actual = facts.legacy_actual >= 2 ? std::clamp(facts.legacy_actual, 0, 6) : 0;
+        effective.generated = configured;
+        return effective;
+    }
+    if (facts.ai_evidence == ReflexAiEvidence::FreshZero &&
+        facts.ai_seen_in_lifetime &&
+        !facts.legacy_getstate_confirmed) {
+        effective.presenting = false;
+        effective.actual = 0;
+        effective.generated = configured;
         return effective;
     }
     effective.presenting = facts.legacy_presenting;
@@ -155,12 +187,6 @@ inline const char* FgRouteRejection_Text(FgRouteRejection reason) noexcept {
 // session that never configures or presents FG stays Unknown and preserves
 // ordinary pacing.
 enum class FgOffCapState : uint8_t { Unknown, Off, Presenting };
-
-// Freshness-aware Reflex AI report evidence (feedback.h/.cpp). Distinguishes a
-// completed current-epoch zero-AI report (FreshZero) from lost/expired/unowned
-// telemetry (Unavailable) so missing driver reports cannot trap an AI-only
-// session in FgOffCap.
-enum class ReflexAiEvidence : uint8_t { Unavailable, FreshZero, Positive };
 
 inline FgOffCapState FrameGeneration_ResolveOffCapState(
     int fg_divisor_raw,

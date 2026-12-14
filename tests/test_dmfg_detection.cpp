@@ -134,6 +134,77 @@ static bool run_fg_authority_tests() {
     if (FrameGeneration_SelectDivisor(false, true, 1, 2, true, 3, true, 1, 0.0, true, 2) != 4)
         fail("a higher DRS override under a 2x statement");
 
+    // Live Reflex AI in the single FG authority:
+    // - Positive AI dynamically confirms presentation for configured 4x and DRS 4x + route eligibility.
+    {
+        FgFacts ai_cfg4;
+        ai_cfg4.mode_known = true;
+        ai_cfg4.mode = 1;
+        ai_cfg4.configured_generated = 3;
+        ai_cfg4.ai_evidence = ReflexAiEvidence::Positive;
+        ai_cfg4.ai_seen_in_lifetime = true;
+        e = FrameGeneration_ResolveState(ai_cfg4);
+        if (!e.presenting || e.generated != 3 || e.actual != 0 || e.statement_authority ||
+            FrameGeneration_RouteRejection(false, true, 1, e.presenting, e.generated) != FgRouteRejection::None ||
+            FrameGeneration_SelectDivisor(false, e.presenting, e.generated, e.actual, false, 0, true, 1, 3000.0) != 4)
+            fail("live positive AI configured 4x and route eligibility");
+
+        FgFacts ai_drs4;
+        ai_drs4.mode_known = true;
+        ai_drs4.mode = 1;
+        ai_drs4.configured_generated = 1;
+        ai_drs4.ai_evidence = ReflexAiEvidence::Positive;
+        ai_drs4.ai_seen_in_lifetime = true;
+        e = FrameGeneration_ResolveState(ai_drs4);
+        if (!e.presenting || e.generated != 1 ||
+            FrameGeneration_RouteRejection(false, true, 1, e.presenting, e.generated) != FgRouteRejection::None ||
+            FrameGeneration_SelectDivisor(false, e.presenting, e.generated, e.actual, true, 3, true, 1, 3000.0) != 4)
+            fail("live positive AI DRS-forced 4x and route eligibility");
+
+        // Explicit Off and fresh 1x statement still outrank live Positive AI.
+        FgFacts ai_explicit_off = ai_cfg4;
+        ai_explicit_off.mode = 0;
+        if (FrameGeneration_ResolveState(ai_explicit_off).presenting)
+            fail("explicit Off must outrank live Positive AI");
+
+        FgFacts ai_stmt_one = ai_cfg4;
+        ai_stmt_one.statement_fresh = true;
+        ai_stmt_one.statement = 1;
+        e = FrameGeneration_ResolveState(ai_stmt_one);
+        if (e.presenting || !e.statement_authority || e.actual != 1)
+            fail("fresh 1x statement must outrank live Positive AI");
+
+        // FreshZero suspends NGX/deferred-only legacy_presenting once AI has been seen in this lifetime,
+        // while preserving live GetState confirmation and NGX fallback when AI was never seen.
+        FgFacts ngx_pause;
+        ngx_pause.mode_known = true;
+        ngx_pause.mode = 1;
+        ngx_pause.configured_generated = 1;
+        ngx_pause.legacy_presenting = true;
+        ngx_pause.legacy_getstate_confirmed = false;
+        ngx_pause.ai_evidence = ReflexAiEvidence::FreshZero;
+        ngx_pause.ai_seen_in_lifetime = true;
+        if (FrameGeneration_ResolveState(ngx_pause).presenting)
+            fail("FreshZero AI must suspend NGX-only legacy_presenting after prior positive AI");
+
+        FgFacts getstate_active = ngx_pause;
+        getstate_active.legacy_getstate_confirmed = true;
+        getstate_active.legacy_actual = 2;
+        if (!FrameGeneration_ResolveState(getstate_active).presenting)
+            fail("live GetState confirmation must not be suspended by FreshZero");
+
+        FgFacts ngx_no_ai = ngx_pause;
+        ngx_no_ai.ai_seen_in_lifetime = false;
+        if (!FrameGeneration_ResolveState(ngx_no_ai).presenting)
+            fail("NGX fallback must stay active for games that never report positive AI");
+
+        // Missing AI (Unavailable) without legacy_presenting resolves not presenting.
+        FgFacts ai_missing = ai_cfg4;
+        ai_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (FrameGeneration_ResolveState(ai_missing).presenting)
+            fail("missing AI without legacy_presenting must not present");
+    }
+
     // The route predicate, in its order.
     if (FrameGeneration_RouteRejection(true, true, 0, false, 0) != FgRouteRejection::Dmfg ||
         FrameGeneration_RouteRejection(false, true, 0, true, 1) != FgRouteRejection::Off ||

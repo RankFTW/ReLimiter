@@ -42,6 +42,8 @@ static double SmoothTransition(double current, double target) {
 int ComputeFGDivisorRaw(bool* out_smooth_motion) {
     const bool smooth_motion = IsNvSmoothMotionActive();
     if (out_smooth_motion) *out_smooth_motion = smooth_motion;
+    double reflex_ai_us = 0.0;
+    FrameGeneration_SyncAiEvidence(&reflex_ai_us);
     bool presenting = g_fg_presenting.load(std::memory_order_relaxed);
     int mult = g_fg_multiplier.load(std::memory_order_relaxed);
     int actual = g_fg_actual_multiplier.load(std::memory_order_relaxed);
@@ -62,7 +64,7 @@ int ComputeFGDivisorRaw(bool* out_smooth_motion) {
         presets.mfg_generation_factor,
         streamline_has_mode_data,
         mode,
-        GetCurrentReflexAiFrameTimeUs(),
+        reflex_ai_us,
         // The published effective state came from Streamline's in-band statement: its multiplier decides.
         Streamline_StatementAuthority(),
         actual);

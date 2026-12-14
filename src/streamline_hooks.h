@@ -44,6 +44,11 @@ void Streamline_RecordReflexSyncStatement(uint32_t stated, bool disable) noexcep
 bool Streamline_StatementAuthority() noexcept;
 FgRouteRejection Streamline_RouteRejection() noexcept;
 
+// Syncs live Reflex AI evidence into the single FG authority (non-blocking on
+// hot paths: steady-state frames pay no locks or writes). Returns the current
+// ReflexAiEvidence and optionally writes the positive AI frame time in us.
+ReflexAiEvidence FrameGeneration_SyncAiEvidence(double* out_ai_us = nullptr) noexcept;
+
 // Current-lifetime evidence for the FG-Off FPS cap (fg_state_policy.h).
 // Callers sample Streamline_CurrentLifetimeGeneration() BEFORE reading the
 // divisor and Smooth Motion flag so NotePresentingDivisor can commit
@@ -96,6 +101,10 @@ inline void FrameGeneration_OnPresent() {}
 inline void Streamline_RecordReflexSyncStatement(uint32_t, bool) noexcept {}
 inline bool Streamline_StatementAuthority() noexcept { return false; }
 inline FgRouteRejection Streamline_RouteRejection() noexcept { return FgRouteRejection::NotPresenting; }
+inline ReflexAiEvidence FrameGeneration_SyncAiEvidence(double* out_ai_us = nullptr) noexcept {
+    if (out_ai_us) *out_ai_us = 0.0;
+    return ReflexAiEvidence::Unavailable;
+}
 inline uint64_t Streamline_CurrentLifetimeGeneration() noexcept { return 0; }
 inline bool FrameGeneration_EverPresentingInLifetime() noexcept { return false; }
 inline void FrameGeneration_NotePresentingDivisor(uint64_t, int, bool) noexcept {}

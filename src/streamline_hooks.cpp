@@ -117,12 +117,42 @@ static void EndOptionsStateWrite(uint64_t write_sequence) noexcept {
         std::memory_order_release);
 }
 
+// Non-blocking acquire for hot-path callers (e.g. ComputeFGDivisorRaw) so they
+// never spin or deadlock if a writer or GetState reader is already active.
+static uint64_t TryBeginOptionsStateWrite() noexcept {
+    uint64_t sequence =
+        s_options_publication_sequence.load(std::memory_order_acquire);
+    if ((sequence & 1u) != 0) return 0;
+    if (s_options_state_readers.load(std::memory_order_acquire) != 0) return 0;
+    if (!s_options_publication_sequence.compare_exchange_strong(
+            sequence,
+            sequence + 1,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        return 0;
+    }
+    if (s_options_state_readers.load(std::memory_order_acquire) != 0) {
+        s_options_publication_sequence.store(
+            sequence + 2,
+            std::memory_order_release);
+        return 0;
+    }
+    return sequence + 1;
+}
+
 // ── Legacy FG evidence: Streamline's options (SetOptions) and the GetState / deferred-inference evidence. The resolver
 // falls back on it while no fresh in-band statement decides. Written by those paths only; never read by consumers,
 // which read the published globals. ──
 static std::atomic<int> s_configured_generated{0}; // SetOptions numFramesToGenerate
 static std::atomic<bool> s_legacy_presenting{false};
+static std::atomic<bool> s_legacy_getstate_confirmed{false};
 static std::atomic<int> s_legacy_actual{0};
+// Live Reflex AI state mirrored under BeginOptionsStateWrite so the single
+// authority publishes coherent presenting/multiplier/route state on transitions.
+static std::atomic<ReflexAiEvidence> s_ai_evidence_cached{ReflexAiEvidence::Unavailable};
+// Generation-tagged monotonic latch: equals s_streamline_lifetime_generation
+// once Positive Reflex AI was observed in this swapchain lifetime.
+static std::atomic<uint64_t> s_ai_seen_lifetime{0};
 
 // ── Streamline's in-band statement (Streamline_RecordReflexSyncStatement; fg_state_policy.h) ──
 static std::atomic<uint64_t> s_statement_word{0};         // FgStatement_Pack: value, run, lifetime
@@ -152,10 +182,14 @@ static FgFacts CurrentFacts() noexcept {
     facts.mode = static_cast<uint32_t>(std::clamp(g_fg_mode.load(std::memory_order_relaxed), 0, 3));
     facts.configured_generated = s_configured_generated.load(std::memory_order_relaxed);
     facts.legacy_presenting = s_legacy_presenting.load(std::memory_order_relaxed);
+    facts.legacy_getstate_confirmed = s_legacy_getstate_confirmed.load(std::memory_order_relaxed);
     facts.legacy_actual = s_legacy_actual.load(std::memory_order_relaxed);
     facts.statement_fresh = s_statement_fresh.load(std::memory_order_relaxed);
     facts.statement = s_statement_accepted.load(std::memory_order_relaxed);
     facts.dmfg = s_dmfg_cached.load(std::memory_order_relaxed);
+    facts.ai_evidence = s_ai_evidence_cached.load(std::memory_order_acquire);
+    facts.ai_seen_in_lifetime =
+        FgLifetimeLatch_IsSet(s_ai_seen_lifetime, s_streamline_lifetime_generation);
     return facts;
 }
 
@@ -192,11 +226,14 @@ static void PublishLocked(const char* why, bool notify = true) noexcept {
     if (previous_presenting == effective.presenting && previous_actual == effective.actual &&
         previous_generated == effective.generated && previous_authority == effective.statement_authority) return;
     LOG_INFO("FG state (%s): presenting %s, multiplier %d, generated %d, from %s (statement %u%s, mode %s%u, "
-             "configured %d, legacy presenting %d actual %d, dmfg %d); FG input route %s",
+             "configured %d, legacy presenting %d actual %d, ai %d seen %d, dmfg %d); FG input route %s",
         why, effective.presenting ? "yes" : "no", effective.actual, effective.generated,
-        effective.statement_authority ? "the in-band statement" : "the options and inference",
+        effective.statement_authority
+            ? "the in-band statement"
+            : (facts.ai_evidence == ReflexAiEvidence::Positive ? "Reflex AI" : "the options and inference"),
         facts.statement, facts.statement_fresh ? "" : " not fresh", facts.mode_known ? "" : "unknown ", facts.mode,
-        facts.configured_generated, facts.legacy_presenting ? 1 : 0, facts.legacy_actual, facts.dmfg ? 1 : 0,
+        facts.configured_generated, facts.legacy_presenting ? 1 : 0, facts.legacy_actual,
+        static_cast<int>(facts.ai_evidence), facts.ai_seen_in_lifetime ? 1 : 0, facts.dmfg ? 1 : 0,
         FgRouteRejection_Text(rejection));
     if (!notify) return;
     if (previous_generated != effective.generated) StreamlineHandoff_Invalidate("fg_multiplier_changed");
@@ -211,6 +248,37 @@ static void PublishIfChanged(const char* why) noexcept {
     const uint64_t write_sequence = BeginOptionsStateWrite();
     PublishLocked(why);
     EndOptionsStateWrite(write_sequence);
+}
+
+static ReflexAiEvidence SyncAiEvidenceImpl(bool blocking, double* out_ai_us) noexcept {
+    double ai_us = 0.0;
+    const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
+    const ReflexAiEvidence ai = GetCurrentReflexAiEvidence(&ai_us);
+    if (out_ai_us) *out_ai_us = (ai == ReflexAiEvidence::Positive) ? ai_us : 0.0;
+    if (!FgLifetime_IsActive(lifetime)) return ai;
+
+    const bool need_seen_latch =
+        ai == ReflexAiEvidence::Positive &&
+        s_ai_seen_lifetime.load(std::memory_order_acquire) != lifetime;
+    if (need_seen_latch) {
+        FgLifetimeLatch_Mark(&s_ai_seen_lifetime, s_streamline_lifetime_generation, lifetime);
+    }
+    if (s_ai_evidence_cached.load(std::memory_order_acquire) != ai || need_seen_latch) {
+        const uint64_t write_sequence =
+            blocking ? BeginOptionsStateWrite() : TryBeginOptionsStateWrite();
+        if (write_sequence != 0) {
+            if (s_streamline_lifetime_generation.load(std::memory_order_acquire) == lifetime) {
+                s_ai_evidence_cached.store(ai, std::memory_order_release);
+                PublishLocked("ai");
+            }
+            EndOptionsStateWrite(write_sequence);
+        }
+    }
+    return ai;
+}
+
+ReflexAiEvidence FrameGeneration_SyncAiEvidence(double* out_ai_us) noexcept {
+    return SyncAiEvidenceImpl(/*blocking=*/false, out_ai_us);
 }
 
 void Streamline_RecordReflexSyncStatement(uint32_t stated, bool disable) noexcept {
@@ -352,6 +420,7 @@ static void ApplyExplicitFGModeTransition(
     if (!mode_changed) return;
     CancelDeferredFGInference();
     ResetReflexAiEvidence();
+    s_ai_evidence_cached.store(ReflexAiEvidence::Unavailable, std::memory_order_release);
     if (mode != 0) return;
 
     // A current explicit Streamline Off report owns this mode lifetime. Stale
@@ -359,6 +428,7 @@ static void ApplyExplicitFGModeTransition(
     // a later On/Auto transition from rearming inference.
     g_fg_active.store(false, std::memory_order_relaxed);
     s_legacy_presenting.store(false, std::memory_order_relaxed);
+    s_legacy_getstate_confirmed.store(false, std::memory_order_relaxed);
     s_legacy_actual.store(0, std::memory_order_relaxed);
 }
 
@@ -458,6 +528,7 @@ __declspec(noinline) static sl_Result SetOptionsBody(
                             LOG_INFO("FG presenting: SetOptions says off but NGX FG active — keeping");
                         } else {
                             s_legacy_presenting.store(false, std::memory_order_relaxed);
+                            s_legacy_getstate_confirmed.store(false, std::memory_order_relaxed);
                             s_legacy_actual.store(0, std::memory_order_relaxed);
                             LOG_INFO("FG presenting (from SetOptions): yes -> no");
                         }
@@ -582,6 +653,7 @@ __declspec(noinline) static sl_Result GetStateBody(
                     s_legacy_actual.store(clamped_mult, std::memory_order_relaxed);
                 } else {
                 bool prev_presenting = s_legacy_presenting.exchange(presenting, std::memory_order_relaxed);
+                s_legacy_getstate_confirmed.store(presenting, std::memory_order_relaxed);
 
                 // Store actual runtime multiplier, clamped to [0, 6].
                 // This is the driver's real dynamic FG ratio — independent of render pacing.
@@ -748,6 +820,7 @@ __declspec(noinline) static sl_Result SetOptionsCompatBody(
                     CancelDeferredFGInference();
                     if (!NGXHooks_IsFGCreated()) {
                         s_legacy_presenting.store(false, std::memory_order_relaxed);
+                        s_legacy_getstate_confirmed.store(false, std::memory_order_relaxed);
                         s_legacy_actual.store(0, std::memory_order_relaxed);
                     }
                 }
@@ -811,7 +884,9 @@ void Streamline_ResetLifetime() {
     // The statement word carries the old lifetime and is ignored from here on.
     s_configured_generated.store(0, std::memory_order_relaxed);
     s_legacy_presenting.store(false, std::memory_order_relaxed);
+    s_legacy_getstate_confirmed.store(false, std::memory_order_relaxed);
     s_legacy_actual.store(0, std::memory_order_relaxed);
+    s_ai_evidence_cached.store(ReflexAiEvidence::Unavailable, std::memory_order_release);
     s_statement_accepted.store(0, std::memory_order_relaxed);
     s_statement_fresh.store(false, std::memory_order_relaxed);
     g_fg_active.store(false, std::memory_order_relaxed);
@@ -1003,6 +1078,7 @@ void FrameGeneration_OnPresent() {
     s_presents.fetch_add(1, std::memory_order_relaxed);
     s_dmfg_cached.store(IsDmfgActive(), std::memory_order_relaxed);
     UpdateStatement();
+    SyncAiEvidenceImpl(/*blocking=*/true, nullptr);
     CheckDeferredInference();
     PublishIfChanged("present");
 }
