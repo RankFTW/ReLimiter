@@ -2154,8 +2154,10 @@ static void ApplyHotkeys() {
     Hotkeys_PollFallback();
     if (!Hotkeys_HasPending()) return;
     Hotkeys_BeginDrain();
-    if (Hotkeys_Take(HotkeySlot::OsdToggle))
+    if (Hotkeys_Take(HotkeySlot::OsdToggle)) {
         g_config.osd_enabled = !g_config.osd_enabled;
+        RequestSaveConfig();  // many games exit without AddonUninit, which would save it
+    }
 
     // ── Preset cycling keybind polling ──
     const bool prev = Hotkeys_Take(HotkeySlot::PresetPrev);
