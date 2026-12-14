@@ -3018,6 +3018,44 @@ void TestStoppedEntryPointsDoNoIo() {
     ReleaseStart();CHECK(OwnerShutdown());
     CHECK(Value(local_path, "FrameLimiter", "target_fps") == "98");
 }
+
+// Invalid ui_theme values clamp cleanly to kUiThemeReShade (0) in ValidateConfig()
+// and do not survive a clean INI rewrite on load.
+void TestUiThemeValidationAndSave() {
+    g_config = {};
+    g_config.ui_theme = -1;
+    ValidateConfig();
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+
+    for (int theme = kUiThemeReShade; theme < kUiThemeCount; ++theme) {
+        g_config.ui_theme = theme;
+        ValidateConfig();
+        CHECK(g_config.ui_theme == theme);
+    }
+
+    g_config.ui_theme = kUiThemeCount;
+    ValidateConfig();
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+
+    g_config.ui_theme = 99;
+    ValidateConfig();
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+
+    Reset(false, false, {{"config_version", "8"}, {"ui_theme", "99"}});
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+    CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "0");
+    ReleaseStart();CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"}, {"ui_theme", "-5"}});
+    CHECK(g_config.ui_theme == kUiThemeReShade);
+    CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "0");
+    ReleaseStart();CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"}, {"ui_theme", "5"}});
+    CHECK(g_config.ui_theme == 5);
+    CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "5");
+    ReleaseStart();CHECK(OwnerShutdown());
+}
 } // namespace config_test
 
 int main() {
@@ -3065,6 +3103,7 @@ int main() {
     TestUiRequestsDoNoCallerIo();
     TestSyncSaveAndReloadDrainQueuedWritesFirst();
     TestStoppedEntryPointsDoNoIo();
+    TestUiThemeValidationAndSave();
     TestImmutableCoalescingAndDestinations();
     TestBlockedIOTimeoutAndInFlightReplacement();
     TestFailedOnlyRetry(true, false);

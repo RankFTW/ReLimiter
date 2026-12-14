@@ -187,6 +187,8 @@ void ValidateConfig() {
     g_config.osd_opacity          = Clamp(g_config.osd_opacity, 0.0f, 1.0f);
     g_config.osd_scale            = Clamp(g_config.osd_scale, 0.5f, 2.0f);
     g_config.osd_text_brightness  = Clamp(g_config.osd_text_brightness, 0.0f, 1.0f);
+    if (g_config.ui_theme < kUiThemeReShade || g_config.ui_theme >= kUiThemeCount)
+        g_config.ui_theme = kUiThemeReShade;
 
     g_config.oled_care_idle_minutes = Clamp(g_config.oled_care_idle_minutes, 0, 120);
 
@@ -406,7 +408,7 @@ void LoadConfig(HMODULE hModule) {
     g_config.osd_show_pacing_quality = ReadINIBool(S, "osd_show_pacing_quality", false, P);
     g_config.osd_scale               = static_cast<float>(ReadINIDouble(S, "osd_scale", 1.0, P));
     g_config.osd_drop_shadow         = ReadINIBool(S, "osd_drop_shadow", true, P);
-    g_config.ui_theme                = ReadINIInt(S, "ui_theme", 0, P);  // ui_theme.h clamps it where it is used
+    g_config.ui_theme                = ReadINIInt(S, "ui_theme", kUiThemeReShade, P);  // clamped in ValidateConfig()
     g_config.osd_text_brightness     = static_cast<float>(ReadINIDouble(S, "osd_text_brightness", 1.0, P));
     g_config.window_mode             = ReadINIString(S, "window_mode", "default", P);
     g_config.fake_fullscreen         = ReadINIBool(S, "fake_fullscreen", false, P);
