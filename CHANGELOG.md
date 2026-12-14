@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.1.15
+
+### Frame generation
+
+- **Fixed the FG-Off Cap not applying or releasing correctly.** ReLimiter now tells apart frame generation being off, for example in a menu or while paused, and its state simply not being known yet. The cap applies when frame generation stops and lifts when it resumes, including with Dynamic MFG and in games that only report frame generation through Reflex.
+- **More reliable frame generation detection.** ReLimiter now recognizes renamed and driver-updated DLSS Frame Generation files, ignores failed attempts to start frame generation, and no longer carries old frame generation state over after the game recreates its display output.
+
+### Settings and OSD
+
+- **Optional Ultra+ themes for the settings panel.** Pick Violet, Magenta, Ocean, Ember or Emerald with the coloured squares at the top right. ReShade's own style stays the default, and only ReLimiter's panel changes. (by Capt-Hunter)
+- **Fixed the OSD coming back after you hid it with the hotkey.** The on/off state is now saved as soon as you press the key.
+
 ## 4.1.14
 
 ### Presentation and windowing
