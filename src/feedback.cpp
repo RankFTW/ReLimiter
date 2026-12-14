@@ -110,6 +110,13 @@ static std::atomic<uint64_t> s_reflex_ai_sample_reset_gen{ 0 };
 static std::atomic<uint64_t> s_reflex_ai_sample_frame_id{ 0 };
 static std::atomic<uint32_t> s_reflex_ai_sample_producer_epoch{ 0 };
 static std::atomic<double>   s_reflex_ai_sample_us{ 0.0 };
+// Positive-AI-seen history bound to the exact (reset_gen, producer_epoch, frame_id)
+// inside the same seqlock: preserved across subsequent FreshZero and expired
+// reports of the same producer/reset generation, and cleared on any reset or
+// producer epoch change.
+static std::atomic<uint64_t> s_reflex_ai_positive_seen_reset_gen{ 0 };
+static std::atomic<uint32_t> s_reflex_ai_positive_seen_producer_epoch{ 0 };
+static std::atomic<uint64_t> s_reflex_ai_positive_seen_frame_id{ 0 };
 
 // Single-writer (under s_reflex_poll_active) seqlock commit of authoritative
 // Reflex AI evidence tagged with the reset generation captured before admission.
@@ -129,6 +136,16 @@ static void StoreReflexAiSample(
     s_reflex_ai_sample_producer_epoch.store(sample_producer_epoch, std::memory_order_relaxed);
     s_reflex_ai_sample_frame_id.store(frame_id, std::memory_order_relaxed);
     s_reflex_ai_sample_us.store(ai_us, std::memory_order_relaxed);
+    if (captured_reset_gen == 0) {
+        s_reflex_ai_positive_seen_reset_gen.store(0, std::memory_order_relaxed);
+        s_reflex_ai_positive_seen_producer_epoch.store(0, std::memory_order_relaxed);
+        s_reflex_ai_positive_seen_frame_id.store(0, std::memory_order_relaxed);
+    } else if (std::isfinite(ai_us) && ai_us > 0.0 &&
+               sample_producer_epoch != 0 && frame_id != 0) {
+        s_reflex_ai_positive_seen_reset_gen.store(captured_reset_gen, std::memory_order_relaxed);
+        s_reflex_ai_positive_seen_producer_epoch.store(sample_producer_epoch, std::memory_order_relaxed);
+        s_reflex_ai_positive_seen_frame_id.store(frame_id, std::memory_order_relaxed);
+    }
     s_reflex_ai_sample_seq.store(seq + 2, std::memory_order_release);
 }
 
@@ -1453,9 +1470,13 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
     uint64_t ai_frame_id = 0;
     uint32_t ai_producer_epoch = 0;
     double ai_us = 0.0;
+    uint64_t pos_seen_gen = 0;
+    uint32_t pos_seen_epoch = 0;
+    uint64_t pos_seen_frame_id = 0;
     uint64_t release_frame_id = 0;
     uint32_t release_producer_epoch = 0;
     int64_t release_qpc = 0;
+    uint32_t current_producer_epoch = 0;
 
     bool snapshot_ok = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -1473,6 +1494,9 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
         ai_frame_id = s_reflex_ai_sample_frame_id.load(std::memory_order_relaxed);
         ai_producer_epoch = s_reflex_ai_sample_producer_epoch.load(std::memory_order_relaxed);
         ai_us = s_reflex_ai_sample_us.load(std::memory_order_relaxed);
+        pos_seen_gen = s_reflex_ai_positive_seen_reset_gen.load(std::memory_order_relaxed);
+        pos_seen_epoch = s_reflex_ai_positive_seen_producer_epoch.load(std::memory_order_relaxed);
+        pos_seen_frame_id = s_reflex_ai_positive_seen_frame_id.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (seq_before != s_reflex_ai_sample_seq.load(std::memory_order_relaxed)) {
             YieldProcessor();
@@ -1482,22 +1506,37 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
         release_frame_id = s_latest_reflex_release_frame_id.load(std::memory_order_acquire);
         release_producer_epoch = s_latest_reflex_release_producer_epoch.load(std::memory_order_relaxed);
         release_qpc = s_latest_reflex_release_qpc.load(std::memory_order_relaxed);
-        if (reset_gen != s_reflex_ai_reset_gen.load(std::memory_order_acquire)) {
+        current_producer_epoch =
+            FrameTimeline_CurrentProducerEpoch(
+                FrameIdentityDomain::NvApiFrame);
+        if (IsFeedbackHardResetPending() ||
+            reset_gen != s_reflex_ai_reset_gen.load(std::memory_order_acquire)) {
             return result;
         }
         snapshot_ok = true;
         break;
     }
-    if (!snapshot_ok || sample_reset_gen != reset_gen) {
+    if (!snapshot_ok) return result;
+    result.reset_generation = reset_gen;
+
+    const bool pos_seen_above_floor =
+        floor_epoch == 0 ||
+        floor_epoch != pos_seen_epoch ||
+        pos_seen_frame_id > floor_frame_id;
+    result.positive_seen =
+        current_producer_epoch != 0 &&
+        pos_seen_frame_id != 0 &&
+        pos_seen_gen == reset_gen &&
+        pos_seen_epoch == current_producer_epoch &&
+        pos_seen_above_floor;
+
+    if (sample_reset_gen != reset_gen) {
         return result;
     }
     if (floor_epoch != 0 && floor_epoch == ai_producer_epoch &&
         ai_frame_id <= floor_frame_id) {
         return result;
     }
-    const uint32_t current_producer_epoch =
-        FrameTimeline_CurrentProducerEpoch(
-            FrameIdentityDomain::NvApiFrame);
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     if (ai_frame_id == 0 || release_frame_id < ai_frame_id ||
@@ -1513,6 +1552,7 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
     if (std::isfinite(ai_us) && ai_us > 0.0) {
         result.evidence = ReflexAiEvidence::Positive;
         result.frame_time_us = ai_us;
+        result.positive_seen = true;
         return result;
     }
     result.evidence = ReflexAiEvidence::FreshZero;

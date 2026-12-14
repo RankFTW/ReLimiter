@@ -9,6 +9,7 @@
 #include "reflex_clock_map.h"
 #include "test_fg_lifecycle.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -219,17 +220,17 @@ void TestAiOnlyFgOffRecoveryAndLostEvidence(bool vrr) {
         const uint64_t polls_before = fg_lifecycle_test::Feedback_PollCount();
         uint64_t fg_lifetime = Streamline_CurrentLifetimeGeneration();
         bool fg_sm = false;
-        int fg_div = ComputeFGDivisorRaw(&fg_sm);
+        FgOffCapState state = FgOffCapState::Unknown;
+        int fg_div = ComputeFGDivisorRaw(&fg_sm, &state);
         const bool fg_loaded = IsFGDllLoaded();
         const bool ever = FrameGeneration_EverPresentingInLifetime();
         const bool pre_poll = FrameGeneration_ShouldPrePollReflex(fg_loaded, ever, fg_div, vrr);
         if (pre_poll) {
             PollReflexLatencyReport(16666.7);
             fg_lifetime = Streamline_CurrentLifetimeGeneration();
-            fg_div = ComputeFGDivisorRaw(&fg_sm);
+            fg_div = ComputeFGDivisorRaw(&fg_sm, &state);
         }
         FrameGeneration_NotePresentingDivisor(fg_lifetime, fg_div, fg_sm);
-        const FgOffCapState state = FrameGeneration_GetOffCapState(fg_div);
         const bool capped = FrameGeneration_ShouldApplyOffCap(fg_off_cap, state);
         const uint64_t fid = next_fid++;
         if (!vrr && !capped && !pre_poll) {
@@ -1615,6 +1616,273 @@ void TestLateStage1ProducerResetReconcilesRouteAndCache() {
 #endif
 }
 
+// 24. Same-producer Positive-to-FreshZero during PublishLocked pause: in compat
+//     mode with NGX legacy_presenting, if the same producer's first positive AI
+//     sample is followed by a completed zero while Present is paused inside
+//     PublishLocked (stage 1), feedback's reset-generation-scoped positive_seen
+//     MUST survive into PublishLocked so subsequent completed zeros enter 1x Off
+//     and 258 missing reports stay 1x Unknown (never stuck at 4x Presenting).
+void TestSameProducerPositiveThenZeroPreservesAiHistory() {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    const auto poll_only = [](uint64_t id, uint32_t ai_us) {
+        PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                PacingSourceMarker::SimulationStart, 0.0);
+        FakeFeedbackReport rep{id, 8000, ai_us};
+        fg_lifecycle_test::Feedback_SetRing(&rep, 1);
+        PollReflexLatencyReport(16666.7);
+    };
+    for (const bool concurrent : {false, true}) {
+        ResetAllTestState();
+        g_config.streamline_compat = true;
+        fg_lifecycle_test::g_fake_discovery_dlssg = true;
+        FakeViewport vp{};
+        FakeOptions opts{};
+        opts.mode = 1;
+        opts.num_frames = 3; // configured 4x
+        CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+        ApplyFeedbackResetRequests();
+
+        int dummy_handle = 42;
+        void* out = nullptr;
+        fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+        CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u);
+        s_fg_inference_start_qpc.fetch_sub(4 * GetQPCFrequency(), std::memory_order_relaxed);
+        FrameGeneration_OnPresent();
+        CHECK(s_legacy_presenting.load(std::memory_order_acquire));
+        CHECK(!CurrentFacts().ai_seen_in_lifetime);
+        CHECK(ComputeFGDivisorRaw() == 4);
+
+        poll_only(1, 3000);
+        const ReflexAiSample pos_sample = GetCurrentReflexAiSample();
+        CHECK(pos_sample.evidence == ReflexAiEvidence::Positive && pos_sample.positive_seen);
+
+        s_barrier_target_stage.store(1, std::memory_order_release);
+        s_barrier_state.store(0, std::memory_order_release);
+        g_test_publish_locked_pause_hook = &DeterministicPublishPauseHook;
+        std::thread presenter([&] {
+            s_barrier_thread_enabled = true;
+            FrameGeneration_OnPresent();
+            s_barrier_thread_enabled = false;
+        });
+        while (s_barrier_state.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
+        CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Positive);
+        if (!concurrent) {
+            s_barrier_state.store(2, std::memory_order_release);
+            presenter.join();
+        }
+
+        FgOffCapState cap = FgOffCapState::Unknown;
+        bool sm = false;
+        const uint64_t lt = Streamline_CurrentLifetimeGeneration();
+        int d = ComputeFGDivisorRaw(&sm, &cap);
+        FrameGeneration_NotePresentingDivisor(lt, d, sm);
+        CHECK(d == 4 && cap == FgOffCapState::Presenting);
+
+        // Same producer commits completed zero AI before (concurrent) or after Present finishes.
+        poll_only(2, 0);
+        const ReflexAiSample zero_sample = GetCurrentReflexAiSample();
+        CHECK(zero_sample.evidence == ReflexAiEvidence::FreshZero && zero_sample.positive_seen);
+        if (concurrent) {
+            s_barrier_state.store(2, std::memory_order_release);
+            presenter.join();
+        }
+        g_test_publish_locked_pause_hook = nullptr;
+
+        for (uint64_t id = 3; id <= 8; ++id) {
+            poll_only(id, 0);
+            FrameGeneration_OnPresent();
+            d = ComputeFGDivisorRaw(nullptr, &cap);
+            CHECK(CurrentFacts().ai_seen_in_lifetime);
+            CHECK(d == 1);
+            CHECK(cap == FgOffCapState::Off);
+            CHECK(FrameGeneration_ShouldApplyOffCap(60, cap));
+            CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
+        }
+
+        // Expire over 258 empty releases: positive_seen persists in the same reset_gen
+        // so NGX legacy_presenting stays suspended and state is 1x Unknown.
+        fg_lifecycle_test::Feedback_ClearRing();
+        for (uint64_t id = 9; id <= 266; ++id) {
+            PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                    PacingSourceMarker::SimulationStart, 0.0);
+            PollReflexLatencyReport(16666.7);
+            FrameGeneration_OnPresent();
+        }
+        const ReflexAiSample expired = GetCurrentReflexAiSample();
+        CHECK(expired.evidence == ReflexAiEvidence::Unavailable && expired.positive_seen);
+        d = ComputeFGDivisorRaw(nullptr, &cap);
+        CHECK(CurrentFacts().ai_seen_in_lifetime);
+        CHECK(d == 1);
+        CHECK(cap == FgOffCapState::Unknown);
+        CHECK(!FrameGeneration_ShouldApplyOffCap(60, cap));
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
+    }
+#endif
+}
+
+// 25. Producer reset during PublishLocked reconciliation: producer epoch advance
+//     plus hard reset both at stage 1 (before the post-cache sample read) and at
+//     stage 2 (after the post-cache sample read returned Positive, before
+//     reconciliation verify) MUST NOT latch ever_presenting or ai_seen_in_lifetime,
+//     so the new producer's completed zeros stay 1x Unknown with apply60=false.
+void TestPostVerifyProducerResetDoesNotLatchHistory() {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    const auto poll_only = [](uint64_t id, uint32_t ai_us) {
+        PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                PacingSourceMarker::SimulationStart, 0.0);
+        FakeFeedbackReport rep{id, 8000, ai_us};
+        fg_lifecycle_test::Feedback_SetRing(&rep, 1);
+        PollReflexLatencyReport(16666.7);
+    };
+    for (const int pause_stage : {1, 2}) {
+        ResetAllTestState();
+        g_config.streamline_compat = true;
+        fg_lifecycle_test::g_fake_discovery_dlssg = true;
+        FakeViewport vp{};
+        FakeOptions opts{};
+        opts.mode = 1;
+        opts.num_frames = 3;
+        CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+        ApplyFeedbackResetRequests();
+
+        poll_only(1, 3000);
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+
+        s_barrier_target_stage.store(pause_stage, std::memory_order_release);
+        s_barrier_state.store(0, std::memory_order_release);
+        g_test_publish_locked_pause_hook = &DeterministicPublishPauseHook;
+
+        int d = 0;
+        FgOffCapState cap = FgOffCapState::Off;
+        std::thread marker([&] {
+            s_barrier_thread_enabled = true;
+            d = ComputeFGDivisorRaw(nullptr, &cap);
+            s_barrier_thread_enabled = false;
+        });
+        while (s_barrier_state.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
+        CHECK((s_options_publication_sequence.load(std::memory_order_acquire) & 1u) != 0);
+        CHECK(!FrameGeneration_EverPresentingInLifetime());
+        CHECK(!CurrentFacts().ai_seen_in_lifetime);
+        CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+
+        ++fg_lifecycle_test::g_fake_nvapi_epoch;
+        ResetFeedbackProducerLifecycle();
+        const ReflexAiSample reset_sample = GetCurrentReflexAiSample();
+        CHECK(reset_sample.evidence == ReflexAiEvidence::Unavailable && !reset_sample.positive_seen);
+
+        s_barrier_state.store(2, std::memory_order_release);
+        marker.join();
+        g_test_publish_locked_pause_hook = nullptr;
+
+        CHECK(d == 1);
+        CHECK(cap == FgOffCapState::Unknown);
+        CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Unavailable);
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
+        CHECK(!FrameGeneration_EverPresentingInLifetime());
+        CHECK(!CurrentFacts().ai_seen_in_lifetime);
+
+        ApplyFeedbackResetRequests();
+        for (uint64_t id = 2; id <= 6; ++id) {
+            poll_only(id, 0);
+            FgOffCapState new_cap = FgOffCapState::Off;
+            const int new_div = ComputeFGDivisorRaw(nullptr, &new_cap);
+            CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+            CHECK(!GetCurrentReflexAiSample().positive_seen);
+            CHECK(new_div == 1);
+            CHECK(new_cap == FgOffCapState::Unknown);
+            CHECK(!FrameGeneration_ShouldApplyOffCap(60, new_cap));
+        }
+    }
+#endif
+}
+
+// 26. Packed-only fact refresh under writer contention: when effective output is
+//     unchanged and only packed input facts differ (e.g. GetState 1x arrived
+//     under active positive AI), FrameGeneration_OnPresent() must stay
+//     non-blocking while another writer holds the options publication sequence,
+//     completing BEFORE the writer exits.
+void TestPackedOnlyFactUpdateDoesNotBlockPresent() {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    for (const bool hidden : {false, true}) {
+        ResetAllTestState();
+        g_config.streamline_compat = false;
+        fg_lifecycle_test::g_fake_discovery_dlssg = true;
+        s_orig_GetState.store(&FakeGetStateSuccess, std::memory_order_release);
+
+        FakeViewport vp{};
+        FakeOptions opts{};
+        opts.mode = 1;
+        opts.num_frames = 3;
+        CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+        ApplyFeedbackResetRequests();
+        PublishAndPollFrame(1, 8000, 3000);
+        CHECK(ComputeFGDivisorRaw() == 4);
+        FrameGeneration_OnPresent();
+
+        if (hidden) {
+            FakeGetStatePayload st{};
+            st.presented = 1;
+            CHECK(Detour_GetState(&vp, &st, nullptr) == sl_eOk);
+        }
+
+        s_barrier_target_stage.store(1, std::memory_order_release);
+        s_barrier_state.store(0, std::memory_order_release);
+        g_test_publish_locked_pause_hook = &DeterministicPublishPauseHook;
+        std::thread repeat([&] {
+            s_barrier_thread_enabled = true;
+            CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+            s_barrier_thread_enabled = false;
+        });
+        while (s_barrier_state.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
+
+        const FgFacts f = CurrentFacts();
+        const FgEffective eff = FrameGeneration_ResolveState(f);
+        CHECK(PublishedOutputEquals(
+            eff,
+            FrameGeneration_RouteRejection(f.dmfg, f.mode_known, f.mode, eff.presenting, eff.generated)));
+        const bool pack_differs = !PublishedPackedEquals(f, Streamline_CurrentLifetimeGeneration());
+        CHECK(pack_differs == hidden);
+
+        std::atomic<bool> present_done{false};
+        std::thread present([&] {
+            FrameGeneration_OnPresent();
+            present_done.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!present_done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        const bool finished_before_writer = present_done.load(std::memory_order_acquire);
+
+        s_barrier_state.store(2, std::memory_order_release);
+        repeat.join();
+        present.join();
+        g_test_publish_locked_pause_hook = nullptr;
+
+        CHECK(finished_before_writer);
+        if (hidden) {
+            FgFacts committed{};
+            CHECK(FgCommittedFacts_Unpack(
+                s_committed_facts_word.load(std::memory_order_acquire),
+                Streamline_CurrentLifetimeGeneration(), &committed));
+            CHECK(committed.legacy_actual == 1);
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1643,6 +1911,9 @@ int main() {
     TestGetState1xBeforeAiExpiryCommitsPackedFacts();
     TestNew2xStatementNeverTriggersFgOffCap();
     TestLateStage1ProducerResetReconcilesRouteAndCache();
+    TestSameProducerPositiveThenZeroPreservesAiHistory();
+    TestPostVerifyProducerResetDoesNotLatchHistory();
+    TestPackedOnlyFactUpdateDoesNotBlockPresent();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

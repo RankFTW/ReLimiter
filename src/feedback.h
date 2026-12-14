@@ -29,7 +29,9 @@ bool PollReflexLatencyReport(double effective_interval_us);
 // (generation, floor, producer epoch, and bounded report-association horizon).
 struct ReflexAiSample {
     ReflexAiEvidence evidence = ReflexAiEvidence::Unavailable;
-    double frame_time_us = 0.0; // > 0.0 iff evidence == ReflexAiEvidence::Positive, else 0.0
+    double frame_time_us = 0.0;        // > 0.0 iff evidence == ReflexAiEvidence::Positive, else 0.0
+    bool positive_seen = false;        // true if any valid Positive AI sample was committed in this reset_generation
+    uint64_t reset_generation = 0;     // current active even feedback reset generation (0 when unavailable / reset pending)
 };
 
 ReflexAiSample GetCurrentReflexAiSample() noexcept;
