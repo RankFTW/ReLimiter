@@ -52,6 +52,9 @@ struct Config {
     bool  osd_drop_shadow = true;
     float osd_text_brightness = 1.0f;      // 0.0 – 1.0
 
+    // Settings tab theme (ui_theme.h): 0 = ReShade (default), 1 and up = an Ultra+ colour pair
+    int ui_theme = 0;
+
     // Window mode
     std::string window_mode = "default";    // default | borderless | fullscreen
 
