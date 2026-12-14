@@ -30,7 +30,7 @@ bool PollReflexLatencyReport(double effective_interval_us);
 struct ReflexAiSample {
     ReflexAiEvidence evidence = ReflexAiEvidence::Unavailable;
     double frame_time_us = 0.0;        // > 0.0 iff evidence == ReflexAiEvidence::Positive, else 0.0
-    bool positive_seen = false;        // true if any valid Positive AI sample was committed in this reset_generation
+    bool positive_seen = false;        // this NvAPI producer reported positive AI in this swapchain lifetime
     uint64_t reset_generation = 0;     // current active even feedback reset generation (0 when unavailable / reset pending)
 };
 
@@ -38,7 +38,8 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept;
 // Thin wrappers over GetCurrentReflexAiSample().
 ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us = nullptr) noexcept;
 double GetCurrentReflexAiFrameTimeUs() noexcept;
-void ResetReflexAiEvidence() noexcept;
+enum class ReflexAiReset { ModeChange, Lifetime };
+void ResetReflexAiEvidence(ReflexAiReset scope = ReflexAiReset::Lifetime) noexcept;
 
 struct ReflexFrameTimeSample {
 	uint64_t sequence = 0;

@@ -232,7 +232,7 @@ static bool run_fg_authority_tests() {
             fail("confirmed non-presenting GetState 1x must be preserved after AI expiry");
 
         // Single-word FgCommittedFacts_Pack / FgCommittedFacts_Unpack boundary round-trip.
-        const uint64_t high_even_life = (uint64_t{1} << 39) - 2ull;
+        const uint64_t high_even_life = (uint64_t{1} << 40) - 2ull;
         FgFacts max_facts;
         max_facts.mode_known = true;
         max_facts.mode = 3;
@@ -243,14 +243,17 @@ static bool run_fg_authority_tests() {
         max_facts.statement_fresh = true;
         max_facts.statement = 15;
         max_facts.dmfg = true;
-        max_facts.ai_seen_in_lifetime = true;
         const uint64_t packed = FgCommittedFacts_Pack(max_facts, high_even_life);
+        max_facts.ai_evidence = ReflexAiEvidence::Positive;
+        max_facts.ai_seen_in_lifetime = true;
+        if (FgCommittedFacts_Pack(max_facts, high_even_life) != packed)
+            fail("committed facts must exclude live Reflex AI and producer history");
         FgFacts unpacked{};
         if (!FgCommittedFacts_Unpack(packed, high_even_life, &unpacked) ||
             !unpacked.mode_known || unpacked.mode != 3 || unpacked.configured_generated != 5 ||
             !unpacked.legacy_presenting || !unpacked.legacy_getstate_confirmed ||
             unpacked.legacy_actual != 6 || !unpacked.statement_fresh || unpacked.statement != 15 ||
-            !unpacked.dmfg || !unpacked.ai_seen_in_lifetime ||
+            !unpacked.dmfg || unpacked.ai_seen_in_lifetime ||
             unpacked.ai_evidence != ReflexAiEvidence::Unavailable)
             fail("FgCommittedFacts_Pack/Unpack boundary round-trip");
         // Mismatched, zero, or odd lifetimes must fail unpack and yield empty facts.

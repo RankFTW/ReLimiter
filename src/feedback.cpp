@@ -102,21 +102,31 @@ static std::atomic<int64_t> s_latest_reflex_release_qpc{ 0 };
 //   readers reject against the current reset generation and frame-ID floor.
 static SRWLOCK s_reflex_ai_reset_lock = SRWLOCK_INIT;
 static std::atomic<uint64_t> s_reflex_ai_reset_gen{ 2 };
+// A mode change retires frames, but only a swapchain or producer reset
+// retires proof that this producer can report positive AI.
+static std::atomic<uint64_t> s_reflex_ai_history_start_gen{ 2 };
 static std::atomic<uint64_t> s_reflex_ai_floor_frame_id{ 0 };
 static std::atomic<uint32_t> s_reflex_ai_floor_producer_epoch{ 0 };
+
+// Called under s_reflex_ai_reset_lock. Publish the new history boundary
+// inside the odd generation so delayed sample stores cannot restore old proof.
+static uint64_t BeginReflexAiReset(ReflexAiReset scope) noexcept {
+    const uint64_t previous = s_reflex_ai_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+    if (scope == ReflexAiReset::Lifetime) {
+        s_reflex_ai_history_start_gen.store(previous + 2, std::memory_order_release);
+    }
+    return previous;
+}
 
 static std::atomic<uint64_t> s_reflex_ai_sample_seq{ 0 };
 static std::atomic<uint64_t> s_reflex_ai_sample_reset_gen{ 0 };
 static std::atomic<uint64_t> s_reflex_ai_sample_frame_id{ 0 };
 static std::atomic<uint32_t> s_reflex_ai_sample_producer_epoch{ 0 };
 static std::atomic<double>   s_reflex_ai_sample_us{ 0.0 };
-// Positive-AI-seen history bound to the exact (reset_gen, producer_epoch, frame_id)
-// inside the same seqlock: preserved across subsequent FreshZero and expired
-// reports of the same producer/reset generation, and cleared on any reset or
-// producer epoch change.
+// TryPublishReflexAiReport admits only matched frames above the frame floor.
+// Keep the last admitted positive's generation and producer in the same seqlock.
 static std::atomic<uint64_t> s_reflex_ai_positive_seen_reset_gen{ 0 };
 static std::atomic<uint32_t> s_reflex_ai_positive_seen_producer_epoch{ 0 };
-static std::atomic<uint64_t> s_reflex_ai_positive_seen_frame_id{ 0 };
 
 // Single-writer (under s_reflex_poll_active) seqlock commit of authoritative
 // Reflex AI evidence tagged with the reset generation captured before admission.
@@ -139,12 +149,10 @@ static void StoreReflexAiSample(
     if (captured_reset_gen == 0) {
         s_reflex_ai_positive_seen_reset_gen.store(0, std::memory_order_relaxed);
         s_reflex_ai_positive_seen_producer_epoch.store(0, std::memory_order_relaxed);
-        s_reflex_ai_positive_seen_frame_id.store(0, std::memory_order_relaxed);
     } else if (std::isfinite(ai_us) && ai_us > 0.0 &&
                sample_producer_epoch != 0 && frame_id != 0) {
         s_reflex_ai_positive_seen_reset_gen.store(captured_reset_gen, std::memory_order_relaxed);
         s_reflex_ai_positive_seen_producer_epoch.store(sample_producer_epoch, std::memory_order_relaxed);
-        s_reflex_ai_positive_seen_frame_id.store(frame_id, std::memory_order_relaxed);
     }
     s_reflex_ai_sample_seq.store(seq + 2, std::memory_order_release);
 }
@@ -507,7 +515,7 @@ void ApplyFeedbackResetRequests() noexcept
             std::memory_order_relaxed);
         s_latest_reflex_release_qpc.store(0, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&s_reflex_ai_reset_lock);
-        s_reflex_ai_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+        BeginReflexAiReset(ReflexAiReset::Lifetime);
         s_reflex_ai_floor_frame_id.store(0, std::memory_order_release);
         s_reflex_ai_floor_producer_epoch.store(0, std::memory_order_release);
         g_reflex_ai_frame_time_us.store(0.0, std::memory_order_relaxed);
@@ -1402,7 +1410,7 @@ void ResetFeedbackProducerLifecycle() noexcept {
     // scheduler applies the reset.
     s_latest_reflex_release_frame_id.store(0, std::memory_order_release);
     AcquireSRWLockExclusive(&s_reflex_ai_reset_lock);
-    s_reflex_ai_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+    BeginReflexAiReset(ReflexAiReset::Lifetime);
     s_reflex_ai_floor_frame_id.store(0, std::memory_order_release);
     s_reflex_ai_floor_producer_epoch.store(0, std::memory_order_release);
     g_reflex_ai_frame_time_us.store(0.0, std::memory_order_relaxed);
@@ -1410,10 +1418,9 @@ void ResetFeedbackProducerLifecycle() noexcept {
     ReleaseSRWLockExclusive(&s_reflex_ai_reset_lock);
 }
 
-void ResetReflexAiEvidence() noexcept {
+void ResetReflexAiEvidence(ReflexAiReset scope) noexcept {
     AcquireSRWLockExclusive(&s_reflex_ai_reset_lock);
-    const uint64_t prev_reset_gen =
-        s_reflex_ai_reset_gen.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t prev_reset_gen = BeginReflexAiReset(scope);
     const uint32_t current_epoch =
         FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain::NvApiFrame);
     if (current_epoch != 0) {
@@ -1472,7 +1479,7 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
     double ai_us = 0.0;
     uint64_t pos_seen_gen = 0;
     uint32_t pos_seen_epoch = 0;
-    uint64_t pos_seen_frame_id = 0;
+    uint64_t history_start_gen = 0;
     uint64_t release_frame_id = 0;
     uint32_t release_producer_epoch = 0;
     int64_t release_qpc = 0;
@@ -1482,6 +1489,7 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
     for (int attempt = 0; attempt < 3; ++attempt) {
         reset_gen = s_reflex_ai_reset_gen.load(std::memory_order_acquire);
         if (!FgLifetime_IsActive(reset_gen)) return result;
+        history_start_gen = s_reflex_ai_history_start_gen.load(std::memory_order_acquire);
         floor_epoch = s_reflex_ai_floor_producer_epoch.load(std::memory_order_acquire);
         floor_frame_id = s_reflex_ai_floor_frame_id.load(std::memory_order_acquire);
 
@@ -1496,7 +1504,6 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
         ai_us = s_reflex_ai_sample_us.load(std::memory_order_relaxed);
         pos_seen_gen = s_reflex_ai_positive_seen_reset_gen.load(std::memory_order_relaxed);
         pos_seen_epoch = s_reflex_ai_positive_seen_producer_epoch.load(std::memory_order_relaxed);
-        pos_seen_frame_id = s_reflex_ai_positive_seen_frame_id.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (seq_before != s_reflex_ai_sample_seq.load(std::memory_order_relaxed)) {
             YieldProcessor();
@@ -1519,16 +1526,10 @@ ReflexAiSample GetCurrentReflexAiSample() noexcept {
     if (!snapshot_ok) return result;
     result.reset_generation = reset_gen;
 
-    const bool pos_seen_above_floor =
-        floor_epoch == 0 ||
-        floor_epoch != pos_seen_epoch ||
-        pos_seen_frame_id > floor_frame_id;
     result.positive_seen =
         current_producer_epoch != 0 &&
-        pos_seen_frame_id != 0 &&
-        pos_seen_gen == reset_gen &&
         pos_seen_epoch == current_producer_epoch &&
-        pos_seen_above_floor;
+        pos_seen_gen >= history_start_gen && pos_seen_gen <= reset_gen;
 
     if (sample_reset_gen != reset_gen) {
         return result;

@@ -163,6 +163,18 @@ void ResetAllTestState() {
     fg_lifecycle_test::Feedback_DrainAdaptationSamples();
 }
 
+void CheckDivisorAndCap(int expected_divisor, FgOffCapState expected_cap) {
+    FgOffCapState cap{};
+    const int divisor = ComputeFGDivisorRaw(nullptr, &cap);
+    if (divisor != expected_divisor || cap != expected_cap) {
+        std::fprintf(stderr, "Expected %dx %s, got %dx %s (compat=%d, inferred=%d)\n",
+                     expected_divisor, FgOffCapState_Text(expected_cap), divisor, FgOffCapState_Text(cap),
+                     g_config.streamline_compat ? 1 : 0, s_legacy_presenting.load() ? 1 : 0);
+        std::abort();
+    }
+    CHECK(FrameGeneration_ShouldApplyOffCap(60, cap) == (expected_cap == FgOffCapState::Off));
+}
+
 // 1. NGX CreateFeature(11) failure/null/SEH rejection and multi-threaded teardown race.
 void TestNgxCreationAndTeardownRace() {
     ResetAllTestState();
@@ -316,9 +328,7 @@ void TestDmfgColdPassthroughAiBootstrap() {
     FakeFeedbackReport dmfg_zero{2, 8000, 0};
     fg_lifecycle_test::Feedback_SetRing(&dmfg_zero, 1);
     PollReflexLatencyReport(16666.7);
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
-    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 }
 
 // 3. Full swapchain teardown on SAME NvAPI device rejects delayed old AI reports,
@@ -350,6 +360,7 @@ void TestTeardownIsolationAndSmoothMotionCapture() {
 
     // Immediately after teardown (before polling), old 2x AI must be gone!
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(!GetCurrentReflexAiSample().positive_seen);
     CHECK(ComputeFGDivisorRaw() == 1);
     CHECK(!FrameGeneration_EverPresentingInLifetime());
 
@@ -373,7 +384,7 @@ void TestTeardownIsolationAndSmoothMotionCapture() {
     fg_lifecycle_test::Feedback_SetRing(&new_zero, 1);
     PollReflexLatencyReport(16666.7);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+    CheckDivisorAndCap(1, FgOffCapState::Unknown);
 
     // Single-capture Smooth Motion race: SM unloads between ComputeFGDivisorRaw and NotePresentingDivisor.
     fg_lifecycle_test::g_fake_smooth_motion = true;
@@ -401,8 +412,7 @@ void TestManualDmfgStartupOff() {
     CHECK(Detour_SetOptions(&vp, &opts_off) == sl_eOk);
     CHECK(Streamline_HasModeData());
     CHECK(g_fg_mode.load(std::memory_order_acquire) == 0);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
-    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 
     // Compat SetOptions detour after lifetime reset.
     Streamline_ResetLifetime();
@@ -410,7 +420,7 @@ void TestManualDmfgStartupOff() {
     CHECK(Detour_SetOptions_Compat(&vp, &opts_off) == sl_eOk);
     CHECK(Streamline_HasModeData());
     CHECK(g_fg_mode.load(std::memory_order_acquire) == 0);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 }
 
 // 5. Compatibility mode: late NGX CreateFeature(11) success after 3-second window
@@ -480,8 +490,7 @@ void TestCaseA_CpuOnlyReportThenSameFrameGpuCompletion() {
     CHECK(cadence);
     CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 
     // Frame 2 partial CPU-only report (gpu_us=0, ai_us=0): adaptation ingests CPU demand once,
     // cadence is false, and AI evidence MUST NOT flip to FreshZero/Off.
@@ -489,8 +498,7 @@ void TestCaseA_CpuOnlyReportThenSameFrameGpuCompletion() {
     CHECK(!cadence);
     CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 
     // Frame 2 completes on the SAME frame ID with 8000 us GPU + 3000 us AI ->
     // AI stays Positive (2x) and adaptation is NOT duplicated (0 new samples).
@@ -499,8 +507,7 @@ void TestCaseA_CpuOnlyReportThenSameFrameGpuCompletion() {
     PollReflexLatencyReport(16666.7);
     CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 0);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 
     // Frame 3 partial CPU-only report -> still Positive, then SAME frame ID completes
     // with 8000 us GPU + 0 us AI -> flips to FreshZero/Off without duplicating adaptation!
@@ -514,16 +521,14 @@ void TestCaseA_CpuOnlyReportThenSameFrameGpuCompletion() {
     PollReflexLatencyReport(16666.7);
     CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 0);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 
     // Frame 4 resumes positive AI cleanly.
     PublishAndPollFrame(4, 8000, 3000, &cadence);
     CHECK(cadence);
     CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 }
 
 // 7. Case B: Teardown generation ordering (both sides of the odd/even transition).
@@ -567,8 +572,7 @@ void TestCaseB_TeardownGenerationOrderingBothSides() {
     CHECK(after == before + 2 && FgLifetime_IsActive(after));
     CHECK(!FrameGeneration_EverPresentingInLifetime());
     CHECK(!Streamline_HasModeData());
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+    CheckDivisorAndCap(1, FgOffCapState::Unknown);
 
     // Side 2: sampling immediately after reset sees raw=1; first matched zero-AI in
     // the new lifetime stays Unknown (must NOT activate FG-Off cap).
@@ -577,8 +581,7 @@ void TestCaseB_TeardownGenerationOrderingBothSides() {
     PublishAndPollFrame(4, 8000, 0);
     CHECK(!FrameGeneration_EverPresentingInLifetime());
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+    CheckDivisorAndCap(1, FgOffCapState::Unknown);
 }
 
 // 8. Overlapping feedback.cpp commit across ResetReflexAiEvidence() AND delayed
@@ -651,8 +654,7 @@ void TestCaseCD_CompatAiOnlyMissingReportsAndPause() {
     ApplyFeedbackResetRequests();
     PublishAndPollFrame(1, 8000, 3000);
     CHECK(FrameGeneration_EverPresentingInLifetime());
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 
     fg_lifecycle_test::Feedback_ClearRing();
     for (uint64_t id = 2; id <= 258; ++id) {
@@ -661,11 +663,9 @@ void TestCaseCD_CompatAiOnlyMissingReportsAndPause() {
         PollReflexLatencyReport(16666.7);
     }
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
-    CHECK(ComputeFGDivisorRaw() == 1);
+    CheckDivisorAndCap(1, FgOffCapState::Unknown);
     CHECK(Streamline_HasModeData());
     CHECK(FrameGeneration_EverPresentingInLifetime());
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
-    CHECK(!FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
 
     // Case D
     ResetAllTestState();
@@ -687,8 +687,7 @@ void TestCaseCD_CompatAiOnlyMissingReportsAndPause() {
     FrameGeneration_OnPresent();
     CHECK(!s_fg_inference_pending.load(std::memory_order_acquire));
     CHECK(!s_legacy_presenting.load(std::memory_order_acquire));
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 
     PublishAndPollFrame(2, 8000, 3000);
     FrameGeneration_OnPresent();
@@ -703,16 +702,13 @@ void TestCaseCD_CompatAiOnlyMissingReportsAndPause() {
     PublishAndPollFrame(4, 8000, 0);
     FrameGeneration_OnPresent();
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
-    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 
     // Resume gameplay -> positive AI returns immediately to 2x / Presenting!
     PublishAndPollFrame(5, 8000, 3000);
     FrameGeneration_OnPresent();
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
-    CHECK(ComputeFGDivisorRaw() == 2);
-    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 }
 
 // 10. Case E: Forza-like explicit Off, On 2x, explicit Off, On 2x, mode-preserving 1x and 2x.
@@ -734,9 +730,7 @@ void TestCaseE_ForzaLikeSequence() {
         FrameGeneration_OnPresent();
     };
     const auto verify = [](FgOffCapState expected) {
-        const int div = ComputeFGDivisorRaw();
-        CHECK(FrameGeneration_GetOffCapState(div) == expected);
-        CHECK(FrameGeneration_ShouldApplyOffCap(60, expected) == (expected == FgOffCapState::Off));
+        CheckDivisorAndCap(expected == FgOffCapState::Presenting ? 2 : 1, expected);
         CHECK(!FrameGeneration_ShouldApplyOffCap(0, expected));
     };
 
@@ -836,8 +830,7 @@ void TestCompatLiveAiMultipliersAndRouteEligibility() {
         PublishAndPollFrame(1, 8000, 3000);
         CHECK(g_fg_presenting.load(std::memory_order_acquire));
         CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
-        CHECK(ComputeFGDivisorRaw() == c.expected_mult);
-        CHECK(FrameGeneration_GetOffCapState(c.expected_mult) == FgOffCapState::Presenting);
+        CheckDivisorAndCap(c.expected_mult, FgOffCapState::Presenting);
 
         // Expire 3s confirmation window and keep positive AI -> full multiplier and route remain intact.
         const int64_t four_sec_ticks = GetQPCFrequency() * 4;
@@ -856,9 +849,7 @@ void TestCompatLiveAiMultipliersAndRouteEligibility() {
         FrameGeneration_OnPresent();
         CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
         CHECK(!g_fg_presenting.load(std::memory_order_acquire));
-        CHECK(ComputeFGDivisorRaw() == 1);
-        CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
-        CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+        CheckDivisorAndCap(1, FgOffCapState::Off);
 
         // Gameplay resumes: positive AI immediately restores full multiplier and route eligibility.
         PublishAndPollFrame(5, 8000, 3000);
@@ -866,8 +857,7 @@ void TestCompatLiveAiMultipliersAndRouteEligibility() {
         CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
         CHECK(g_fg_presenting.load(std::memory_order_acquire));
         CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
-        CHECK(ComputeFGDivisorRaw() == c.expected_mult);
-        CHECK(FrameGeneration_GetOffCapState(c.expected_mult) == FgOffCapState::Presenting);
+        CheckDivisorAndCap(c.expected_mult, FgOffCapState::Presenting);
 
         // For non-NGX compat cases, 257 releases without reports (Unavailable AI) must resolve Unknown.
         if (!c.earlier_ngx) {
@@ -880,8 +870,7 @@ void TestCompatLiveAiMultipliersAndRouteEligibility() {
             FrameGeneration_OnPresent();
             CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
             CHECK(!g_fg_presenting.load(std::memory_order_acquire));
-            CHECK(ComputeFGDivisorRaw() == 1);
-            CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+            CheckDivisorAndCap(1, FgOffCapState::Unknown);
         }
     }
 }
@@ -914,8 +903,7 @@ void TestCompatLateNgxDuringZeroAiPause() {
     PublishAndPollFrame(2, 8000, 0);
     FrameGeneration_OnPresent();
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 
     // Late CreateFeature(11) succeeds during the pause and completes its confirmation window.
     int dummy_handle = 42;
@@ -934,9 +922,7 @@ void TestCompatLateNgxDuringZeroAiPause() {
     // Continued zero-AI reports MUST keep the menu cap active (FreshZero suspends NGX-only legacy).
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
     CHECK(!g_fg_presenting.load(std::memory_order_acquire));
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
-    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+    CheckDivisorAndCap(1, FgOffCapState::Off);
 
     // Resuming gameplay with positive AI immediately restores 4x + eligible route.
     PublishAndPollFrame(5, 8000, 3000);
@@ -944,8 +930,73 @@ void TestCompatLateNgxDuringZeroAiPause() {
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
     CHECK(g_fg_presenting.load(std::memory_order_acquire));
     CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
-    CHECK(ComputeFGDivisorRaw() == 4);
-    CHECK(FrameGeneration_GetOffCapState(4) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(4, FgOffCapState::Presenting);
+}
+
+// No statements or GetState. Toggling Off -> On in a menu restarts inference,
+// but only a producer that has never reported positive AI can rely on NGX alone.
+void TestNgxInferenceAcrossModeToggle(bool compat, bool prior_positive) {
+    ResetAllTestState();
+    s_on_fg_state_change_flushes = true;
+    g_config.streamline_compat = compat;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    FakeViewport vp{};
+    FakeOptions opts{};
+    opts.num_frames = 1;
+    const auto set_mode = [&](uint32_t mode, bool expected_history) {
+        opts.mode = mode;
+        CHECK((compat ? Detour_SetOptions_Compat(&vp, &opts) : Detour_SetOptions(&vp, &opts)) == sl_eOk);
+        ApplyFeedbackResetRequests();
+        const ReflexAiSample sample = GetCurrentReflexAiSample();
+        CHECK(sample.evidence == ReflexAiEvidence::Unavailable && sample.frame_time_us == 0.0);
+        CHECK(sample.positive_seen == expected_history);
+    };
+    const auto frame = [](uint64_t id, uint32_t ai_us) {
+        ApplyFeedbackResetRequests();
+        fg_lifecycle_test::Feedback_DrainAdaptationSamples();
+        PublishAndPollFrame(id, 8000, ai_us);
+        FrameGeneration_OnPresent();
+        CHECK(GetCurrentReflexAiEvidence() ==
+              (ai_us ? ReflexAiEvidence::Positive : ReflexAiEvidence::FreshZero));
+    };
+
+    set_mode(1, false);
+    int handle = 42;
+    void* out = nullptr;
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u && NGXHooks_IsFGCreated());
+    const auto paused = prior_positive ? FgOffCapState::Off : FgOffCapState::Unknown;
+    frame(1, prior_positive ? 3000u : 0u);
+    CheckDivisorAndCap(prior_positive ? 2 : 1, prior_positive ? FgOffCapState::Presenting : paused);
+    frame(2, 0);
+    CheckDivisorAndCap(1, paused);
+    set_mode(0, prior_positive);
+    frame(3, 0);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
+    set_mode(1, prior_positive);
+    frame(4, 0);
+    CHECK(s_fg_inference_pending.load() && !s_legacy_presenting.load());
+    CheckDivisorAndCap(1, paused);
+
+    // Move only the inference clock just past three seconds. Keep each report fresh.
+    s_fg_inference_start_qpc.fetch_sub(3 * GetQPCFrequency() + 1);
+    for (uint64_t id = 5; id <= 8; ++id) {
+        frame(id, 0);
+        CHECK(!s_fg_inference_pending.load() && s_legacy_presenting.load());
+        CheckDivisorAndCap(prior_positive ? 1 : 2,
+                           prior_positive ? FgOffCapState::Off : FgOffCapState::Presenting);
+        CHECK(GetCurrentReflexAiSample().positive_seen == prior_positive);
+        CHECK(g_fg_presenting.load() == !prior_positive);
+    }
+    if (prior_positive) {
+        frame(9, 3000);
+        CheckDivisorAndCap(2, FgOffCapState::Presenting);
+        CHECK(g_fg_presenting.load() && Streamline_RouteRejection() == FgRouteRejection::None);
+        set_mode(0, true);
+        ResetFeedbackProducerLifecycle();
+        ApplyFeedbackResetRequests();
+        set_mode(1, false);
+    }
 }
 
 // 14. Feedback edge probes: zero -> CPU-only partial -> positive completion with zero
@@ -1028,8 +1079,7 @@ void TestCompatNgxMissingAiAfterPauseDoesNotResurrect() {
         PublishAndPollFrame(2, 8000, 0);
         FrameGeneration_OnPresent();
         CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
-        CHECK(ComputeFGDivisorRaw() == 1);
-        CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+        CheckDivisorAndCap(1, FgOffCapState::Off);
 
         if (created == 2u) {
             fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
@@ -1039,8 +1089,7 @@ void TestCompatNgxMissingAiAfterPauseDoesNotResurrect() {
             s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
             FrameGeneration_OnPresent();
             CHECK(s_legacy_presenting.load(std::memory_order_acquire));
-            CHECK(ComputeFGDivisorRaw() == 1);
-            CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+            CheckDivisorAndCap(1, FgOffCapState::Off);
         }
 
         // 258 releases with empty driver ring -> AI expires to Unavailable (Missing).
@@ -1054,18 +1103,15 @@ void TestCompatNgxMissingAiAfterPauseDoesNotResurrect() {
         }
         CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
         CHECK(!g_fg_presenting.load(std::memory_order_acquire));
-        CHECK(ComputeFGDivisorRaw() == 1);
+        CheckDivisorAndCap(1, FgOffCapState::Unknown);
         CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
-        CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
-        CHECK(!FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
 
         // Positive AI returns -> immediately restores 4x, Presenting, route eligible.
         PublishAndPollFrame(261, 8000, 3000);
         CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
         CHECK(g_fg_presenting.load(std::memory_order_acquire));
-        CHECK(ComputeFGDivisorRaw() == 4);
+        CheckDivisorAndCap(4, FgOffCapState::Presenting);
         CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
-        CHECK(FrameGeneration_GetOffCapState(4) == FgOffCapState::Presenting);
     }
 }
 
@@ -1103,19 +1149,16 @@ void TestAiPublicationRevalidationAndContendedResolution() {
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
     uint64_t seq = BeginOptionsStateWrite();
     // Writer busy: FreshZero MUST resolve to 1 / Off (never stale published 4x!).
-    CHECK(ComputeFGDivisorRaw() == 1);
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
     EndOptionsStateWrite(seq);
-    CHECK(ComputeFGDivisorRaw() == 1);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
     CHECK(!g_fg_presenting.load(std::memory_order_acquire));
-    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
 
     poll_only(3, 3000);
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
     seq = BeginOptionsStateWrite();
     // Writer busy: resumed Positive AI with configured 4x MUST resolve to 4 / Presenting (never 2x!).
-    CHECK(ComputeFGDivisorRaw() == 4);
-    CHECK(FrameGeneration_GetOffCapState(4) == FgOffCapState::Presenting);
+    CheckDivisorAndCap(4, FgOffCapState::Presenting);
     EndOptionsStateWrite(seq);
     CHECK(ComputeFGDivisorRaw() == 4);
     CHECK(g_fg_presenting.load(std::memory_order_acquire));
@@ -1296,11 +1339,7 @@ void TestGetState1xPreservedAfterAiExpiry() {
         CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
         CHECK(!g_fg_presenting.load(std::memory_order_acquire));
         CHECK(g_fg_actual_multiplier.load(std::memory_order_acquire) == 1);
-        const int div = ComputeFGDivisorRaw();
-        const FgOffCapState cap = FrameGeneration_GetOffCapState(div);
-        CHECK(div == 1);
-        CHECK(cap == FgOffCapState::Off);
-        CHECK(FrameGeneration_ShouldApplyOffCap(60, cap));
+        CheckDivisorAndCap(1, FgOffCapState::Off);
     }
 }
 
@@ -1323,8 +1362,8 @@ static void DeterministicPublishPauseHook(int stage) {
 #endif
 
 // 19. concurrent.cpp probe: deterministically pause Present mid-PublishLocked (after
-//     s_ai_evidence_cached is updated and while s_options_publication_sequence is odd,
-//     before effective globals and s_committed_facts_word are written) and assert
+//     reading live AI and while s_options_publication_sequence is odd,
+//     before the cache, globals and s_committed_facts_word are written) and assert
 //     ComputeFGDivisorRaw on another thread returns 1 for FreshZero and 4 for resumed 4x.
 void TestConcurrentPublishLockedMidWriteCoherence() {
 #ifdef RELIMITER_FG_LIFECYCLE_TEST
@@ -1366,20 +1405,18 @@ void TestConcurrentPublishLockedMidWriteCoherence() {
         CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
         CHECK((s_options_publication_sequence.load(std::memory_order_acquire) & 1u) != 0);
         CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) ==
-              GetCurrentReflexAiSample().evidence);
+              (resuming ? ReflexAiEvidence::FreshZero : ReflexAiEvidence::Positive));
+        CHECK(g_fg_presenting.load(std::memory_order_acquire) != resuming);
 
         // Concurrent marker read during unfinished PublishLocked must stay coherent!
-        const int during_div = ComputeFGDivisorRaw();
-        const FgOffCapState during_cap = FrameGeneration_GetOffCapState(during_div);
-        CHECK(during_div == (resuming ? 4 : 1));
-        CHECK(during_cap == (resuming ? FgOffCapState::Presenting : FgOffCapState::Off));
+        CheckDivisorAndCap(resuming ? 4 : 1, resuming ? FgOffCapState::Presenting : FgOffCapState::Off);
 
         s_barrier_state.store(2, std::memory_order_release);
         presenter.join();
         g_test_publish_locked_pause_hook = nullptr;
 
-        const int after_div = ComputeFGDivisorRaw();
-        CHECK(after_div == (resuming ? 4 : 1));
+        CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == GetCurrentReflexAiSample().evidence);
+        CheckDivisorAndCap(resuming ? 4 : 1, resuming ? FgOffCapState::Presenting : FgOffCapState::Off);
         CHECK(g_fg_presenting.load(std::memory_order_acquire) == resuming);
     }
 #endif
@@ -1508,7 +1545,6 @@ void TestGetState1xBeforeAiExpiryCommitsPackedFacts() {
     const int during_div = ComputeFGDivisorRaw(nullptr, &during_cap);
     CHECK(during_div == 1);
     CHECK(during_cap == FgOffCapState::Off);
-    CHECK(FrameGeneration_GetOffCapState(during_div) == FgOffCapState::Off);
     CHECK(FrameGeneration_ShouldApplyOffCap(60, during_cap));
 
     s_barrier_state.store(2, std::memory_order_release);
@@ -1522,8 +1558,7 @@ void TestGetState1xBeforeAiExpiryCommitsPackedFacts() {
 }
 
 // 22. expiry.cpp Case 2: a newly accepted 2x in-band statement arriving between reads
-//     must NEVER yield FgOffCapState::Off (both via single-snapshot ComputeFGDivisorRaw
-//     and via standalone FrameGeneration_GetOffCapState).
+//     must NEVER yield FgOffCapState::Off on either paired read.
 void TestNew2xStatementNeverTriggersFgOffCap() {
     ResetAllTestState();
     g_config.streamline_compat = false;
@@ -1541,25 +1576,19 @@ void TestNew2xStatementNeverTriggersFgOffCap() {
     const int first_div = ComputeFGDivisorRaw(nullptr, &first_cap);
     CHECK(first_div == 1 && first_cap == FgOffCapState::Unknown);
 
-    // Second agreeing 2x statement accepted by Present before a separate cap query.
+    // Second agreeing 2x statement accepted by Present before the next paired read.
     Streamline_RecordReflexSyncStatement(2, false);
     std::thread presenter([] { FrameGeneration_OnPresent(); });
     presenter.join();
     CHECK(Streamline_StatementAuthority());
     CHECK(g_fg_actual_multiplier.load(std::memory_order_acquire) == 2);
 
-    // Neither the single-snapshot cap nor a standalone query with stale raw=1 may yield Off!
-    const FgOffCapState stale_query_cap = FrameGeneration_GetOffCapState(first_div);
-    CHECK(stale_query_cap == FgOffCapState::Unknown);
-    CHECK(!FrameGeneration_ShouldApplyOffCap(60, stale_query_cap));
-
-    FgOffCapState fresh_cap = FgOffCapState::Unknown;
-    const int fresh_div = ComputeFGDivisorRaw(nullptr, &fresh_cap);
-    CHECK(fresh_div == 2 && fresh_cap == FgOffCapState::Presenting);
+    CHECK(!FrameGeneration_ShouldApplyOffCap(60, first_cap));
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
 }
 
 // 23. late_route.cpp probe: producer epoch advance + hard reset at stage 1 inside
-//     PublishLocked (after s_ai_evidence_cached was written) must reconcile before
+//     PublishLocked (after sampling live AI) must reconcile before
 //     PublishLocked returns, leaving presenting=false, route=fg_not_presenting,
 //     ever=false, and cached AI=Unavailable immediately upon return.
 void TestLateStage1ProducerResetReconcilesRouteAndCache() {
@@ -1619,7 +1648,7 @@ void TestLateStage1ProducerResetReconcilesRouteAndCache() {
 // 24. Same-producer Positive-to-FreshZero during PublishLocked pause: in compat
 //     mode with NGX legacy_presenting, if the same producer's first positive AI
 //     sample is followed by a completed zero while Present is paused inside
-//     PublishLocked (stage 1), feedback's reset-generation-scoped positive_seen
+//     PublishLocked (stage 1), feedback's producer-scoped positive_seen
 //     MUST survive into PublishLocked so subsequent completed zeros enter 1x Off
 //     and 258 missing reports stay 1x Unknown (never stuck at 4x Presenting).
 void TestSameProducerPositiveThenZeroPreservesAiHistory() {
@@ -1668,7 +1697,7 @@ void TestSameProducerPositiveThenZeroPreservesAiHistory() {
             std::this_thread::yield();
         }
         CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
-        CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Positive);
+        CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Unavailable);
         if (!concurrent) {
             s_barrier_state.store(2, std::memory_order_release);
             presenter.join();
@@ -1724,9 +1753,8 @@ void TestSameProducerPositiveThenZeroPreservesAiHistory() {
 }
 
 // 25. Producer reset during PublishLocked reconciliation: producer epoch advance
-//     plus hard reset both at stage 1 (before the post-cache sample read) and at
-//     stage 2 (after the post-cache sample read returned Positive, before
-//     reconciliation verify) MUST NOT latch ever_presenting or ai_seen_in_lifetime,
+//     plus hard reset both at stage 1 (after sampling) and at stage 2 (after
+//     resolving the candidate, before validation) MUST NOT latch ever_presenting or ai_seen_in_lifetime,
 //     so the new producer's completed zeros stay 1x Unknown with apply60=false.
 void TestPostVerifyProducerResetDoesNotLatchHistory() {
 #ifdef RELIMITER_FG_LIFECYCLE_TEST
@@ -1801,6 +1829,41 @@ void TestPostVerifyProducerResetDoesNotLatchHistory() {
             CHECK(!FrameGeneration_ShouldApplyOffCap(60, new_cap));
         }
     }
+#endif
+}
+
+// A different report at each validation must neither expose the intermediate
+// positive candidate nor latch presentation until a later stable publication.
+void TestBoundedAiValidation() {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    ResetAllTestState();
+    FakeViewport vp{};
+    FakeOptions opts{};
+    opts.mode = 1;
+    opts.num_frames = 1;
+    CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+    static uint64_t checks;
+    checks = 0;
+    g_test_publish_locked_pause_hook = [](int stage) {
+        if (stage != 2) return;
+        CHECK(++checks <= 2);
+        CHECK(!g_fg_presenting.load() && !FrameGeneration_EverPresentingInLifetime());
+        CHECK(s_ai_evidence_cached.load() == ReflexAiEvidence::Unavailable);
+        PublishReflexOwnedSleep(checks, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                PacingSourceMarker::SimulationStart, 0.0);
+        FakeFeedbackReport report{checks, 8000, checks == 1 ? 3000u : 0u};
+        fg_lifecycle_test::Feedback_SetRing(&report, 1);
+        PollReflexLatencyReport(16666.7);
+    };
+    CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+    g_test_publish_locked_pause_hook = nullptr;
+    CHECK(checks == 2);
+    CHECK(s_ai_evidence_cached.load() == ReflexAiEvidence::FreshZero);
+    CHECK(!g_fg_presenting.load() && !FrameGeneration_EverPresentingInLifetime());
+    CheckDivisorAndCap(1, FgOffCapState::Off);
+    CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+    CHECK(FrameGeneration_EverPresentingInLifetime());
 #endif
 }
 
@@ -1901,6 +1964,10 @@ int main() {
     TestFixedDriverLimiterFallbackSinglePoll();
     TestCompatLiveAiMultipliersAndRouteEligibility();
     TestCompatLateNgxDuringZeroAiPause();
+    for (bool compat : {false, true}) {
+        TestNgxInferenceAcrossModeToggle(compat, false);
+        TestNgxInferenceAcrossModeToggle(compat, true);
+    }
     TestFeedbackZeroPartialPositiveAndGenFloorIndependence();
     TestCompatNgxMissingAiAfterPauseDoesNotResurrect();
     TestAiPublicationRevalidationAndContendedResolution();
@@ -1913,6 +1980,7 @@ int main() {
     TestLateStage1ProducerResetReconcilesRouteAndCache();
     TestSameProducerPositiveThenZeroPreservesAiHistory();
     TestPostVerifyProducerResetDoesNotLatchHistory();
+    TestBoundedAiValidation();
     TestPackedOnlyFactUpdateDoesNotBlockPresent();
     std::puts("FG lifecycle production integration tests passed");
     return 0;

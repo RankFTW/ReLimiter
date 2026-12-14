@@ -58,7 +58,6 @@ struct FgDivisorSnapshot {
 
 // Best-effort non-blocking AI sync into published globals (OSD, route), then
 // lock-free resolution of divisor state from committed facts + live AI sample.
-void FrameGeneration_SyncAiEvidence() noexcept;
 FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept;
 
 // Current-lifetime evidence for the FG-Off FPS cap (fg_state_policy.h).
@@ -69,7 +68,6 @@ uint64_t Streamline_CurrentLifetimeGeneration() noexcept;
 bool FrameGeneration_EverPresentingInLifetime() noexcept;
 void FrameGeneration_NotePresentingDivisor(
     uint64_t sampled_lifetime, int fg_divisor_raw, bool smooth_motion) noexcept;
-FgOffCapState FrameGeneration_GetOffCapState(int fg_divisor_raw) noexcept;
 
 // Returns true if broad FG runtime capability is present (loaded FG runtime DLL or
 // discovered Streamline DLSS-G plugin). Used for Reflex report polling and preset display.
@@ -122,12 +120,10 @@ struct FgDivisorSnapshot {
     bool ever_presenting_in_lifetime = false;
 };
 
-inline void FrameGeneration_SyncAiEvidence() noexcept {}
 inline FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept { return {}; }
 inline uint64_t Streamline_CurrentLifetimeGeneration() noexcept { return 0; }
 inline bool FrameGeneration_EverPresentingInLifetime() noexcept { return false; }
 inline void FrameGeneration_NotePresentingDivisor(uint64_t, int, bool) noexcept {}
-inline FgOffCapState FrameGeneration_GetOffCapState(int) noexcept { return FgOffCapState::Unknown; }
 inline bool IsFGDllLoaded() { return false; }
 inline bool IsDmfgSession() { return false; }
 inline bool IsDmfgActive() { return false; }

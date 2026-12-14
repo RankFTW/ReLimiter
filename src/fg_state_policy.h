@@ -79,7 +79,7 @@ enum class ReflexAiEvidence : uint8_t { Unavailable, FreshZero, Positive };
 // ── One authority for frame generation's state ──
 // The facts of each source, kept apart: Streamline's options (SetOptions: mode, configured generated frames), the
 // legacy evidence (GetState vs NGX/deferred inference: presenting, actual multiplier), the in-band statement while it
-// is fresh, live Reflex AI evidence (plus whether this lifetime has ever demonstrated working positive AI), and
+// is fresh, live Reflex AI evidence (plus whether this producer has demonstrated working positive AI), and
 // Dynamic MFG (DRS override or the passthrough setting). The resolver decides; consumers read only its result (the
 // published globals in streamline_hooks.h).
 struct FgFacts {
@@ -93,7 +93,7 @@ struct FgFacts {
     uint32_t statement = 0;               // the accepted stated multiplier
     bool dmfg = false;                    // Dynamic MFG passthrough
     ReflexAiEvidence ai_evidence = ReflexAiEvidence::Unavailable; // live Reflex AI report state
-    bool ai_seen_in_lifetime = false;     // true once Positive AI was observed in this lifetime
+    bool ai_seen_in_lifetime = false;     // this producer reported positive AI in this swapchain lifetime
 };
 struct FgEffective {
     bool presenting = false;          // generated frames are presented
@@ -107,7 +107,7 @@ struct FgEffective {
 // 3. Live Positive Reflex AI confirms active presentation dynamically (without latching
 //    legacy_presenting), preserving configured (e.g. 4x) and DRS-forced multipliers,
 //    FG input route eligibility, and OSD readout.
-// 4. Once this lifetime has demonstrated working positive AI reporting,
+// 4. Once this producer has demonstrated working positive AI reporting,
 //    suspend inferred (NGX/deferred-only) presenting states across both
 //    FreshZero (pause -> Off) and Unavailable/missing AI (expired telemetry ->
 //    Unknown), so stale NGX creation never resurrects 4x without positive AI,
@@ -250,7 +250,7 @@ inline bool FgLifetime_IsActive(uint64_t generation) noexcept {
 }
 
 // Single-word atomic snapshot of all committed non-AI FgFacts fields plus the
-// low 40 bits of the active lifetime generation (18 + 40 = 58 bits). Published
+// low 40 bits of the active lifetime generation (17 + 40 = 57 bits). Published
 // LAST inside PublishLocked so lock-free readers never observe half-written
 // effective globals or torn configuration fields while a writer is active.
 inline uint64_t FgCommittedFacts_Pack(const FgFacts& facts, uint64_t lifetime) noexcept {
@@ -267,8 +267,7 @@ inline uint64_t FgCommittedFacts_Pack(const FgFacts& facts, uint64_t lifetime) n
         ((facts.statement_fresh ? 1ull : 0ull) << 11) |
         (statement << 12) |
         ((facts.dmfg ? 1ull : 0ull) << 16) |
-        ((facts.ai_seen_in_lifetime ? 1ull : 0ull) << 17) |
-        ((lifetime & kFgStatementLifetimeMask) << 18);
+        ((lifetime & kFgStatementLifetimeMask) << 17);
 }
 
 inline bool FgCommittedFacts_Unpack(
@@ -278,7 +277,7 @@ inline bool FgCommittedFacts_Unpack(
     if (!out_facts) return false;
     *out_facts = FgFacts{};
     if (!FgLifetime_IsActive(expected_lifetime)) return false;
-    const uint64_t stored_lifetime = (word >> 18) & kFgStatementLifetimeMask;
+    const uint64_t stored_lifetime = (word >> 17) & kFgStatementLifetimeMask;
     if (stored_lifetime != (expected_lifetime & kFgStatementLifetimeMask)) return false;
     out_facts->mode_known = (word & 1ull) != 0;
     out_facts->mode = static_cast<uint32_t>((word >> 1) & 3ull);
@@ -289,7 +288,6 @@ inline bool FgCommittedFacts_Unpack(
     out_facts->statement_fresh = ((word >> 11) & 1ull) != 0;
     out_facts->statement = static_cast<uint32_t>((word >> 12) & 15ull);
     out_facts->dmfg = ((word >> 16) & 1ull) != 0;
-    out_facts->ai_seen_in_lifetime = ((word >> 17) & 1ull) != 0;
     return true;
 }
 
