@@ -107,9 +107,12 @@ struct FgEffective {
 // 3. Live Positive Reflex AI confirms active presentation dynamically (without latching
 //    legacy_presenting), preserving configured (e.g. 4x) and DRS-forced multipliers,
 //    FG input route eligibility, and OSD readout.
-// 4. Completed FreshZero AI suspends NGX/deferred-only legacy_presenting when this
-//    lifetime has already demonstrated working positive AI reporting and live GetState
-//    has not confirmed presenting (so an idle created NGX feature cannot cancel a pause).
+// 4. Once this lifetime has demonstrated working positive AI reporting and
+//    live GetState has not confirmed presenting, keep NGX/deferred-only
+//    legacy_presenting suspended across both FreshZero (pause -> Off) and
+//    Unavailable/missing AI (expired telemetry -> Unknown), so stale NGX
+//    creation never resurrects 4x without positive AI. Games that never report
+//    AI (ai_seen_in_lifetime == false) keep NGX/deferred fallback intact.
 // 5. Legacy fallback (GetState, NGX/deferred inference for games without AI, or Vulkan).
 inline FgEffective FrameGeneration_ResolveState(const FgFacts& facts) noexcept {
     FgEffective effective;
@@ -137,9 +140,7 @@ inline FgEffective FrameGeneration_ResolveState(const FgFacts& facts) noexcept {
         effective.generated = configured;
         return effective;
     }
-    if (facts.ai_evidence == ReflexAiEvidence::FreshZero &&
-        facts.ai_seen_in_lifetime &&
-        !facts.legacy_getstate_confirmed) {
+    if (facts.ai_seen_in_lifetime && !facts.legacy_getstate_confirmed) {
         effective.presenting = false;
         effective.actual = 0;
         effective.generated = configured;

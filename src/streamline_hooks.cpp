@@ -206,6 +206,18 @@ static bool PublishedEquals(const FgEffective& effective, FgRouteRejection rejec
 // changes (the binding keys its inputs to one multiplier). The lifetime reset publishes without notifying: it has
 // invalidated the binding itself, and it can run at shutdown.
 static void PublishLocked(const char* why, bool notify = true) noexcept {
+    // Revalidate live Reflex AI INSIDE the options write sequence on active
+    // lifetimes so a writer that waited behind another writer or a producer
+    // hard reset can never publish a stale pre-reset Positive AI snapshot.
+    const uint64_t active_lifetime =
+        s_streamline_lifetime_generation.load(std::memory_order_acquire);
+    if (notify && FgLifetime_IsActive(active_lifetime)) {
+        const ReflexAiEvidence live_ai = GetCurrentReflexAiEvidence();
+        if (live_ai == ReflexAiEvidence::Positive) {
+            FgLifetimeLatch_Mark(&s_ai_seen_lifetime, s_streamline_lifetime_generation, active_lifetime);
+        }
+        s_ai_evidence_cached.store(live_ai, std::memory_order_release);
+    }
     const FgFacts facts = CurrentFacts();
     const FgEffective effective = FrameGeneration_ResolveState(facts);
     const FgRouteRejection rejection = FrameGeneration_RouteRejection(facts.dmfg, facts.mode_known, facts.mode,
@@ -250,35 +262,92 @@ static void PublishIfChanged(const char* why) noexcept {
     EndOptionsStateWrite(write_sequence);
 }
 
-static ReflexAiEvidence SyncAiEvidenceImpl(bool blocking, double* out_ai_us) noexcept {
+// Always non-blocking: steady-state frames pay no locks or writes, and if
+// another writer holds the options sequence we never stall Present or markers.
+// When the write sequence is acquired, live Reflex AI is re-read INSIDE the
+// write sequence (and lifetime verified active) so a concurrent producer hard
+// reset cannot leak a stale pre-acquire Positive snapshot into the cache.
+static ReflexAiEvidence SyncAiEvidenceNonBlocking(double* out_ai_us, bool* out_synced = nullptr) noexcept {
     double ai_us = 0.0;
     const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
-    const ReflexAiEvidence ai = GetCurrentReflexAiEvidence(&ai_us);
+    ReflexAiEvidence ai = GetCurrentReflexAiEvidence(&ai_us);
     if (out_ai_us) *out_ai_us = (ai == ReflexAiEvidence::Positive) ? ai_us : 0.0;
-    if (!FgLifetime_IsActive(lifetime)) return ai;
+    if (!FgLifetime_IsActive(lifetime)) {
+        if (out_synced) *out_synced = false;
+        return ai;
+    }
 
     const bool need_seen_latch =
         ai == ReflexAiEvidence::Positive &&
         s_ai_seen_lifetime.load(std::memory_order_acquire) != lifetime;
-    if (need_seen_latch) {
-        FgLifetimeLatch_Mark(&s_ai_seen_lifetime, s_streamline_lifetime_generation, lifetime);
+    const bool cached_matches =
+        s_ai_evidence_cached.load(std::memory_order_acquire) == ai && !need_seen_latch;
+    if (cached_matches) {
+        if (out_synced) *out_synced = true;
+        return ai;
     }
-    if (s_ai_evidence_cached.load(std::memory_order_acquire) != ai || need_seen_latch) {
-        const uint64_t write_sequence =
-            blocking ? BeginOptionsStateWrite() : TryBeginOptionsStateWrite();
-        if (write_sequence != 0) {
-            if (s_streamline_lifetime_generation.load(std::memory_order_acquire) == lifetime) {
-                s_ai_evidence_cached.store(ai, std::memory_order_release);
-                PublishLocked("ai");
-            }
-            EndOptionsStateWrite(write_sequence);
+
+    const uint64_t write_sequence = TryBeginOptionsStateWrite();
+    if (write_sequence == 0) {
+        if (out_synced) *out_synced = false;
+        return ai;
+    }
+
+    bool synced = false;
+    const uint64_t current_lifetime =
+        s_streamline_lifetime_generation.load(std::memory_order_acquire);
+    if (FgLifetime_IsActive(current_lifetime)) {
+        double fresh_ai_us = 0.0;
+        const ReflexAiEvidence fresh_ai = GetCurrentReflexAiEvidence(&fresh_ai_us);
+        ai = fresh_ai;
+        if (out_ai_us) *out_ai_us = (fresh_ai == ReflexAiEvidence::Positive) ? fresh_ai_us : 0.0;
+        if (fresh_ai == ReflexAiEvidence::Positive) {
+            FgLifetimeLatch_Mark(&s_ai_seen_lifetime, s_streamline_lifetime_generation, current_lifetime);
         }
+        s_ai_evidence_cached.store(fresh_ai, std::memory_order_release);
+        PublishLocked("ai");
+        synced = true;
     }
+    EndOptionsStateWrite(write_sequence);
+    if (out_synced) *out_synced = synced;
     return ai;
 }
 
 ReflexAiEvidence FrameGeneration_SyncAiEvidence(double* out_ai_us) noexcept {
-    return SyncAiEvidenceImpl(/*blocking=*/false, out_ai_us);
+    return SyncAiEvidenceNonBlocking(out_ai_us, nullptr);
+}
+
+FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept {
+    FgDivisorSnapshot snap{};
+    bool synced = false;
+    const ReflexAiEvidence live_ai = SyncAiEvidenceNonBlocking(&snap.reflex_ai_us, &synced);
+    if (synced) {
+        snap.effective.presenting = g_fg_presenting.load(std::memory_order_relaxed);
+        snap.effective.generated = g_fg_multiplier.load(std::memory_order_relaxed);
+        snap.effective.actual = g_fg_actual_multiplier.load(std::memory_order_relaxed);
+        snap.effective.statement_authority = s_statement_authority.load(std::memory_order_acquire);
+        snap.mode_known = s_fg_mode_observed.load(std::memory_order_acquire);
+        snap.mode = g_fg_mode.load(std::memory_order_relaxed);
+        return snap;
+    }
+
+    const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
+    if (!FgLifetime_IsActive(lifetime)) {
+        snap.reflex_ai_us = 0.0;
+        return snap;
+    }
+    // Writer is busy (non-blocking contention): resolve locally through the
+    // single FG authority against the last-published facts + live AI evidence
+    // so fresh zero/positive AI never mixes with stale published globals.
+    FgFacts facts = CurrentFacts();
+    facts.ai_evidence = live_ai;
+    if (live_ai == ReflexAiEvidence::Positive) {
+        facts.ai_seen_in_lifetime = true;
+    }
+    snap.effective = FrameGeneration_ResolveState(facts);
+    snap.mode_known = facts.mode_known;
+    snap.mode = static_cast<int>(facts.mode);
+    return snap;
 }
 
 void Streamline_RecordReflexSyncStatement(uint32_t stated, bool disable) noexcept {
@@ -1078,7 +1147,7 @@ void FrameGeneration_OnPresent() {
     s_presents.fetch_add(1, std::memory_order_relaxed);
     s_dmfg_cached.store(IsDmfgActive(), std::memory_order_relaxed);
     UpdateStatement();
-    SyncAiEvidenceImpl(/*blocking=*/true, nullptr);
+    SyncAiEvidenceNonBlocking(nullptr, nullptr);
     CheckDeferredInference();
     PublishIfChanged("present");
 }

@@ -11,6 +11,7 @@ struct FakeFeedbackReport {
     uint64_t frame_id = 0;
     uint32_t gpu_frame_time_us = 8000;
     uint32_t ai_frame_time_us = 0;
+    uint32_t sim_duration_us = 1000;
 };
 
 namespace fg_lifecycle_test {

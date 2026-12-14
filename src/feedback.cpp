@@ -163,6 +163,7 @@ static ReflexOwnedSleepSlot
 struct ReflexOwnedDurationSlot {
     std::atomic<double> duration_us{ 0.0 };
     std::atomic<uint32_t> producer_epoch{ 0 };
+    std::atomic<uint32_t> reset_sequence{ 0 };
     std::atomic<uint64_t> frame_id{ 0 };
 };
 
@@ -192,6 +193,9 @@ static void PublishReflexOwnedDuration(
             : 0.0,
         std::memory_order_relaxed);
     slot.producer_epoch.store(producer_epoch, std::memory_order_release);
+    slot.reset_sequence.store(
+        s_feedback_reset_request_sequence.load(std::memory_order_acquire),
+        std::memory_order_relaxed);
     slot.frame_id.store(frame_id, std::memory_order_release);
 }
 
@@ -523,13 +527,19 @@ void ApplyFeedbackResetRequests() noexcept
         slot.producer_epoch.store(0, std::memory_order_relaxed);
         slot.reset_sequence.store(0, std::memory_order_relaxed);
     }
-    const auto clear_owned_duration = [](ReflexOwnedDurationSlot* slots) {
+    const auto clear_owned_duration = [&](ReflexOwnedDurationSlot* slots) {
         for (size_t index = 0;
              index < REFLEX_OWNED_SLEEP_SLOT_COUNT;
              ++index) {
+            if (!hard_reset &&
+                slots[index].frame_id.load(std::memory_order_acquire) != 0 &&
+                slots[index].reset_sequence.load(std::memory_order_acquire) == requested_sequence) {
+                continue;
+            }
             slots[index].frame_id.store(0, std::memory_order_release);
             slots[index].duration_us.store(0.0, std::memory_order_relaxed);
             slots[index].producer_epoch.store(0, std::memory_order_relaxed);
+            slots[index].reset_sequence.store(0, std::memory_order_relaxed);
         }
     };
     clear_owned_duration(s_reflex_controller_residence);

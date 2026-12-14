@@ -985,6 +985,258 @@ void TestFeedbackZeroPartialPositiveAndGenFloorIndependence() {
     CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
 }
 
+// 15. ng.cpp probe: compat mode with configured 4x, positive AI -> confirmed zero-AI pause ->
+//     258 empty releases (Missing AI) must remain 1x / Unknown across no NGX, early NGX, and
+//     late NGX (NEVER resurrecting stale NGX-only 4x), then resume 4x / eligible on positive AI.
+void TestCompatNgxMissingAiAfterPauseDoesNotResurrect() {
+    for (unsigned created : {0u, 1u, 2u}) {
+        ResetAllTestState();
+        s_on_fg_state_change_flushes = true;
+        g_config.streamline_compat = true;
+        fg_lifecycle_test::g_fake_discovery_dlssg = true;
+
+        FakeViewport vp{};
+        FakeOptions opts{};
+        opts.mode = 1;
+        opts.num_frames = 3; // configured 4x
+        CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+        ApplyFeedbackResetRequests();
+
+        int dummy_handle = 42;
+        void* out = nullptr;
+        if (created == 1u) {
+            fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+            CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u);
+        }
+
+        // Gameplay with positive AI -> 4x, Presenting, route eligible.
+        PublishAndPollFrame(1, 8000, 3000);
+        CHECK(ComputeFGDivisorRaw() == 4);
+        CHECK(g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+
+        const int64_t four_sec_ticks = GetQPCFrequency() * 4;
+        s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+        FrameGeneration_OnPresent();
+
+        // Confirmed zero-AI menu pause -> 1x, Off.
+        PublishAndPollFrame(2, 8000, 0);
+        FrameGeneration_OnPresent();
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+        CHECK(ComputeFGDivisorRaw() == 1);
+        CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+
+        if (created == 2u) {
+            fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+            CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u);
+            FrameGeneration_OnPresent();
+            CHECK(s_fg_inference_pending.load(std::memory_order_acquire));
+            s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+            FrameGeneration_OnPresent();
+            CHECK(s_legacy_presenting.load(std::memory_order_acquire));
+            CHECK(ComputeFGDivisorRaw() == 1);
+            CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+        }
+
+        // 258 releases with empty driver ring -> AI expires to Unavailable (Missing).
+        // Must stay 1x / Unknown / fg_not_presenting (NEVER resurrect 4x from stale NGX!).
+        fg_lifecycle_test::Feedback_ClearRing();
+        for (uint64_t id = 3; id <= 260; ++id) {
+            PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                    PacingSourceMarker::SimulationStart, 0.0);
+            PollReflexLatencyReport(16666.7);
+            FrameGeneration_OnPresent();
+        }
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+        CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(ComputeFGDivisorRaw() == 1);
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
+        CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+        CHECK(!FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+
+        // Positive AI returns -> immediately restores 4x, Presenting, route eligible.
+        PublishAndPollFrame(261, 8000, 3000);
+        CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+        CHECK(g_fg_presenting.load(std::memory_order_acquire));
+        CHECK(ComputeFGDivisorRaw() == 4);
+        CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+        CHECK(FrameGeneration_GetOffCapState(4) == FgOffCapState::Presenting);
+    }
+}
+
+// 16. edges.cpp Cases J & K:
+//     - Case J: while options writer is busy, ComputeFGDivisorRaw resolves locally through
+//       FrameGeneration_ResolveState so FreshZero returns 1 (not 4) and resumed Positive AI
+//       with configured 4x returns 4 (not 2).
+//     - Case K: Present / PublishLocked never blocks solely for AI sync and revalidates live AI
+//       inside publication so a producer-epoch hard reset cannot publish stale Positive AI.
+void TestAiPublicationRevalidationAndContendedResolution() {
+    const auto poll_only = [](uint64_t id, uint32_t ai_us) {
+        PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                PacingSourceMarker::SimulationStart, 0.0);
+        FakeFeedbackReport r{id, 8000, ai_us};
+        fg_lifecycle_test::Feedback_SetRing(&r, 1);
+        PollReflexLatencyReport(16666.7);
+    };
+
+    // Case J: coherent local resolution while options writer is held.
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    FakeViewport vp{};
+    FakeOptions opts{};
+    opts.mode = 1;
+    opts.num_frames = 3; // configured 4x
+    CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+
+    PublishAndPollFrame(1, 8000, 3000);
+    CHECK(ComputeFGDivisorRaw() == 4);
+    CHECK(g_fg_presenting.load(std::memory_order_acquire));
+
+    poll_only(2, 0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    uint64_t seq = BeginOptionsStateWrite();
+    // Writer busy: FreshZero MUST resolve to 1 / Off (never stale published 4x!).
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    EndOptionsStateWrite(seq);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+
+    poll_only(3, 3000);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    seq = BeginOptionsStateWrite();
+    // Writer busy: resumed Positive AI with configured 4x MUST resolve to 4 / Presenting (never 2x!).
+    CHECK(ComputeFGDivisorRaw() == 4);
+    CHECK(FrameGeneration_GetOffCapState(4) == FgOffCapState::Presenting);
+    EndOptionsStateWrite(seq);
+    CHECK(ComputeFGDivisorRaw() == 4);
+    CHECK(g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(Streamline_RouteRejection() == FgRouteRejection::None);
+
+    // Case K1: FrameGeneration_OnPresent while options writer is held must NOT block on writer
+    // and must NOT publish stale Positive AI after a producer-epoch hard reset.
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+
+    poll_only(1, 3000);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    seq = BeginOptionsStateWrite();
+    // Must complete immediately without deadlocking on the held writer on the SAME thread!
+    FrameGeneration_OnPresent();
+    CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Unavailable);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    ++fg_lifecycle_test::g_fake_nvapi_epoch;
+    ResetFeedbackProducerLifecycle();
+    ApplyFeedbackResetRequests();
+    EndOptionsStateWrite(seq);
+    FrameGeneration_OnPresent();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Unavailable);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
+    CHECK(ComputeFGDivisorRaw() == 1);
+
+    // Case K2: even when a blocking PublishIfChanged/PublishLocked waits behind a held writer
+    // while Positive AI was previously cached, PublishLocked revalidates live AI inside the write
+    // sequence after a producer-epoch hard reset and publishes Unavailable / not presenting.
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+    PublishAndPollFrame(1, 8000, 3000);
+    CHECK(g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Positive);
+
+    seq = BeginOptionsStateWrite();
+    ++fg_lifecycle_test::g_fake_nvapi_epoch;
+    ResetFeedbackProducerLifecycle();
+    ApplyFeedbackResetRequests();
+    // Trigger a state change (dmfg toggle) so PublishIfChanged acquires BeginOptionsStateWrite().
+    g_config.dynamic_mfg_passthrough = true;
+    std::atomic<bool> present_started{false};
+    std::thread presenting([&] {
+        present_started.store(true, std::memory_order_release);
+        FrameGeneration_OnPresent();
+    });
+    while (!present_started.load(std::memory_order_acquire)) std::this_thread::yield();
+    EndOptionsStateWrite(seq);
+    presenting.join();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Unavailable);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(ComputeFGDivisorRaw() == 1);
+}
+
+// 17. paired.cpp probe: soft reset preserves post-request controller residence and gate hold
+//     slots alongside the post-request sleep slot (both normal and marker_forward_order=after_wait),
+//     while still clearing pre-request slots and clearing everything on hard reset.
+void TestSoftResetPreservesPostRequestDurationSlots() {
+    for (bool after_wait : {false, true}) {
+        double baseline_cpu_stage = 0.0;
+        double baseline_gate_hold = 0.0;
+        double baseline_cpu_active = 0.0;
+        double baseline_workload = 0.0;
+
+        for (bool soft_reset_pending : {false, true}) {
+            ResetAllTestState();
+            const uint32_t epoch = fg_lifecycle_test::g_fake_nvapi_epoch;
+            // Pre-request slot on frame 5 must still be cleared when soft reset is pending.
+            PublishReflexOwnedSleep(5, epoch, PacingSourceMarker::SimulationStart, 777.0);
+            PublishReflexControllerResidence(5, epoch, 555.0);
+            PublishReflexGateHold(5, epoch, 333.0);
+
+            if (soft_reset_pending) {
+                ResetFeedbackAccumulators();
+            }
+
+            // Post-request release + controller residence + gate hold for frame 1.
+            PublishReflexOwnedSleep(1, epoch, PacingSourceMarker::SimulationStart, after_wait ? 2300.0 : 100.0);
+            PublishReflexControllerResidence(1, epoch, after_wait ? 0.0 : 2200.0);
+            PublishReflexGateHold(1, epoch, 150.0);
+
+            FakeFeedbackReport r{1, 950, 400, 3200};
+            fg_lifecycle_test::Feedback_SetRing(&r, 1);
+            PollReflexLatencyReport(16666.7);
+
+            ReflexFrameTimeSample frame{};
+            CHECK(ConsumeReflexFrameTimeSample(&frame));
+            CHECK(GetCurrentReflexAiFrameTimeUs() == 400.0);
+            CHECK(frame.owned_cpu_stage_us == (after_wait ? 0.0 : 2200.0));
+            CHECK(frame.owned_gate_hold_us == 150.0);
+            CHECK(frame.cpu_active_us == (after_wait ? 3200.0 : 1000.0));
+            CHECK(frame.workload_demand_us == (after_wait ? 3200.0 : 1350.0));
+
+            if (!soft_reset_pending) {
+                baseline_cpu_stage = frame.owned_cpu_stage_us;
+                baseline_gate_hold = frame.owned_gate_hold_us;
+                baseline_cpu_active = frame.cpu_active_us;
+                baseline_workload = frame.workload_demand_us;
+            } else {
+                CHECK(frame.owned_cpu_stage_us == baseline_cpu_stage);
+                CHECK(frame.owned_gate_hold_us == baseline_gate_hold);
+                CHECK(frame.cpu_active_us == baseline_cpu_active);
+                CHECK(frame.workload_demand_us == baseline_workload);
+
+                // Verify pre-request frame 5 duration slots were cleared by the soft reset!
+                FakeFeedbackReport pre_req{5, 950, 0, 3200};
+                fg_lifecycle_test::Feedback_SetRing(&pre_req, 1);
+                PollReflexLatencyReport(16666.7);
+                ReflexFrameTimeSample frame5{};
+                CHECK(ConsumeReflexFrameTimeSample(&frame5));
+                CHECK(frame5.owned_cpu_stage_us == 0.0);
+                CHECK(frame5.owned_gate_hold_us == 0.0);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1004,6 +1256,9 @@ int main() {
     TestCompatLiveAiMultipliersAndRouteEligibility();
     TestCompatLateNgxDuringZeroAiPause();
     TestFeedbackZeroPartialPositiveAndGenFloorIndependence();
+    TestCompatNgxMissingAiAfterPauseDoesNotResurrect();
+    TestAiPublicationRevalidationAndContendedResolution();
+    TestSoftResetPreservesPostRequestDurationSlots();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

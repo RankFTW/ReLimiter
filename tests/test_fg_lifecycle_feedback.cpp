@@ -30,7 +30,7 @@ int __cdecl FakeGetLatency(IUnknown*, NV_LATENCY_RESULT_PARAMS_LOCAL* params) {
         NV_LATENCY_FRAME_REPORT& dst = params->frameReport[i];
         dst.frameID = s_ring_reports[i].frame_id;
         dst.simStartTime = 100000 + dst.frameID * 10000;
-        dst.simEndTime = dst.simStartTime + 1000;
+        dst.simEndTime = dst.simStartTime + s_ring_reports[i].sim_duration_us;
         dst.renderSubmitStartTime = dst.simEndTime + 100;
         dst.renderSubmitEndTime = dst.renderSubmitStartTime + 1000;
         dst.presentStartTime = dst.renderSubmitEndTime + 100;

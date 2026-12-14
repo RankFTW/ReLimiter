@@ -187,16 +187,32 @@ static bool run_fg_authority_tests() {
         if (FrameGeneration_ResolveState(ngx_pause).presenting)
             fail("FreshZero AI must suspend NGX-only legacy_presenting after prior positive AI");
 
+        // Missing AI (Unavailable) also keeps NGX-only legacy_presenting suspended once
+        // positive AI has been seen in this lifetime (never resurrects 4x without positive AI).
+        FgFacts ngx_missing = ngx_pause;
+        ngx_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (FrameGeneration_ResolveState(ngx_missing).presenting)
+            fail("Unavailable AI must keep NGX-only legacy_presenting suspended after prior positive AI");
+
+        // Live GetState confirmation still survives both FreshZero and Unavailable AI.
         FgFacts getstate_active = ngx_pause;
         getstate_active.legacy_getstate_confirmed = true;
         getstate_active.legacy_actual = 2;
         if (!FrameGeneration_ResolveState(getstate_active).presenting)
             fail("live GetState confirmation must not be suspended by FreshZero");
+        FgFacts getstate_missing = getstate_active;
+        getstate_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (!FrameGeneration_ResolveState(getstate_missing).presenting)
+            fail("live GetState confirmation must not be suspended by Unavailable AI");
 
         FgFacts ngx_no_ai = ngx_pause;
         ngx_no_ai.ai_seen_in_lifetime = false;
         if (!FrameGeneration_ResolveState(ngx_no_ai).presenting)
             fail("NGX fallback must stay active for games that never report positive AI");
+        FgFacts ngx_no_ai_missing = ngx_no_ai;
+        ngx_no_ai_missing.ai_evidence = ReflexAiEvidence::Unavailable;
+        if (!FrameGeneration_ResolveState(ngx_no_ai_missing).presenting)
+            fail("NGX fallback must stay active with Unavailable AI when positive AI was never seen");
 
         // Missing AI (Unavailable) without legacy_presenting resolves not presenting.
         FgFacts ai_missing = ai_cfg4;
