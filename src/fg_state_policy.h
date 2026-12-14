@@ -148,3 +148,36 @@ inline const char* FgRouteRejection_Text(FgRouteRejection reason) noexcept {
     }
     return "unknown";
 }
+
+// Current-lifetime evidence for the FG-Off FPS cap. Broad runtime capability
+// (a loaded DLL or discovered plugin) is not enough on its own: a Reflex-only
+// session that never configures or presents FG stays Unknown and preserves
+// ordinary pacing.
+enum class FgOffCapState : uint8_t { Unknown, Off, Presenting };
+
+inline FgOffCapState FrameGeneration_ResolveOffCapState(
+    int fg_divisor_raw,
+    bool mode_known,
+    uint32_t mode,
+    bool statement_authority,
+    int actual_multiplier,
+    bool ever_presenting_in_lifetime) noexcept {
+    if (fg_divisor_raw > 1) return FgOffCapState::Presenting;
+    if (mode_known && mode == 0) return FgOffCapState::Off;
+    if (ever_presenting_in_lifetime) return FgOffCapState::Off;
+    if (mode_known && (statement_authority || actual_multiplier == 1)) return FgOffCapState::Off;
+    return FgOffCapState::Unknown;
+}
+
+inline bool FrameGeneration_ShouldApplyOffCap(int fg_off_cap, FgOffCapState state) noexcept {
+    return fg_off_cap > 0 && state == FgOffCapState::Off;
+}
+
+inline const char* FgOffCapState_Text(FgOffCapState state) noexcept {
+    switch (state) {
+        case FgOffCapState::Unknown: return "unknown";
+        case FgOffCapState::Off: return "off";
+        case FgOffCapState::Presenting: return "presenting";
+    }
+    return "unknown";
+}

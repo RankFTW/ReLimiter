@@ -148,6 +148,96 @@ static bool run_fg_authority_tests() {
     return ok;
 }
 
+static bool run_fg_off_cap_state_tests() {
+    bool ok = true;
+    const auto fail = [&ok](const char* what) { std::printf("FAIL: %s\n", what); ok = false; };
+
+    // Unknown / Reflex-only: no SetOptions, never presented, divisor 1 -> Unknown, cap must NOT apply.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, false, 0, false, 0, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("Reflex-only / unknown state should not apply FG-Off cap");
+    }
+    // Without SetOptions and without ever presenting, even stale/stray 1x fields stay Unknown.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, false, 0, true, 1, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("unconfigured session with no presentation must stay Unknown");
+    }
+    // Explicit SetOptions(mode=0) before any On (e.g. startup menus) -> Off, cap applies immediately.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 0, false, 0, false);
+        if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("explicit SetOptions(mode=0) should apply FG-Off cap");
+    }
+    // SetOptions(mode=1/2/3) while initializing (actual==0, !statement_authority, !ever_presenting) -> Unknown.
+    for (uint32_t mode : {1u, 2u, 3u}) {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, mode, false, 0, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("initializing FG mode must stay Unknown and not cap prematurely");
+    }
+    // SetOptions(mode=1) with GetState actual==1 (non-FG menu while FG enabled in settings) -> Off, cap applies.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 1, false, 1, false);
+        if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("SetOptions(mode=1) with actual==1 should apply FG-Off cap");
+    }
+    // SetOptions(mode=1) with fresh in-band 1x statement -> Off, cap applies.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 1, true, 1, false);
+        if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("SetOptions(mode=1) with fresh statement_authority should apply FG-Off cap");
+    }
+    // Active generation (divisor 2..6) -> Presenting, cap must NOT apply even if ever_presenting or mode==0.
+    for (int divisor = 2; divisor <= 6; ++divisor) {
+        for (bool mode_known : {false, true}) {
+            for (bool ever : {false, true}) {
+                const FgOffCapState s = FrameGeneration_ResolveOffCapState(divisor, mode_known, 0, true, 1, ever);
+                if (s != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s))
+                    fail("active FG divisor > 1 must resolve to Presenting without FG-Off cap");
+            }
+        }
+    }
+    // Transition 2x -> 1x -> 2x with Streamline mode_known=true (mode=1) and ever_presenting=true.
+    {
+        const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(2, true, 1, false, 2, true);
+        const FgOffCapState s2 = FrameGeneration_ResolveOffCapState(1, true, 1, false, 0, true);
+        const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(2, true, 1, false, 2, true);
+        if (s1 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s1) ||
+            s2 != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s2) ||
+            s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
+            fail("Streamline 2x -> 1x -> 2x transition");
+    }
+    // Transition 2x -> 1x -> 2x without Streamline (mode_known=false, ever_presenting=true).
+    {
+        const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(2, false, 0, false, 0, true);
+        const FgOffCapState s2 = FrameGeneration_ResolveOffCapState(1, false, 0, false, 0, true);
+        const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(2, false, 0, false, 0, true);
+        if (s1 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s1) ||
+            s2 != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s2) ||
+            s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
+            fail("non-Streamline 2x -> 1x -> 2x transition");
+    }
+    // Reset after full swapchain teardown clears lifetime evidence -> Unknown, cap does NOT apply.
+    {
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, false, 0, false, 0, false);
+        if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
+            fail("post-teardown state must return to Unknown");
+    }
+    // Disabled cap (<= 0) never applies even in Off.
+    if (FrameGeneration_ShouldApplyOffCap(0, FgOffCapState::Off) ||
+        FrameGeneration_ShouldApplyOffCap(-30, FgOffCapState::Off))
+        fail("fg_off_cap <= 0 must never apply");
+    // Text mapping.
+    if (std::strcmp(FgOffCapState_Text(FgOffCapState::Unknown), "unknown") != 0 ||
+        std::strcmp(FgOffCapState_Text(FgOffCapState::Off), "off") != 0 ||
+        std::strcmp(FgOffCapState_Text(FgOffCapState::Presenting), "presenting") != 0 ||
+        std::strcmp(FgOffCapState_Text(static_cast<FgOffCapState>(99)), "unknown") != 0)
+        fail("FgOffCapState_Text");
+
+    return ok;
+}
+
 // ── Testable pure-logic version (no Windows API calls) ──
 
 bool IsDmfgSession_Pure(uint32_t game_requested_latency, bool fg_dll_loaded) {
@@ -333,6 +423,11 @@ int main() {
         std::printf("FAILED: FG state authority\n");
         ++failures;
     }
-    std::printf("=== Summary: %d/5 test groups passed ===\n", 5 - failures);
+    std::printf("=== FG-Off cap state policy ===\n");
+    if (!run_fg_off_cap_state_tests()) {
+        std::printf("FAILED: FG-Off cap state policy\n");
+        ++failures;
+    }
+    std::printf("=== Summary: %d/6 test groups passed ===\n", 6 - failures);
     return failures > 0 ? 1 : 0;
 }

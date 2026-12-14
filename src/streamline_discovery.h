@@ -26,8 +26,9 @@ struct StreamlineResolvedFeatures {
 // GetState/SetOptions. Pins and rechecks changed addresses before returning them.
 StreamlineResolvedFeatures StreamlineDiscovery_Resolve(
     HMODULE interposer, StreamlineFeatureResolver resolve) noexcept;
-// True when Streamline discovery currently holds a pinned DLSS-G feature entry point
-// (including NGX OTA / renamed plugin images that do not use the sl.dlss_g.dll filename).
+// True when Streamline discovery currently holds a pinned slDLSSGSetOptions entry point
+// (matching HookStreamlinePCL readiness, including NGX OTA / renamed plugin images that
+// do not use the sl.dlss_g.dll filename). A partial GetState-only resolution stays false.
 // Any thread; one atomic load, no loader query.
 bool StreamlineDiscovery_HasDlssG() noexcept;
 // Caller owns a live D3D12 callback. No inspection, logging or deferred access.

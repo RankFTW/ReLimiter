@@ -134,6 +134,9 @@ static constexpr uint64_t kStatementStalePresents = 4;
 // ── The resolver's published results (besides g_fg_presenting, g_fg_actual_multiplier and g_fg_multiplier) ──
 static std::atomic<bool> s_statement_authority{false};
 static std::atomic<FgRouteRejection> s_route_rejection{FgRouteRejection::NotPresenting};
+// Latched true once FG has presented in the current swapchain lifetime (via Streamline state
+// publication or a non-Smooth-Motion divisor > 1); cleared on Streamline_ResetLifetime().
+static std::atomic<bool> s_ever_presenting_in_lifetime{false};
 
 static FgFacts CurrentFacts() noexcept {
     FgFacts facts;
@@ -170,9 +173,11 @@ static void PublishLocked(const char* why, bool notify = true) noexcept {
     const int previous_generated = g_fg_multiplier.load(std::memory_order_relaxed);
     const bool previous_authority = s_statement_authority.load(std::memory_order_relaxed);
     g_fg_multiplier.store(effective.generated, std::memory_order_relaxed);
-    g_fg_actual_multiplier.store(effective.actual, std::memory_order_relaxed);
+    g_fg_actual_multiplier.store(effective.actual, std::memory_order_release);
     g_fg_presenting.store(effective.presenting, std::memory_order_relaxed);
-    s_statement_authority.store(effective.statement_authority, std::memory_order_relaxed);
+    if (effective.presenting && !s_ever_presenting_in_lifetime.load(std::memory_order_relaxed))
+        s_ever_presenting_in_lifetime.store(true, std::memory_order_release);
+    s_statement_authority.store(effective.statement_authority, std::memory_order_release);
     s_route_rejection.store(rejection, std::memory_order_release);
     if (previous_presenting == effective.presenting && previous_actual == effective.actual &&
         previous_generated == effective.generated && previous_authority == effective.statement_authority) return;
@@ -216,6 +221,24 @@ bool Streamline_StatementAuthority() noexcept {
 
 FgRouteRejection Streamline_RouteRejection() noexcept {
     return s_route_rejection.load(std::memory_order_acquire);
+}
+
+void FrameGeneration_NotePresentingDivisor(int fg_divisor_raw) noexcept {
+    if (fg_divisor_raw > 1 && !IsNvSmoothMotionActive() &&
+        !s_ever_presenting_in_lifetime.load(std::memory_order_relaxed)) {
+        s_ever_presenting_in_lifetime.store(true, std::memory_order_release);
+    }
+}
+
+FgOffCapState FrameGeneration_GetOffCapState(int fg_divisor_raw) noexcept {
+    const bool mode_known = s_fg_mode_observed.load(std::memory_order_acquire);
+    const uint32_t mode = static_cast<uint32_t>(
+        std::clamp(g_fg_mode.load(std::memory_order_relaxed), 0, 3));
+    const bool statement_authority = s_statement_authority.load(std::memory_order_acquire);
+    const int actual_multiplier = g_fg_actual_multiplier.load(std::memory_order_acquire);
+    const bool ever_presenting = s_ever_presenting_in_lifetime.load(std::memory_order_acquire);
+    return FrameGeneration_ResolveOffCapState(
+        fg_divisor_raw, mode_known, mode, statement_authority, actual_multiplier, ever_presenting);
 }
 
 // Once per Present: the accepted statement of the current lifetime and whether it is fresh.
@@ -736,7 +759,7 @@ void Streamline_ResetLifetime() {
     s_fg_inference_viewport.store(0, std::memory_order_relaxed);
     s_fg_confirmed_by_getstate.store(false, std::memory_order_relaxed);
     s_inference_getstate_call_count.store(0, std::memory_order_relaxed);
-    s_fg_mode_observed.store(false, std::memory_order_relaxed);
+    s_fg_mode_observed.store(false, std::memory_order_release);
     g_fg_mode.store(0, std::memory_order_relaxed);
     // The statement word carries the old lifetime and is ignored from here on.
     s_configured_generated.store(0, std::memory_order_relaxed);
@@ -744,6 +767,7 @@ void Streamline_ResetLifetime() {
     s_legacy_actual.store(0, std::memory_order_relaxed);
     s_statement_accepted.store(0, std::memory_order_relaxed);
     s_statement_fresh.store(false, std::memory_order_relaxed);
+    s_ever_presenting_in_lifetime.store(false, std::memory_order_release);
     g_fg_active.store(false, std::memory_order_relaxed);
     PublishLocked("lifetime reset", false);
     EndOptionsStateWrite(write_sequence);
@@ -984,12 +1008,12 @@ bool HookStreamlinePCL(HMODULE hInterposer) {
 // ── DMFG detection functions ──
 
 bool IsFGDllLoaded() {
-    // Published by the loader scan (module_presence.h), Streamline DLSS-G feature discovery
-    // (covers NGX OTA renamed plugins such as 1B0_*.dll), or NGX FG creation (covers NGX OTA
-    // renamed model binaries without Streamline): no loader query per call.
+    // Broad FG runtime capability (for Reflex report polling and preset display):
+    // published by the loader scan (module_presence.h) or Streamline DLSS-G feature
+    // discovery (covers NGX OTA renamed plugins such as 1B0_*.dll). Independent of
+    // optional NGX/OSD hooks; no loader query per call.
     return ModulePresence_FrameGenerationRuntime()
-        || StreamlineDiscovery_HasDlssG()
-        || NGXHooks_IsFGCreated();
+        || StreamlineDiscovery_HasDlssG();
 }
 
 bool IsDmfgSession() {

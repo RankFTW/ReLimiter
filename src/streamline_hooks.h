@@ -44,7 +44,14 @@ void Streamline_RecordReflexSyncStatement(uint32_t stated, bool disable) noexcep
 bool Streamline_StatementAuthority() noexcept;
 FgRouteRejection Streamline_RouteRejection() noexcept;
 
-// Returns true if the FG runtime DLL is loaded (nvngx_dlssg.dll etc.)
+// Current-lifetime evidence for the FG-Off FPS cap (fg_state_policy.h).
+// NotePresentingDivisor records any real FG divisor (>1, excluding Smooth Motion)
+// observed in the current swapchain lifetime; cleared by Streamline_ResetLifetime().
+void FrameGeneration_NotePresentingDivisor(int fg_divisor_raw) noexcept;
+FgOffCapState FrameGeneration_GetOffCapState(int fg_divisor_raw) noexcept;
+
+// Returns true if broad FG runtime capability is present (loaded FG runtime DLL or
+// discovered Streamline DLSS-G plugin). Used for Reflex report polling and preset display.
 bool IsFGDllLoaded();
 
 // Historical static helper for the latency/no-FG-DLL heuristic.
@@ -85,6 +92,8 @@ inline void FrameGeneration_OnPresent() {}
 inline void Streamline_RecordReflexSyncStatement(uint32_t, bool) noexcept {}
 inline bool Streamline_StatementAuthority() noexcept { return false; }
 inline FgRouteRejection Streamline_RouteRejection() noexcept { return FgRouteRejection::NotPresenting; }
+inline void FrameGeneration_NotePresentingDivisor(int) noexcept {}
+inline FgOffCapState FrameGeneration_GetOffCapState(int) noexcept { return FgOffCapState::Unknown; }
 inline bool IsFGDllLoaded() { return false; }
 inline bool IsDmfgSession() { return false; }
 inline bool IsDmfgActive() { return false; }

@@ -73,8 +73,7 @@ StreamlineResolvedFeatures StreamlineDiscovery_Resolve(
     const bool changed = identity_observed;
     last_identity = {interposer, functions};
     identity_observed = true;
-    dlssg_resolved.store(functions.set_options != nullptr || functions.get_state != nullptr,
-        std::memory_order_release);
+    dlssg_resolved.store(functions.set_options != nullptr, std::memory_order_release);
     const auto revision = discovery_revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     StreamlineQueue_SetFeatureModule(functions.set_options, functions.get_state);
     const char* capability = functions.set_options && functions.get_state ? "resolved" :

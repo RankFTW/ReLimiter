@@ -85,6 +85,47 @@ static constexpr double FG_CREATE_COOLDOWN_US = 3000000.0;  // 3 seconds
 // Handle tracking — only process EvaluateFeature for the SR handle
 static std::atomic<void*> s_dlss_sr_handle{nullptr};
 
+// ── Frame Generation creation tracking ──
+
+static void RecordFGFeatureCreated(unsigned int feature_id) {
+    // Record the timestamp for cooldown before publishing s_fg_created — prevents
+    // GetState from revoking g_fg_presenting immediately after CreateFeature sets it.
+    LARGE_INTEGER qpc_now;
+    QueryPerformanceCounter(&qpc_now);
+    s_fg_create_qpc.store(qpc_now.QuadPart, std::memory_order_release);
+    s_fg_created.store(true, std::memory_order_release);
+
+    // Don't set fg_presenting immediately from CreateFeature — doing so
+    // before the FG pipeline has initialized can interfere with pacing and
+    // prevent FG from ever starting (LEGO Batman, Clair Obscur Steam).
+    // Instead, let the deferred inference in streamline_hooks.cpp handle it
+    // (the deferred inference promotes after a timeout if GetState never
+    // confirms). This preserves Horizon Remastered support (which never
+    // calls GetState) while not breaking games that need time to init FG.
+    static std::atomic<bool> s_fg_first_create{true};
+    if (s_fg_first_create.exchange(false, std::memory_order_relaxed)) {
+        LOG_INFO("NGX: DLSS Frame Generation created (feature=%u) — deferring presenting", feature_id);
+    }
+
+    // Only log once per second to avoid flooding in games that call
+    // CreateFeature(FG) every frame.
+    static std::atomic<int64_t> s_last_fg_log_qpc{0};
+    static const int64_t freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    const int64_t last_log = s_last_fg_log_qpc.load(std::memory_order_relaxed);
+    const double since_last_log = (last_log > 0 && freq > 0)
+        ? static_cast<double>(qpc_now.QuadPart - last_log) * 1000.0 /
+          static_cast<double>(freq)
+        : 999999.0;
+    if (since_last_log > 1000.0) {
+        s_last_fg_log_qpc.store(qpc_now.QuadPart, std::memory_order_relaxed);
+        LOG_INFO("NGX: DLSS Frame Generation created (feature=%u)", feature_id);
+    }
+}
+
 // ── Common parameter extraction ──
 
 static void ExtractDlssParams(void* params, unsigned int feature_id) {
@@ -100,44 +141,8 @@ static void ExtractDlssParams(void* params, unsigned int feature_id) {
         return;
     }
 
-    // Frame Generation
-    if (feature_id == NGX_Feature_FrameGeneration) {
-        s_fg_created.store(true, std::memory_order_relaxed);
-
-        // Record the timestamp for cooldown — prevents GetState from revoking
-        // g_fg_presenting immediately after CreateFeature sets it.
-        LARGE_INTEGER qpc_now;
-        QueryPerformanceCounter(&qpc_now);
-        s_fg_create_qpc.store(qpc_now.QuadPart, std::memory_order_release);
-
-        // Don't set fg_presenting immediately from CreateFeature — doing so
-        // before the FG pipeline has initialized can interfere with pacing and
-        // prevent FG from ever starting (LEGO Batman, Clair Obscur Steam).
-        // Instead, let the deferred inference in streamline_hooks.cpp handle it
-        // (the deferred inference promotes after a timeout if GetState never
-        // confirms). This preserves Horizon Remastered support (which never
-        // calls GetState) while not breaking games that need time to init FG.
-        static bool s_fg_first_create = true;
-        if (s_fg_first_create) {
-            s_fg_first_create = false;
-            LOG_INFO("NGX: DLSS Frame Generation created (feature=%u) — deferring presenting", feature_id);
-        }
-
-        // Only log once per second to avoid flooding in games that call
-        // CreateFeature(FG) every frame.
-        static int64_t s_last_fg_log_qpc = 0;
-        LARGE_INTEGER freq;
-        QueryPerformanceFrequency(&freq);
-        double since_last_log = (s_last_fg_log_qpc > 0)
-            ? static_cast<double>(qpc_now.QuadPart - s_last_fg_log_qpc) * 1000.0 /
-              static_cast<double>(freq.QuadPart)
-            : 999999.0;
-        if (since_last_log > 1000.0) {
-            LOG_INFO("NGX: DLSS Frame Generation created (feature=%u)", feature_id);
-            s_last_fg_log_qpc = qpc_now.QuadPart;
-        }
-        return;
-    }
+    // Frame Generation is recorded only after CreateFeature succeeds with a valid handle.
+    if (feature_id == NGX_Feature_FrameGeneration) return;
 
     // Only process SR features
     if (feature_id != NGX_Feature_SuperSampling) {
@@ -405,9 +410,12 @@ static NVSDK_NGX_Result __cdecl Hook_D3D12_CreateFeature(
     ExtractDlssParams(params, feature);
     NVSDK_NGX_Result res =
         InvokeD3D12Create(original, cmd_list, feature, params, handle);
-    if (NGX_SUCCEED(res) && handle && *handle &&
-        (feature == NGX_Feature_SuperSampling)) {
-        s_dlss_sr_handle.store(*handle, std::memory_order_release);
+    if (NGX_SUCCEED(res) && handle && *handle) {
+        if (feature == NGX_Feature_SuperSampling) {
+            s_dlss_sr_handle.store(*handle, std::memory_order_release);
+        } else if (feature == NGX_Feature_FrameGeneration) {
+            RecordFGFeatureCreated(feature);
+        }
     }
     return res;
 }
@@ -473,9 +481,12 @@ static NVSDK_NGX_Result __cdecl Hook_D3D11_CreateFeature(
     ExtractDlssParams(params, feature);
     NVSDK_NGX_Result res =
         InvokeD3D11Create(original, dev_ctx, feature, params, handle);
-    if (NGX_SUCCEED(res) && handle && *handle &&
-        (feature == NGX_Feature_SuperSampling)) {
-        s_dlss_sr_handle.store(*handle, std::memory_order_release);
+    if (NGX_SUCCEED(res) && handle && *handle) {
+        if (feature == NGX_Feature_SuperSampling) {
+            s_dlss_sr_handle.store(*handle, std::memory_order_release);
+        } else if (feature == NGX_Feature_FrameGeneration) {
+            RecordFGFeatureCreated(feature);
+        }
     }
     return res;
 }
@@ -999,11 +1010,12 @@ bool NGXHooks_Shutdown() {
 }
 
 bool NGXHooks_IsFGCreated() {
-    return s_fg_created.load(std::memory_order_relaxed);
+    return s_fg_created.load(std::memory_order_acquire);
 }
 
 void NGXHooks_ClearFGCreated() {
-    s_fg_created.store(false, std::memory_order_relaxed);
+    s_fg_created.store(false, std::memory_order_release);
+    s_fg_create_qpc.store(0, std::memory_order_release);
 }
 
 bool NGXHooks_InFGCreateCooldown() {
@@ -1182,7 +1194,7 @@ NGXDLSSInfo NGXHooks_GetInfo(bool include_versions) {
     info.rr_preset     = s_rr_preset.load(std::memory_order_relaxed);
     info.sr_active     = s_has_data.load(std::memory_order_relaxed);
     info.rr_active     = s_ray_reconstruction.load(std::memory_order_relaxed);
-    info.fg_active     = s_fg_created.load(std::memory_order_relaxed);
+    info.fg_active     = s_fg_created.load(std::memory_order_acquire);
     info.available     = info.sr_active;
 
     if (include_versions && info.available) {

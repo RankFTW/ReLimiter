@@ -343,6 +343,9 @@ bool s_background_mode = false;
 bool s_was_oled_care_active = false;
 bool s_dmfg_state_initialized = false;
 bool s_last_dmfg_active = false;
+bool s_fg_off_cap_log_active = false;
+bool s_fg_off_cap_log_dmfg = false;
+int s_fg_off_cap_log_fps = 0;
 
 // Period regime (cap and raw FG divisor): a change of either resets the
 // adaptation regime.
@@ -956,6 +959,31 @@ static void RunPassthrough(
     PublishPacingStatus(status);
 }
 
+static void LogFgOffCapTransition(
+    bool dmfg,
+    bool active,
+    int fg_off_cap,
+    int fg_divisor_raw,
+    FgOffCapState state) noexcept
+{
+    const int effective_cap = active ? fg_off_cap : 0;
+    if (active == s_fg_off_cap_log_active &&
+        effective_cap == s_fg_off_cap_log_fps &&
+        (!active || dmfg == s_fg_off_cap_log_dmfg)) {
+        return;
+    }
+    s_fg_off_cap_log_active = active;
+    s_fg_off_cap_log_dmfg = dmfg;
+    s_fg_off_cap_log_fps = effective_cap;
+    LOG_INFO("Scheduler: %s %s (cap=%d fps, divisor=%d, fg_off_state=%s, fg_cap=%d)",
+             dmfg ? "DMFG FG-Off cap" : "FG-Off cap",
+             active ? "active" : "inactive",
+             effective_cap,
+             fg_divisor_raw,
+             FgOffCapState_Text(state),
+             fg_off_cap);
+}
+
 // ── DMFG (mode Off): passthrough or its internal caps, unchanged ──
 static void RunDmfg(
     uint64_t frameID,
@@ -978,6 +1006,11 @@ static void RunDmfg(
 
     // ── DMFG Background FPS cap ──
     if (!IsProcessFocused()) {
+        if (s_fg_off_cap_log_active) {
+            const int fg_divisor_raw = ComputeFGDivisorRaw();
+            LogFgOffCapTransition(true, false, g_fg_off_fps.load(std::memory_order_relaxed),
+                fg_divisor_raw, FrameGeneration_GetOffCapState(fg_divisor_raw));
+        }
         const int bg_fps = g_background_fps.load(std::memory_order_relaxed);
         const SchedulerCadenceContext cadence_context = GetCadenceContext(
             key, trigger, marker, SchedulerCadenceRegime::DmfgBackground, bg_fps);
@@ -1012,8 +1045,13 @@ static void RunDmfg(
     }
 
     // ── DMFG FG-Off FPS cap ──
+    const int fg_divisor_raw = ComputeFGDivisorRaw();
+    FrameGeneration_NotePresentingDivisor(fg_divisor_raw);
     const int fg_off_cap = g_fg_off_fps.load(std::memory_order_relaxed);
-    if (fg_off_cap > 0 && IsFGDllLoaded() && ComputeFGDivisorRaw() == 1) {
+    const FgOffCapState fg_off_state = FrameGeneration_GetOffCapState(fg_divisor_raw);
+    const bool fg_off_active = FrameGeneration_ShouldApplyOffCap(fg_off_cap, fg_off_state);
+    LogFgOffCapTransition(true, fg_off_active, fg_off_cap, fg_divisor_raw, fg_off_state);
+    if (fg_off_active) {
         const SchedulerCadenceContext cadence_context = GetCadenceContext(
             key, trigger, marker, SchedulerCadenceRegime::DmfgFgOffCap, fg_off_cap);
         const double cap_interval_us = 1000000.0 / static_cast<double>(fg_off_cap);
@@ -1886,6 +1924,7 @@ void OnMarker(
         PollReflexLatencyReport(ReportFeedbackIntervalUs());
         fg_divisor_raw = ComputeFGDivisorRaw();
     }
+    FrameGeneration_NotePresentingDivisor(fg_divisor_raw);
     FrameSplitting_PublishFgDivisor(fg_divisor_raw);
     // This is a resolved scheduler observation, not native-gate actuation;
     // the native gate and GPU readiness read it.
@@ -1950,6 +1989,8 @@ void OnMarker(
     // ── Idle caps: OLED Care, background, FG-off (grid in Idle mode, L = 0) ──
     const int background_fps = g_background_fps.load(std::memory_order_relaxed);
     const int fg_off_cap = g_fg_off_fps.load(std::memory_order_relaxed);
+    const FgOffCapState fg_off_state = FrameGeneration_GetOffCapState(fg_divisor_raw);
+    bool fg_off_active = false;
     double idle_interval_us = 0.0;
     if (oled_care_active) {
         // Foreground-independent, including target_fps=0 and Win32. A disabled
@@ -1963,14 +2004,17 @@ void OnMarker(
         input.extra_flags = PACING_SOURCE_BACKGROUND;
         if (background_fps > 0) idle_interval_us = 1000000.0 / static_cast<double>(background_fps);
         else runtime.uncapped = true; // disabled background cap: passthrough
-    } else if (fg_off_cap > 0 && IsFGDllLoaded() && fg_divisor_raw == 1) {
+    } else if (FrameGeneration_ShouldApplyOffCap(fg_off_cap, fg_off_state)) {
         // Frame Generation off (menus, pauses, cutscenes): lower cap so the
         // GPU does not ramp up on uncapped non-FG frames.
+        fg_off_active = true;
         input.regime = SchedulerCadenceRegime::FgOffCap;
         input.target_fps = fg_off_cap;
         input.fg_divisor = 1.0;
         idle_interval_us = 1000000.0 / static_cast<double>(fg_off_cap);
     }
+    LogFgOffCapTransition(false, fg_off_active && config.test_mode == PacingTestMode::Off,
+        fg_off_cap, fg_divisor_raw, fg_off_state);
     // Unified owner: the idle interval for the next reservation, and a regime
     // change (idle against not) resets the law.
     if (config.unified) {
