@@ -346,7 +346,7 @@ ReLimiter reports the DLSS components loaded by the game. Updated DLLs in the ga
 
 Global driver overrides can make DLL versions or presets unavailable or different from those expected. For accurate per-game preset reporting, use the game's profile in the NVIDIA App or Profile Inspector rather than global preset overrides.
 
-If DLSS information causes compatibility problems, **Advanced → DLSS Info Hooks** can be disabled. Restart the game after changing it. This controls the information readout, not the FPS cap or pacing.
+If DLSS information causes compatibility problems, **Advanced → DLSS Info Hooks** can be disabled. Restart the game after changing it. This controls the information readout rather than the FPS cap, though in Streamline compatibility mode on games without `slDLSSGGetState` or Reflex AI frame-time reporting, NGX Frame Generation creation hooks can also provide fallback confirmation when active (if NGX loads late, the periodic retry runs while the OSD is visible).
 
 ---
 

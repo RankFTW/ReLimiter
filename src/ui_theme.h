@@ -49,6 +49,14 @@ inline ImVec4 Scale(const ImVec4& c, float k, float alpha) { return ImVec4(c.x *
 inline ImVec4 WithAlpha(const ImVec4& c, float alpha) { return ImVec4(c.x, c.y, c.z, alpha); }
 inline ImU32 Rgba(const ImVec4& c, float alpha) { return ImGui::GetColorU32(WithAlpha(c, alpha)); }
 inline float PickerWidth(float box, float gap) { return kThemeCount * box + (kThemeCount - 1) * gap; }
+inline int PickerColumns(float max_width, float box, float gap) {
+    if (max_width <= box || box + gap <= 0.0f) return 1;
+    const int cols = 1 + static_cast<int>((max_width - box) / (box + gap));
+    return cols < 1 ? 1 : (cols > kThemeCount ? kThemeCount : cols);
+}
+inline int PickerRows(int cols) { return (kThemeCount + cols - 1) / cols; }
+inline float PickerRowWidth(int cols, float box, float gap) { return cols * box + (cols - 1) * gap; }
+inline float PickerTotalHeight(int rows, float box, float gap) { return rows * box + (rows - 1) * gap + 4.0f; }
 
 // Pushes the theme in its constructor and pops exactly what it pushed in its destructor.
 class Scope {
@@ -120,16 +128,18 @@ inline void Backdrop(int theme) {
                                   Rgba(p.a, 0.0f), Rgba(p.a, 0.0f));
 }
 
-// The theme picker: one small square per theme, starting at `left_x` and centred on `mid_y`. A colour pair shows as
-// its two colours corner to corner; ReShade shows as grey with ReShade's blue. Returns true when one is clicked.
-inline bool Picker(int* theme, float left_x, float mid_y, float box, float gap) {
+// The theme picker: one small square per theme, laid out in `cols` columns starting at `(left_x, top_y)`. A colour
+// pair shows as its two colours corner to corner; ReShade shows as grey with ReShade's blue. Returns true when clicked.
+inline bool Picker(int* theme, float left_x, float top_y, float box, float gap, int cols = kThemeCount) {
+    if (cols < 1) cols = 1;
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 back = ImGui::GetCursorScreenPos();
     const int current = Clamp(*theme);
     bool changed = false;
-    float x = left_x;
-    for (int i = 0; i < kThemeCount; ++i, x += box + gap) {
-        const ImVec2 min(x, mid_y - box * 0.5f);
+    for (int i = 0; i < kThemeCount; ++i) {
+        const int col = i % cols;
+        const int row = i / cols;
+        const ImVec2 min(left_x + col * (box + gap), top_y + row * (box + gap));
         const ImVec2 max(min.x + box, min.y + box);
         ImGui::SetCursorScreenPos(min);
         char id[24];
@@ -161,9 +171,20 @@ inline bool Picker(int* theme, float left_x, float mid_y, float box, float gap) 
     return changed;
 }
 
+inline bool WrappedPicker(int* theme, float left_x, float avail_width, float box, float gap) {
+    // Reserve 1 px on each side for the active swatch border when computing columns.
+    const int cols = PickerColumns(avail_width - 2.0f, box, gap);
+    const int rows = PickerRows(cols);
+    const float grid_w = PickerRowWidth(cols, box, gap) + 2.0f;
+    const float total_h = PickerTotalHeight(rows, box, gap);
+    const ImVec2 row = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(grid_w, total_h));
+    return Picker(theme, left_x + 1.0f, row.y + 2.0f, box, gap, cols);
+}
+
 // The top of the tab. ReShade theme: the plain version line. Ultra+ themes: a strip in the pair's two colours
 // with the name and version, and a faint line of light under it. Both carry the theme picker on the right when
-// there is room, or wrapped onto its own row directly below on narrow panels. Returns true when changed.
+// there is room, or wrapped onto one or more rows directly below on narrow panels. Returns true when changed.
 inline bool Header(int* theme, const char* title, const char* version) {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -179,11 +200,9 @@ inline bool Header(int* theme, const char* title, const char* version) {
         const float label_width = ImGui::CalcTextSize(label).x;
         ImGui::TextDisabled("%s", label);
         if (width >= label_width + 10.0f + picker_width) {
-            return Picker(theme, pos.x + width - picker_width, pos.y + text_height * 0.5f, box, gap);
+            return Picker(theme, pos.x + width - picker_width, pos.y + (text_height - box) * 0.5f, box, gap);
         }
-        const ImVec2 row = ImGui::GetCursorScreenPos();
-        ImGui::Dummy(ImVec2(picker_width, box + 4.0f));
-        return Picker(theme, pos.x, row.y + (box + 4.0f) * 0.5f, box, gap);
+        return WrappedPicker(theme, pos.x, width, box, gap);
     }
     const Palette& p = kPalettes[current];
     const float height = text_height + 14.0f;
@@ -203,11 +222,9 @@ inline bool Header(int* theme, const char* title, const char* version) {
     }
     ImGui::Dummy(ImVec2(width, height + 6.0f));
     if (10.0f + title_width + 12.0f + picker_width + 14.0f + version_width + 10.0f <= width) {
-        return Picker(theme, version_x - 14.0f - picker_width, pos.y + height * 0.5f, box, gap);
+        return Picker(theme, version_x - 14.0f - picker_width, pos.y + (height - box) * 0.5f, box, gap);
     }
-    const ImVec2 row = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(picker_width, box + 4.0f));
-    return Picker(theme, pos.x, row.y + (box + 4.0f) * 0.5f, box, gap);
+    return WrappedPicker(theme, pos.x, width, box, gap);
 }
 
 }  // namespace ui_theme
