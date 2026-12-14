@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fg_state_policy.h"
 #include "lead_controller.h"
 #include "pacing_core_types.h"
 
@@ -24,6 +25,10 @@ void ApplyFeedbackResetRequests() noexcept;
 // only when the newly accepted report contained cadence data.
 bool PollReflexLatencyReport(double effective_interval_us);
 
+// Returns current Reflex AI evidence in the exact current NvAPI producer epoch
+// and bounded report-association horizon, distinguishing a completed zero-AI
+// report (FreshZero) from lost/expired/unowned evidence (Unavailable).
+ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us = nullptr) noexcept;
 // Returns positive AI frame time only while its accepted report remains in the
 // exact current NvAPI producer epoch and bounded report-association horizon.
 double GetCurrentReflexAiFrameTimeUs() noexcept;

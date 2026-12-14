@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 // Repeated options must not overwrite a later GetState status. A new
@@ -155,22 +156,136 @@ inline const char* FgRouteRejection_Text(FgRouteRejection reason) noexcept {
 // ordinary pacing.
 enum class FgOffCapState : uint8_t { Unknown, Off, Presenting };
 
+// Freshness-aware Reflex AI report evidence (feedback.h/.cpp). Distinguishes a
+// completed current-epoch zero-AI report (FreshZero) from lost/expired/unowned
+// telemetry (Unavailable) so missing driver reports cannot trap an AI-only
+// session in FgOffCap.
+enum class ReflexAiEvidence : uint8_t { Unavailable, FreshZero, Positive };
+
 inline FgOffCapState FrameGeneration_ResolveOffCapState(
     int fg_divisor_raw,
     bool mode_known,
     uint32_t mode,
     bool statement_authority,
     int actual_multiplier,
-    bool ever_presenting_in_lifetime) noexcept {
+    bool ever_presenting_in_lifetime,
+    ReflexAiEvidence ai_evidence = ReflexAiEvidence::Unavailable) noexcept {
     if (fg_divisor_raw > 1) return FgOffCapState::Presenting;
     if (mode_known && mode == 0) return FgOffCapState::Off;
-    if (ever_presenting_in_lifetime) return FgOffCapState::Off;
     if (mode_known && (statement_authority || actual_multiplier == 1)) return FgOffCapState::Off;
+    if (ever_presenting_in_lifetime) {
+        if (mode_known || statement_authority || actual_multiplier == 1 ||
+            ai_evidence == ReflexAiEvidence::FreshZero) {
+            return FgOffCapState::Off;
+        }
+        return FgOffCapState::Unknown;
+    }
     return FgOffCapState::Unknown;
 }
 
 inline bool FrameGeneration_ShouldApplyOffCap(int fg_off_cap, FgOffCapState state) noexcept {
     return fg_off_cap > 0 && state == FgOffCapState::Off;
+}
+
+// Pre-poll Reflex latency reports before routing whenever FG runtime capability
+// is present or the current lifetime already observed FG presentation and the
+// divisor is currently 1x (or on fixed refresh with capability). Preserves the
+// one-poll-per-frame invariant while letting an AI-only FG-Off cap observe
+// resuming positive AI reports and exit Idle.
+inline bool FrameGeneration_ShouldPrePollReflex(
+    bool fg_loaded,
+    bool ever_presenting_in_lifetime,
+    int fg_divisor_raw,
+    bool vrr) noexcept {
+    if (fg_loaded) return fg_divisor_raw == 1 || !vrr;
+    return ever_presenting_in_lifetime && fg_divisor_raw == 1;
+}
+
+// Lock-free monotonic lifetime-generation latch. Callers sample
+// `current_generation` BEFORE reading FG evidence; committing
+// `sampled_generation` advances `latched_generation` up to `sampled_generation`
+// only while `current_generation` matches. Even if teardown increments
+// `current_generation` from G to G+1 mid-commit, writing G never equals G+1.
+inline bool FgLifetimeLatch_Mark(
+    std::atomic<uint64_t>* latched_generation,
+    const std::atomic<uint64_t>& current_generation,
+    uint64_t sampled_generation) noexcept {
+    if (!latched_generation || sampled_generation == 0) return false;
+    if (current_generation.load(std::memory_order_acquire) != sampled_generation) return false;
+    uint64_t prev = latched_generation->load(std::memory_order_acquire);
+    while (prev < sampled_generation) {
+        if (current_generation.load(std::memory_order_acquire) != sampled_generation) return false;
+        if (latched_generation->compare_exchange_weak(
+                prev, sampled_generation, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return current_generation.load(std::memory_order_acquire) == sampled_generation;
+        }
+    }
+    return prev == sampled_generation &&
+        current_generation.load(std::memory_order_acquire) == sampled_generation;
+}
+
+inline bool FgLifetimeLatch_IsSet(
+    const std::atomic<uint64_t>& latched_generation,
+    const std::atomic<uint64_t>& current_generation) noexcept {
+    const uint64_t current = current_generation.load(std::memory_order_acquire);
+    return current != 0 && latched_generation.load(std::memory_order_acquire) == current;
+}
+
+// Single-timestamp generation-gated publication (used by NGX CreateFeature(11)
+// under its cold lifecycle lock so an in-flight creation returning after
+// teardown cannot repopulate the new lifetime). Readers only load `timestamp`.
+struct FgGenerationTimestamp {
+    std::atomic<uint64_t> generation{1};
+    std::atomic<int64_t> timestamp{0};
+
+    uint64_t BeginObservation() const noexcept {
+        return generation.load(std::memory_order_acquire);
+    }
+    bool TryPublishLocked(uint64_t sampled_generation, int64_t qpc_now) noexcept {
+        if (sampled_generation == 0 ||
+            generation.load(std::memory_order_relaxed) != sampled_generation) {
+            return false;
+        }
+        timestamp.store(qpc_now > 0 ? qpc_now : 1, std::memory_order_release);
+        return true;
+    }
+    void ClearLocked() noexcept {
+        generation.fetch_add(1, std::memory_order_acq_rel);
+        timestamp.store(0, std::memory_order_release);
+    }
+    int64_t CurrentTimestamp() const noexcept {
+        return timestamp.load(std::memory_order_acquire);
+    }
+    bool IsPublished() const noexcept {
+        return CurrentTimestamp() > 0;
+    }
+};
+
+// Compatibility-mode deferred inference re-arming predicate: when an earlier
+// 3-second confirmation window expired without passive runtime evidence, a
+// later valid NGX FG creation or positive Reflex AI report for the same
+// configured viewport re-arms the deferred confirmation window on Present
+// (never setting immediate presentation).
+inline bool FrameGeneration_ShouldRearmCompatInference(
+    bool compat_mode,
+    bool awaiting_evidence,
+    bool inference_pending,
+    bool legacy_presenting,
+    bool mode_known,
+    uint32_t mode,
+    int configured_generated,
+    uint64_t awaiting_viewport,
+    uint64_t configured_viewport,
+    bool passive_runtime_evidence) noexcept {
+    return compat_mode &&
+        awaiting_evidence &&
+        !inference_pending &&
+        !legacy_presenting &&
+        (!mode_known || mode != 0) &&
+        configured_generated > 0 &&
+        awaiting_viewport != 0 &&
+        awaiting_viewport == configured_viewport &&
+        passive_runtime_evidence;
 }
 
 inline const char* FgOffCapState_Text(FgOffCapState state) noexcept {

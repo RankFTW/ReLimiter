@@ -39,7 +39,9 @@ static double SmoothTransition(double current, double target) {
     return s_ramp_from + (s_ramp_target - s_ramp_from) * t;
 }
 
-int ComputeFGDivisorRaw() {
+int ComputeFGDivisorRaw(bool* out_smooth_motion) {
+    const bool smooth_motion = IsNvSmoothMotionActive();
+    if (out_smooth_motion) *out_smooth_motion = smooth_motion;
     bool presenting = g_fg_presenting.load(std::memory_order_relaxed);
     int mult = g_fg_multiplier.load(std::memory_order_relaxed);
     int actual = g_fg_actual_multiplier.load(std::memory_order_relaxed);
@@ -52,7 +54,7 @@ int ComputeFGDivisorRaw() {
     // Streamline runtime/configured observations.
     DLSSPresets presets = DLSSPresets_Get();
     return FrameGeneration_SelectDivisor(
-        IsNvSmoothMotionActive(),
+        smooth_motion,
         presenting,
         mult,
         actual,

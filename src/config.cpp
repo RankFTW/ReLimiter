@@ -1193,10 +1193,6 @@ void ApplyConfig() {
     VSync_ApplyOpenGL();
     Log_SetLevel(Log_ParseLevel(g_config.log_level.c_str()));
 
-    // Force DMFG passthrough mode when config toggle is enabled
-    if (g_config.dynamic_mfg_passthrough)
-        g_fg_mode.store(2, std::memory_order_relaxed);
-
     Config_ApplyPacingPipeline();
     LOG_INFO("Reflex Sleep bypass: %s (applies while ReLimiter paces a positive cap)",
         PacingPipeline_SleepBypass()?"on":"off");

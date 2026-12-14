@@ -74,6 +74,8 @@ static std::atomic<bool> s_fg_inference_pending{false};
 static std::atomic<int64_t> s_fg_inference_start_qpc{0};
 static std::atomic<bool> s_fg_confirmed_by_getstate{false};
 static std::atomic<uint64_t> s_fg_inference_viewport{0};
+static std::atomic<bool> s_fg_inference_awaiting_evidence{false};
+static std::atomic<uint64_t> s_fg_inference_awaiting_viewport{0};
 static std::atomic<uint64_t> s_configured_viewport{0};
 static std::atomic<uint32_t> s_inference_getstate_call_count{0};
 static std::atomic<uint64_t> s_options_publication_sequence{0};
@@ -134,9 +136,11 @@ static constexpr uint64_t kStatementStalePresents = 4;
 // ── The resolver's published results (besides g_fg_presenting, g_fg_actual_multiplier and g_fg_multiplier) ──
 static std::atomic<bool> s_statement_authority{false};
 static std::atomic<FgRouteRejection> s_route_rejection{FgRouteRejection::NotPresenting};
-// Latched true once FG has presented in the current swapchain lifetime (via Streamline state
-// publication or a non-Smooth-Motion divisor > 1); cleared on Streamline_ResetLifetime().
-static std::atomic<bool> s_ever_presenting_in_lifetime{false};
+// Lifetime-generation-tagged latch: equals s_streamline_lifetime_generation
+// once FG has presented in the current swapchain lifetime (via Streamline state
+// publication or a non-Smooth-Motion divisor > 1). Monotonic so a paused thread
+// from an older lifetime cannot arm a newer lifetime after Streamline_ResetLifetime().
+static std::atomic<uint64_t> s_ever_presenting_lifetime{0};
 
 static FgFacts CurrentFacts() noexcept {
     FgFacts facts;
@@ -175,8 +179,10 @@ static void PublishLocked(const char* why, bool notify = true) noexcept {
     g_fg_multiplier.store(effective.generated, std::memory_order_relaxed);
     g_fg_actual_multiplier.store(effective.actual, std::memory_order_release);
     g_fg_presenting.store(effective.presenting, std::memory_order_relaxed);
-    if (effective.presenting && !s_ever_presenting_in_lifetime.load(std::memory_order_relaxed))
-        s_ever_presenting_in_lifetime.store(true, std::memory_order_release);
+    if (effective.presenting) {
+        const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
+        FgLifetimeLatch_Mark(&s_ever_presenting_lifetime, s_streamline_lifetime_generation, lifetime);
+    }
     s_statement_authority.store(effective.statement_authority, std::memory_order_release);
     s_route_rejection.store(rejection, std::memory_order_release);
     if (previous_presenting == effective.presenting && previous_actual == effective.actual &&
@@ -223,22 +229,34 @@ FgRouteRejection Streamline_RouteRejection() noexcept {
     return s_route_rejection.load(std::memory_order_acquire);
 }
 
-void FrameGeneration_NotePresentingDivisor(int fg_divisor_raw) noexcept {
-    if (fg_divisor_raw > 1 && !IsNvSmoothMotionActive() &&
-        !s_ever_presenting_in_lifetime.load(std::memory_order_relaxed)) {
-        s_ever_presenting_in_lifetime.store(true, std::memory_order_release);
+uint64_t Streamline_CurrentLifetimeGeneration() noexcept {
+    return s_streamline_lifetime_generation.load(std::memory_order_acquire);
+}
+
+bool FrameGeneration_EverPresentingInLifetime() noexcept {
+    return FgLifetimeLatch_IsSet(s_ever_presenting_lifetime, s_streamline_lifetime_generation);
+}
+
+void FrameGeneration_NotePresentingDivisor(
+    uint64_t sampled_lifetime, int fg_divisor_raw, bool smooth_motion) noexcept {
+    if (fg_divisor_raw > 1 && !smooth_motion) {
+        FgLifetimeLatch_Mark(&s_ever_presenting_lifetime, s_streamline_lifetime_generation, sampled_lifetime);
     }
 }
 
 FgOffCapState FrameGeneration_GetOffCapState(int fg_divisor_raw) noexcept {
+    if (fg_divisor_raw > 1) return FgOffCapState::Presenting;
     const bool mode_known = s_fg_mode_observed.load(std::memory_order_acquire);
     const uint32_t mode = static_cast<uint32_t>(
         std::clamp(g_fg_mode.load(std::memory_order_relaxed), 0, 3));
     const bool statement_authority = s_statement_authority.load(std::memory_order_acquire);
     const int actual_multiplier = g_fg_actual_multiplier.load(std::memory_order_acquire);
-    const bool ever_presenting = s_ever_presenting_in_lifetime.load(std::memory_order_acquire);
+    const bool ever_presenting = FrameGeneration_EverPresentingInLifetime();
+    const ReflexAiEvidence ai_evidence =
+        (!mode_known && ever_presenting) ? GetCurrentReflexAiEvidence() : ReflexAiEvidence::Unavailable;
     return FrameGeneration_ResolveOffCapState(
-        fg_divisor_raw, mode_known, mode, statement_authority, actual_multiplier, ever_presenting);
+        fg_divisor_raw, mode_known, mode, statement_authority, actual_multiplier,
+        ever_presenting, ai_evidence);
 }
 
 // Once per Present: the accepted statement of the current lifetime and whether it is fresh.
@@ -282,6 +300,8 @@ static uint64_t GetViewportKey(const void* viewport) noexcept {
 static void CancelDeferredFGInference() noexcept {
     s_fg_inference_pending.store(false, std::memory_order_relaxed);
     s_fg_inference_viewport.store(0, std::memory_order_relaxed);
+    s_fg_inference_awaiting_evidence.store(false, std::memory_order_relaxed);
+    s_fg_inference_awaiting_viewport.store(0, std::memory_order_relaxed);
     s_fg_confirmed_by_getstate.store(false, std::memory_order_relaxed);
     s_inference_getstate_call_count.store(0, std::memory_order_relaxed);
 }
@@ -291,6 +311,8 @@ static void BeginDeferredFGInference(
     bool compatibility_mode) noexcept {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    s_fg_inference_awaiting_evidence.store(false, std::memory_order_relaxed);
+    s_fg_inference_awaiting_viewport.store(0, std::memory_order_relaxed);
     s_fg_inference_viewport.store(viewport_key, std::memory_order_relaxed);
     s_fg_inference_start_qpc.store(now.QuadPart, std::memory_order_relaxed);
     s_inference_getstate_call_count.store(0, std::memory_order_relaxed);
@@ -367,26 +389,22 @@ __declspec(noinline) static sl_Result SetOptionsBody(
                 *reinterpret_cast<const uint32_t*>(
                     reinterpret_cast<const uint8_t*>(opts) + 32),
                 3u);
-            bool mode_changed = false;
-
-            // Only update g_fg_mode from Streamline if the user hasn't manually
-            // enabled Dynamic MFG passthrough. The user toggle takes priority.
-            if (!g_config.dynamic_mfg_passthrough) {
-                const uint32_t s_prev_mode = s_fg_mode_observed.load(std::memory_order_relaxed)
-                    ? static_cast<uint32_t>(g_fg_mode.load(std::memory_order_relaxed)) : UINT32_MAX;
-                mode_changed = mode != s_prev_mode;
-                g_fg_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
-                s_fg_mode_observed.store(true, std::memory_order_release);
-                if (mode_changed) {
-                    const char* mode_str = (mode == 0) ? "Off"
-                                         : (mode == 1) ? "On"
-                                         : (mode == 2) ? "Auto"
-                                         : (mode == 3) ? "Dynamic"
-                                         : "Unknown";
-                    LOG_INFO("DLSSG mode changed: %u -> %u (%s)",
-                             s_prev_mode == UINT32_MAX ? 0 : s_prev_mode, mode, mode_str);
-                    OnFGStateChange();
-                }
+            // Always record the application's observed DLSSG mode; DMFG routing
+            // override lives in IsDmfgActive() and stays separate from app state.
+            const uint32_t s_prev_mode = s_fg_mode_observed.load(std::memory_order_relaxed)
+                ? static_cast<uint32_t>(g_fg_mode.load(std::memory_order_relaxed)) : UINT32_MAX;
+            const bool mode_changed = mode != s_prev_mode;
+            g_fg_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
+            s_fg_mode_observed.store(true, std::memory_order_release);
+            if (mode_changed) {
+                const char* mode_str = (mode == 0) ? "Off"
+                                     : (mode == 1) ? "On"
+                                     : (mode == 2) ? "Auto"
+                                     : (mode == 3) ? "Dynamic"
+                                     : "Unknown";
+                LOG_INFO("DLSSG mode changed: %u -> %u (%s)",
+                         s_prev_mode == UINT32_MAX ? 0 : s_prev_mode, mode, mode_str);
+                OnFGStateChange();
             }
             ApplyExplicitFGModeTransition(mode_changed, mode);
 
@@ -670,23 +688,20 @@ __declspec(noinline) static sl_Result SetOptionsCompatBody(
                 *reinterpret_cast<const uint32_t*>(
                     reinterpret_cast<const uint8_t*>(opts) + 32),
                 3u);
-            bool mode_changed = false;
-            if (!g_config.dynamic_mfg_passthrough) {
-                const uint32_t s_prev_mode = s_fg_mode_observed.load(std::memory_order_relaxed)
-                    ? static_cast<uint32_t>(g_fg_mode.load(std::memory_order_relaxed)) : UINT32_MAX;
-                mode_changed = mode != s_prev_mode;
-                g_fg_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
-                s_fg_mode_observed.store(true, std::memory_order_release);
-                if (mode_changed) {
-                    const char* mode_str = (mode == 0) ? "Off"
-                                         : (mode == 1) ? "On"
-                                         : (mode == 2) ? "Auto"
-                                         : (mode == 3) ? "Dynamic"
-                                         : "Unknown";
-                    LOG_INFO("DLSSG mode changed (compat): %u -> %u (%s)",
-                             s_prev_mode == UINT32_MAX ? 0 : s_prev_mode, mode, mode_str);
-                    OnFGStateChange();
-                }
+            const uint32_t s_prev_mode = s_fg_mode_observed.load(std::memory_order_relaxed)
+                ? static_cast<uint32_t>(g_fg_mode.load(std::memory_order_relaxed)) : UINT32_MAX;
+            const bool mode_changed = mode != s_prev_mode;
+            g_fg_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
+            s_fg_mode_observed.store(true, std::memory_order_release);
+            if (mode_changed) {
+                const char* mode_str = (mode == 0) ? "Off"
+                                     : (mode == 1) ? "On"
+                                     : (mode == 2) ? "Auto"
+                                     : (mode == 3) ? "Dynamic"
+                                     : "Unknown";
+                LOG_INFO("DLSSG mode changed (compat): %u -> %u (%s)",
+                         s_prev_mode == UINT32_MAX ? 0 : s_prev_mode, mode, mode_str);
+                OnFGStateChange();
             }
             ApplyExplicitFGModeTransition(mode_changed, mode);
 
@@ -749,6 +764,11 @@ bool Streamline_HasModeData() {
 
 void Streamline_ResetLifetime() {
     StreamlineHandoff_Invalidate("streamline_lifetime_reset");
+    // Clear NGX creation and Reflex AI evidence BEFORE bumping the lifetime
+    // generation so any reader that observes the new generation cannot read
+    // stale NGX or AI evidence from the previous swapchain lifetime.
+    NGXHooks_ClearFGCreated();
+    ResetReflexAiEvidence();
     s_streamline_lifetime_generation.fetch_add(1, std::memory_order_acq_rel);
     const uint64_t write_sequence = BeginOptionsStateWrite();
     s_setoptions_ever_called.store(false, std::memory_order_relaxed);
@@ -757,6 +777,8 @@ void Streamline_ResetLifetime() {
     s_fg_inference_pending.store(false, std::memory_order_relaxed);
     s_fg_inference_start_qpc.store(0, std::memory_order_relaxed);
     s_fg_inference_viewport.store(0, std::memory_order_relaxed);
+    s_fg_inference_awaiting_evidence.store(false, std::memory_order_relaxed);
+    s_fg_inference_awaiting_viewport.store(0, std::memory_order_relaxed);
     s_fg_confirmed_by_getstate.store(false, std::memory_order_relaxed);
     s_inference_getstate_call_count.store(0, std::memory_order_relaxed);
     s_fg_mode_observed.store(false, std::memory_order_release);
@@ -767,11 +789,9 @@ void Streamline_ResetLifetime() {
     s_legacy_actual.store(0, std::memory_order_relaxed);
     s_statement_accepted.store(0, std::memory_order_relaxed);
     s_statement_fresh.store(false, std::memory_order_relaxed);
-    s_ever_presenting_in_lifetime.store(false, std::memory_order_release);
     g_fg_active.store(false, std::memory_order_relaxed);
     PublishLocked("lifetime reset", false);
     EndOptionsStateWrite(write_sequence);
-    NGXHooks_ClearFGCreated();
 }
 
 void StreamlineCompat_Poll() {
@@ -832,8 +852,60 @@ static void CheckDeferredInference() {
         s_fg_inference_start_qpc.load(std::memory_order_relaxed);
     const uint64_t expected_viewport =
         s_fg_inference_viewport.load(std::memory_order_relaxed);
+    const bool awaiting_evidence =
+        s_fg_inference_awaiting_evidence.load(std::memory_order_acquire);
+    const uint64_t awaiting_viewport =
+        s_fg_inference_awaiting_viewport.load(std::memory_order_relaxed);
+    const bool legacy_presenting =
+        s_legacy_presenting.load(std::memory_order_relaxed);
+    const bool mode_known =
+        s_fg_mode_observed.load(std::memory_order_acquire);
+    const uint32_t mode = static_cast<uint32_t>(
+        std::clamp(g_fg_mode.load(std::memory_order_relaxed), 0, 3));
+    const int configured_generated =
+        s_configured_generated.load(std::memory_order_relaxed);
+    const uint64_t configured_viewport =
+        s_configured_viewport.load(std::memory_order_relaxed);
     s_options_state_readers.fetch_sub(1, std::memory_order_release);
-    if (!pending || expected_start <= 0 || !expected_viewport) return;
+
+    // Late passive runtime evidence in compatibility mode: if an earlier
+    // confirmation window expired without NGX/AI evidence and a valid
+    // CreateFeature(11) or Reflex AI report arrives later for the same
+    // configuration, re-arm the deferred confirmation window on Present while
+    // keeping immediate presentation disabled.
+    if (!pending) {
+        if (awaiting_evidence && g_config.streamline_compat) {
+            const bool passive_runtime_evidence =
+                NGXHooks_IsFGCreated() || GetCurrentReflexAiFrameTimeUs() > 0.0;
+            if (FrameGeneration_ShouldRearmCompatInference(
+                    g_config.streamline_compat, awaiting_evidence, pending,
+                    legacy_presenting, mode_known, mode, configured_generated,
+                    awaiting_viewport, configured_viewport,
+                    passive_runtime_evidence)) {
+                const uint64_t write_sequence = BeginOptionsStateWrite();
+                const bool fresh_evidence =
+                    NGXHooks_IsFGCreated() || GetCurrentReflexAiFrameTimeUs() > 0.0;
+                const uint64_t current_awaiting_vp =
+                    s_fg_inference_awaiting_viewport.load(std::memory_order_relaxed);
+                if (FrameGeneration_ShouldRearmCompatInference(
+                        g_config.streamline_compat,
+                        s_fg_inference_awaiting_evidence.load(std::memory_order_relaxed),
+                        s_fg_inference_pending.load(std::memory_order_relaxed),
+                        s_legacy_presenting.load(std::memory_order_relaxed),
+                        s_fg_mode_observed.load(std::memory_order_acquire),
+                        static_cast<uint32_t>(std::clamp(g_fg_mode.load(std::memory_order_relaxed), 0, 3)),
+                        s_configured_generated.load(std::memory_order_relaxed),
+                        current_awaiting_vp,
+                        s_configured_viewport.load(std::memory_order_relaxed),
+                        fresh_evidence)) {
+                    BeginDeferredFGInference(current_awaiting_vp, true);
+                }
+                EndOptionsStateWrite(write_sequence);
+            }
+        }
+        return;
+    }
+    if (expected_start <= 0 || !expected_viewport) return;
 
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
@@ -873,6 +945,8 @@ static void CheckDeferredInference() {
                 s_legacy_presenting.store(true, std::memory_order_relaxed);
                 promoted = true;
             } else {
+                s_fg_inference_awaiting_viewport.store(expected_viewport, std::memory_order_relaxed);
+                s_fg_inference_awaiting_evidence.store(true, std::memory_order_release);
                 compat_without_evidence = true;
             }
         }

@@ -90,6 +90,9 @@ static std::atomic<uint32_t> s_latest_reflex_release_producer_epoch{ 0 };
 static std::atomic<int64_t> s_latest_reflex_release_qpc{ 0 };
 static std::atomic<uint64_t> s_reflex_ai_frame_id{ 0 };
 static std::atomic<uint32_t> s_reflex_ai_producer_epoch{ 0 };
+static std::atomic<double>   s_reflex_ai_authoritative_us{ 0.0 };
+static std::atomic<uint64_t> s_reflex_ai_floor_frame_id{ 0 };
+static std::atomic<uint32_t> s_reflex_ai_floor_producer_epoch{ 0 };
 static std::atomic<uint64_t> s_reflex_ai_evidence_generation{ 0 };
 
 static std::atomic<uint32_t> s_reflex_feedback_generation{ 1 };
@@ -436,6 +439,9 @@ void ApplyFeedbackResetRequests() noexcept
         s_latest_reflex_release_qpc.store(0, std::memory_order_relaxed);
         s_reflex_ai_frame_id.store(0, std::memory_order_release);
         s_reflex_ai_producer_epoch.store(0, std::memory_order_relaxed);
+        s_reflex_ai_authoritative_us.store(0.0, std::memory_order_relaxed);
+        s_reflex_ai_floor_frame_id.store(0, std::memory_order_release);
+        s_reflex_ai_floor_producer_epoch.store(0, std::memory_order_release);
         g_reflex_ai_frame_time_us.store(0.0, std::memory_order_relaxed);
         // Keep the observation sequence monotonic across producer lifetimes.
         // Feedback generation and producer epoch reject stale payloads
@@ -1022,13 +1028,28 @@ static bool TryIngestReflexLatency(double effective_interval_us) {
         g_reflex_gpu_active_us.store(
             static_cast<double>(r.gpuActiveRenderTimeUs),
             std::memory_order_relaxed);
-        g_reflex_ai_frame_time_us.store(
-            static_cast<double>(r.aiFrameTimeUs),
-            std::memory_order_relaxed);
-        s_reflex_ai_producer_epoch.store(
-            sample_producer_epoch,
-            std::memory_order_relaxed);
-        s_reflex_ai_frame_id.store(r.frameID, std::memory_order_release);
+        // Reject delayed driver reports whose frameID predates the most recent
+        // AI reset on the same NvAPI producer epoch, and require an owned
+        // post-flush release match before updating authoritative AI evidence.
+        const uint32_t ai_floor_epoch =
+            s_reflex_ai_floor_producer_epoch.load(std::memory_order_acquire);
+        const uint64_t ai_floor_frame_id =
+            s_reflex_ai_floor_frame_id.load(std::memory_order_acquire);
+        const bool above_ai_floor =
+            ai_floor_epoch == 0 ||
+            ai_floor_epoch != sample_producer_epoch ||
+            r.frameID > ai_floor_frame_id;
+        if (above_ai_floor) {
+            const double ai_us = static_cast<double>(r.aiFrameTimeUs);
+            g_reflex_ai_frame_time_us.store(ai_us, std::memory_order_relaxed);
+            if (owned_sleep_sample.matched) {
+                s_reflex_ai_authoritative_us.store(ai_us, std::memory_order_relaxed);
+                s_reflex_ai_producer_epoch.store(
+                    sample_producer_epoch,
+                    std::memory_order_relaxed);
+                s_reflex_ai_frame_id.store(r.frameID, std::memory_order_release);
+            }
+        }
         g_reflex_cpu_latency_us.store(
             sample_cpu_active_us,
             std::memory_order_relaxed);
@@ -1211,18 +1232,52 @@ void ResetFeedbackProducerLifecycle() noexcept {
     // display or reuse the old producer while the scheduler applies the reset.
     s_latest_reflex_release_frame_id.store(0, std::memory_order_release);
     s_reflex_ai_frame_id.store(0, std::memory_order_release);
+    s_reflex_ai_authoritative_us.store(0.0, std::memory_order_relaxed);
     g_reflex_ai_frame_time_us.store(0.0, std::memory_order_relaxed);
 }
 
 void ResetReflexAiEvidence() noexcept {
     s_reflex_ai_evidence_generation.fetch_add(1, std::memory_order_acq_rel);
+    const uint32_t current_epoch =
+        FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain::NvApiFrame);
+    if (current_epoch != 0) {
+        uint64_t floor_fid = 0;
+        const uint64_t release_fid =
+            s_latest_reflex_release_frame_id.load(std::memory_order_acquire);
+        const uint32_t release_epoch =
+            s_latest_reflex_release_producer_epoch.load(std::memory_order_relaxed);
+        if (release_epoch == current_epoch && release_fid > floor_fid) {
+            floor_fid = release_fid;
+        }
+        const uint64_t ai_fid =
+            s_reflex_ai_frame_id.load(std::memory_order_acquire);
+        const uint32_t ai_epoch =
+            s_reflex_ai_producer_epoch.load(std::memory_order_relaxed);
+        if (ai_epoch == current_epoch && ai_fid > floor_fid) {
+            floor_fid = ai_fid;
+        }
+        const uint32_t prev_floor_epoch =
+            s_reflex_ai_floor_producer_epoch.load(std::memory_order_acquire);
+        const uint64_t prev_floor_fid =
+            s_reflex_ai_floor_frame_id.load(std::memory_order_acquire);
+        if (prev_floor_epoch == current_epoch && prev_floor_fid > floor_fid) {
+            floor_fid = prev_floor_fid;
+        }
+        s_reflex_ai_floor_frame_id.store(floor_fid, std::memory_order_release);
+        s_reflex_ai_floor_producer_epoch.store(current_epoch, std::memory_order_release);
+    }
     s_reflex_ai_frame_id.store(0, std::memory_order_release);
     s_reflex_ai_producer_epoch.store(0, std::memory_order_relaxed);
+    s_reflex_ai_authoritative_us.store(0.0, std::memory_order_relaxed);
     g_reflex_ai_frame_time_us.store(0.0, std::memory_order_relaxed);
+    s_reflex_ai_evidence_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
-double GetCurrentReflexAiFrameTimeUs() noexcept {
-    if (IsFeedbackResetPending()) return 0.0;
+ReflexAiEvidence GetCurrentReflexAiEvidence(double* out_ai_us) noexcept {
+    if (out_ai_us) *out_ai_us = 0.0;
+    if (IsFeedbackResetPending()) return ReflexAiEvidence::Unavailable;
+    const uint64_t gen_before =
+        s_reflex_ai_evidence_generation.load(std::memory_order_acquire);
     const uint64_t ai_frame_id =
         s_reflex_ai_frame_id.load(std::memory_order_acquire);
     const uint64_t release_frame_id =
@@ -1236,6 +1291,12 @@ double GetCurrentReflexAiFrameTimeUs() noexcept {
             FrameIdentityDomain::NvApiFrame);
     const int64_t release_qpc =
         s_latest_reflex_release_qpc.load(std::memory_order_relaxed);
+    const double ai_us =
+        s_reflex_ai_authoritative_us.load(std::memory_order_relaxed);
+    if (gen_before !=
+        s_reflex_ai_evidence_generation.load(std::memory_order_acquire)) {
+        return ReflexAiEvidence::Unavailable;
+    }
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     if (ai_frame_id == 0 || release_frame_id < ai_frame_id ||
@@ -1246,9 +1307,20 @@ double GetCurrentReflexAiFrameTimeUs() noexcept {
         release_qpc <= 0 || now.QuadPart < release_qpc ||
         qpc_to_us(now.QuadPart - release_qpc) >=
             MARKER_FLOW_TIMEOUT_US) {
-        return 0.0;
+        return ReflexAiEvidence::Unavailable;
     }
-    return g_reflex_ai_frame_time_us.load(std::memory_order_relaxed);
+    if (std::isfinite(ai_us) && ai_us > 0.0) {
+        if (out_ai_us) *out_ai_us = ai_us;
+        return ReflexAiEvidence::Positive;
+    }
+    return ReflexAiEvidence::FreshZero;
+}
+
+double GetCurrentReflexAiFrameTimeUs() noexcept {
+    double ai_us = 0.0;
+    return GetCurrentReflexAiEvidence(&ai_us) == ReflexAiEvidence::Positive
+        ? ai_us
+        : 0.0;
 }
 
 void DiscardReflexFrameTimeSamples() noexcept {

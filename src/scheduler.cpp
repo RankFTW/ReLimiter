@@ -681,6 +681,38 @@ static void ObserveCollisionGuard(double fg_divisor, bool ordered, bool gpu_queu
     s_logged_collision_guard = guard;
 }
 
+static void ResetFgOffCapLogState() noexcept
+{
+    s_fg_off_cap_log_active = false;
+    s_fg_off_cap_log_dmfg = false;
+    s_fg_off_cap_log_fps = 0;
+}
+
+static void LogFgOffCapTransition(
+    bool dmfg,
+    bool active,
+    int fg_off_cap,
+    int fg_divisor_raw,
+    FgOffCapState state) noexcept
+{
+    const int effective_cap = active ? fg_off_cap : 0;
+    if (active == s_fg_off_cap_log_active &&
+        effective_cap == s_fg_off_cap_log_fps &&
+        (!active || dmfg == s_fg_off_cap_log_dmfg)) {
+        return;
+    }
+    s_fg_off_cap_log_active = active;
+    s_fg_off_cap_log_dmfg = dmfg;
+    s_fg_off_cap_log_fps = effective_cap;
+    LOG_INFO("Scheduler: %s %s (cap=%d fps, divisor=%d, fg_off_state=%s, fg_cap=%d)",
+             dmfg ? "DMFG FG-Off cap" : "FG-Off cap",
+             active ? "active" : "inactive",
+             effective_cap,
+             fg_divisor_raw,
+             FgOffCapState_Text(state),
+             fg_off_cap);
+}
+
 // Controller lifecycle. The generation bumps only on API change,
 // identity-domain (trigger/route) change and producer-epoch change here;
 // Flush(FLUSH_ALL) bumps it for API change, full swapchain teardown and
@@ -714,6 +746,7 @@ static void ApplyLifecycle(SchedulerTrigger trigger, PacingSourceMarker marker) 
         MarkerStamps_Reset();
         s_period_tracker.Forget();
         s_driver_sleep_index = 0;
+        ResetFgOffCapLogState();
         ResetFeedbackAccumulators();
         ApplyFeedbackResetRequests();
         if (s_stage_initialized) {
@@ -959,31 +992,6 @@ static void RunPassthrough(
     PublishPacingStatus(status);
 }
 
-static void LogFgOffCapTransition(
-    bool dmfg,
-    bool active,
-    int fg_off_cap,
-    int fg_divisor_raw,
-    FgOffCapState state) noexcept
-{
-    const int effective_cap = active ? fg_off_cap : 0;
-    if (active == s_fg_off_cap_log_active &&
-        effective_cap == s_fg_off_cap_log_fps &&
-        (!active || dmfg == s_fg_off_cap_log_dmfg)) {
-        return;
-    }
-    s_fg_off_cap_log_active = active;
-    s_fg_off_cap_log_dmfg = dmfg;
-    s_fg_off_cap_log_fps = effective_cap;
-    LOG_INFO("Scheduler: %s %s (cap=%d fps, divisor=%d, fg_off_state=%s, fg_cap=%d)",
-             dmfg ? "DMFG FG-Off cap" : "FG-Off cap",
-             active ? "active" : "inactive",
-             effective_cap,
-             fg_divisor_raw,
-             FgOffCapState_Text(state),
-             fg_off_cap);
-}
-
 // ── DMFG (mode Off): passthrough or its internal caps, unchanged ──
 static void RunDmfg(
     uint64_t frameID,
@@ -1016,6 +1024,7 @@ static void RunDmfg(
             key, trigger, marker, SchedulerCadenceRegime::DmfgBackground, bg_fps);
         double bg_interval_us = 0.0;
         int64_t wake_target = 0;
+        int64_t own_sleep_start = 0;
         bool slept = false;
         if (bg_fps > 0) {
             bg_interval_us = 1000000.0 / static_cast<double>(bg_fps);
@@ -1023,12 +1032,19 @@ static void RunDmfg(
             if (s_prev_enforcement_ts > 0) {
                 const double remaining = bg_interval_us - qpc_to_us(now_qpc - s_prev_enforcement_ts);
                 if (remaining > 500.0) {
+                    own_sleep_start = now_qpc;
                     wake_target = now_qpc + us_to_qpc(remaining);
                     slept = TryOwnSleep(wake_target);
                 }
             }
         }
         const int64_t release = QpcNow();
+        if (trigger == SchedulerTrigger::NvApiMarker && nvapi_producer_epoch != 0 &&
+            nvapi_producer_epoch == FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain::NvApiFrame)) {
+            const double own_sleep_us = (slept && own_sleep_start != 0 && release > own_sleep_start)
+                ? qpc_to_us(release - own_sleep_start) : 0.0;
+            PublishReflexOwnedSleep(frameID, nvapi_producer_epoch, marker, own_sleep_us);
+        }
         s_prev_enforcement_ts = release;
         PublishCadence(cadence_context, release);
         if (!PacingTelemetry_Active()) return;
@@ -1045,8 +1061,11 @@ static void RunDmfg(
     }
 
     // ── DMFG FG-Off FPS cap ──
-    const int fg_divisor_raw = ComputeFGDivisorRaw();
-    FrameGeneration_NotePresentingDivisor(fg_divisor_raw);
+    const uint64_t fg_lifetime = Streamline_CurrentLifetimeGeneration();
+    bool fg_smooth_motion = false;
+    const int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
+    FrameGeneration_NotePresentingDivisor(fg_lifetime, fg_divisor_raw, fg_smooth_motion);
+    FrameSplitting_PublishFgDivisor(fg_divisor_raw);
     const int fg_off_cap = g_fg_off_fps.load(std::memory_order_relaxed);
     const FgOffCapState fg_off_state = FrameGeneration_GetOffCapState(fg_divisor_raw);
     const bool fg_off_active = FrameGeneration_ShouldApplyOffCap(fg_off_cap, fg_off_state);
@@ -1068,10 +1087,11 @@ static void RunDmfg(
             }
         }
         const int64_t release = QpcNow();
-        if (own_sleep_start != 0 && nvapi_producer_epoch != 0 &&
+        if (trigger == SchedulerTrigger::NvApiMarker && nvapi_producer_epoch != 0 &&
             nvapi_producer_epoch == FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain::NvApiFrame)) {
-            PublishReflexOwnedSleep(frameID, nvapi_producer_epoch, marker,
-                qpc_to_us(release - own_sleep_start));
+            const double own_sleep_us = (slept && own_sleep_start != 0 && release > own_sleep_start)
+                ? qpc_to_us(release - own_sleep_start) : 0.0;
+            PublishReflexOwnedSleep(frameID, nvapi_producer_epoch, marker, own_sleep_us);
         }
         if (s_prev_enforcement_ts > 0) {
             const double frame_time_us = qpc_to_us(release - s_prev_enforcement_ts);
@@ -1095,6 +1115,12 @@ static void RunDmfg(
     const SchedulerCadenceContext cadence_context = GetCadenceContext(
         key, trigger, marker, SchedulerCadenceRegime::Dmfg);
     const int64_t release = QpcNow();
+    // Publish zero owned wait so Reflex AI feedback can match completed frames
+    // during cold DMFG passthrough (same provenance rule as RunPassthrough).
+    if (trigger == SchedulerTrigger::NvApiMarker && nvapi_producer_epoch != 0 &&
+        nvapi_producer_epoch == FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain::NvApiFrame)) {
+        PublishReflexOwnedSleep(frameID, nvapi_producer_epoch, marker, 0.0);
+    }
     const double control_ft = s_prev_enforcement_ts > 0
         ? qpc_to_us(release - s_prev_enforcement_ts) : 0.0;
     s_prev_enforcement_ts = release;
@@ -1882,6 +1908,7 @@ void OnMarker(
     if (suspended) {
         runtime.swapchain_valid = false;
         ResetUnifiedLaw();
+        ResetFgOffCapLogState();
         const PacingPipelineSnapshot pipeline = ResolvePipeline(trigger, config, runtime);
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger),
             trigger, marker, SchedulerCadenceRegime::Suspended), pipeline, 0, 1.0);
@@ -1913,24 +1940,30 @@ void OnMarker(
         return;
     }
 
-    // One Reflex report poll per frame while frame generation is loaded:
-    // here, before routing, while its divisor is unconfirmed (the report's AI
-    // frame time is evidence for it) or on a fixed refresh; otherwise after a
-    // frame's plan, or at the VRR passthrough exits below, which plan nothing.
-    int fg_divisor_raw = ComputeFGDivisorRaw();
+    // One Reflex report poll per frame while frame generation is loaded or
+    // already observed presenting in this lifetime: here, before routing, while
+    // its divisor is 1x (so an AI-only FG-Off cap can always observe a resuming
+    // positive AI report) or on a fixed refresh with capability; otherwise
+    // after a frame's plan, or at the VRR passthrough exits below.
+    uint64_t fg_lifetime = Streamline_CurrentLifetimeGeneration();
+    bool fg_smooth_motion = false;
+    int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
     const bool fg_loaded = IsFGDllLoaded();
-    const bool polled_before_routing = fg_loaded && (fg_divisor_raw == 1 || !runtime.vrr);
+    const bool fg_ever_presenting = FrameGeneration_EverPresentingInLifetime();
+    const bool polled_before_routing = FrameGeneration_ShouldPrePollReflex(
+        fg_loaded, fg_ever_presenting, fg_divisor_raw, runtime.vrr);
     if (polled_before_routing) {
         PollReflexLatencyReport(ReportFeedbackIntervalUs());
-        fg_divisor_raw = ComputeFGDivisorRaw();
+        fg_lifetime = Streamline_CurrentLifetimeGeneration();
+        fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
     }
-    FrameGeneration_NotePresentingDivisor(fg_divisor_raw);
+    FrameGeneration_NotePresentingDivisor(fg_lifetime, fg_divisor_raw, fg_smooth_motion);
     FrameSplitting_PublishFgDivisor(fg_divisor_raw);
     // This is a resolved scheduler observation, not native-gate actuation;
     // the native gate and GPU readiness read it.
     NativeGate_ObserveFrameGeneration(fg_divisor_raw, FrameTimeline_CurrentControllerGeneration());
     runtime.fg_presenting = fg_divisor_raw > 1;
-    runtime.fg_smooth_motion = runtime.fg_presenting && IsNvSmoothMotionActive();
+    runtime.fg_smooth_motion = runtime.fg_presenting && fg_smooth_motion;
     runtime.native_context_blocked = PCL_MarkersFlowing();
     runtime.fg_dynamic = runtime.fg_presenting && !runtime.fg_smooth_motion &&
         Streamline_RouteRejection() == FgRouteRejection::Dynamic;
@@ -1983,7 +2016,8 @@ void OnMarker(
                                            double fg_divisor, const PacingPipelineSnapshot& pipeline) noexcept {
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger), trigger, marker, regime, cap_fps),
             pipeline, extra_flags, fg_divisor);
-        if (fg_loaded && !polled_before_routing) PollReflexLatencyReport(ReportFeedbackIntervalUs());
+        if ((fg_loaded || fg_ever_presenting) && !polled_before_routing)
+            PollReflexLatencyReport(ReportFeedbackIntervalUs());
     };
 
     // ── Idle caps: OLED Care, background, FG-off (grid in Idle mode, L = 0) ──
@@ -2040,7 +2074,8 @@ void OnMarker(
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger), trigger,
             marker, input.regime, input.target_fps), ResolvePipeline(trigger, config, runtime),
             input.extra_flags, input.fg_divisor);
-        if (fg_loaded && !polled_before_routing) PollReflexLatencyReport(ReportFeedbackIntervalUs());
+        if ((fg_loaded || fg_ever_presenting) && !polled_before_routing)
+            PollReflexLatencyReport(ReportFeedbackIntervalUs());
         return;
     }
     // Test mode reflex_only: ReLimiter paces nothing whatever the saved cap and the timing regime (the cap is not
@@ -2116,7 +2151,8 @@ void OnMarker(
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger), trigger,
             marker, input.regime, target_fps), ResolvePipeline(trigger, config, runtime),
             0, input.fg_divisor);
-        if (fg_loaded && !polled_before_routing) PollReflexLatencyReport(ReportFeedbackIntervalUs());
+        if ((fg_loaded || fg_ever_presenting) && !polled_before_routing)
+            PollReflexLatencyReport(ReportFeedbackIntervalUs());
         return;
     }
     input.regime = SchedulerCadenceRegime::Vrr;

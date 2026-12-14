@@ -45,9 +45,13 @@ bool Streamline_StatementAuthority() noexcept;
 FgRouteRejection Streamline_RouteRejection() noexcept;
 
 // Current-lifetime evidence for the FG-Off FPS cap (fg_state_policy.h).
-// NotePresentingDivisor records any real FG divisor (>1, excluding Smooth Motion)
-// observed in the current swapchain lifetime; cleared by Streamline_ResetLifetime().
-void FrameGeneration_NotePresentingDivisor(int fg_divisor_raw) noexcept;
+// Callers sample Streamline_CurrentLifetimeGeneration() BEFORE reading the
+// divisor and Smooth Motion flag so NotePresentingDivisor can commit
+// conditionally without racing Streamline_ResetLifetime().
+uint64_t Streamline_CurrentLifetimeGeneration() noexcept;
+bool FrameGeneration_EverPresentingInLifetime() noexcept;
+void FrameGeneration_NotePresentingDivisor(
+    uint64_t sampled_lifetime, int fg_divisor_raw, bool smooth_motion) noexcept;
 FgOffCapState FrameGeneration_GetOffCapState(int fg_divisor_raw) noexcept;
 
 // Returns true if broad FG runtime capability is present (loaded FG runtime DLL or
@@ -92,7 +96,9 @@ inline void FrameGeneration_OnPresent() {}
 inline void Streamline_RecordReflexSyncStatement(uint32_t, bool) noexcept {}
 inline bool Streamline_StatementAuthority() noexcept { return false; }
 inline FgRouteRejection Streamline_RouteRejection() noexcept { return FgRouteRejection::NotPresenting; }
-inline void FrameGeneration_NotePresentingDivisor(int) noexcept {}
+inline uint64_t Streamline_CurrentLifetimeGeneration() noexcept { return 0; }
+inline bool FrameGeneration_EverPresentingInLifetime() noexcept { return false; }
+inline void FrameGeneration_NotePresentingDivisor(uint64_t, int, bool) noexcept {}
 inline FgOffCapState FrameGeneration_GetOffCapState(int) noexcept { return FgOffCapState::Unknown; }
 inline bool IsFGDllLoaded() { return false; }
 inline bool IsDmfgSession() { return false; }

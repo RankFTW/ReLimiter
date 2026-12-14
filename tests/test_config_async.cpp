@@ -2538,7 +2538,9 @@ void TestIniWritesExactlyTheKeysThatExist() {
     for (const OsdToggle& toggle : osd_toggles)
         CHECK(g_config.*(toggle.config_field) == (std::strcmp(toggle.config_key, "osd_show_fps") != 0));
 #ifdef _WIN64
-    g_fg_mode.store(0); // dynamic_mfg_passthrough took the mode over
+    // dynamic_mfg_passthrough is a routing override (IsDmfgActive) and must
+    // leave the observed application FG mode (g_fg_mode) untouched.
+    CHECK(g_fg_mode.load() == 0);
 #endif
     ReleaseStart();CHECK(OwnerShutdown());
     const Fields saved = SectionFields(local_path, "FrameLimiter");
@@ -2547,7 +2549,7 @@ void TestIniWritesExactlyTheKeysThatExist() {
     Relaunch();
     CHECK(SectionFields(local_path, "FrameLimiter") == saved);
 #ifdef _WIN64
-    g_fg_mode.store(0);
+    CHECK(g_fg_mode.load() == 0);
 #endif
     ReleaseStart();CHECK(OwnerShutdown());
     CHECK(SectionFields(local_path, "FrameLimiter") == saved);
@@ -3056,6 +3058,23 @@ void TestUiThemeValidationAndSave() {
     CHECK(Value(local_path, "FrameLimiter", "ui_theme") == "5");
     ReleaseStart();CHECK(OwnerShutdown());
 }
+
+// Enabling dynamic_mfg_passthrough must not clobber the observed Streamline
+// application mode (g_fg_mode), so explicit SetOptions(Off) still qualifies
+// for FG-Off capping under manual DMFG.
+void TestDynamicMfgPassthroughPreservesObservedFgMode() {
+#ifdef _WIN64
+    g_fg_mode.store(0, std::memory_order_relaxed);
+    Reset(false, false, {{"config_version", "8"}, {"dynamic_mfg_passthrough", "true"}});
+    CHECK(g_config.dynamic_mfg_passthrough);
+    CHECK(g_fg_mode.load(std::memory_order_relaxed) == 0);
+    g_fg_mode.store(1, std::memory_order_relaxed);
+    ApplyConfig();
+    CHECK(g_fg_mode.load(std::memory_order_relaxed) == 1);
+    g_fg_mode.store(0, std::memory_order_relaxed);
+    ReleaseStart();CHECK(OwnerShutdown());
+#endif
+}
 } // namespace config_test
 
 int main() {
@@ -3104,6 +3123,7 @@ int main() {
     TestSyncSaveAndReloadDrainQueuedWritesFirst();
     TestStoppedEntryPointsDoNoIo();
     TestUiThemeValidationAndSave();
+    TestDynamicMfgPassthroughPreservesObservedFgMode();
     TestImmutableCoalescingAndDestinations();
     TestBlockedIOTimeoutAndInFlightReplacement();
     TestFailedOnlyRetry(true, false);

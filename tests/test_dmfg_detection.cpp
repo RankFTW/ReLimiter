@@ -208,21 +208,100 @@ static bool run_fg_off_cap_state_tests() {
             s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
             fail("Streamline 2x -> 1x -> 2x transition");
     }
-    // Transition 2x -> 1x -> 2x without Streamline (mode_known=false, ever_presenting=true).
+    // Transition 2x -> 1x -> 2x without Streamline (mode_known=false, ever_presenting=true):
+    // Fresh zero AI report confirms Off; lost/unavailable AI report stays Unknown so
+    // missing telemetry cannot trap the session at the FG-Off cap.
     {
-        const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(2, false, 0, false, 0, true);
-        const FgOffCapState s2 = FrameGeneration_ResolveOffCapState(1, false, 0, false, 0, true);
-        const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(2, false, 0, false, 0, true);
+        const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(
+            2, false, 0, false, 0, true, ReflexAiEvidence::Positive);
+        const FgOffCapState s_lost = FrameGeneration_ResolveOffCapState(
+            1, false, 0, false, 0, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s_zero = FrameGeneration_ResolveOffCapState(
+            1, false, 0, false, 0, true, ReflexAiEvidence::FreshZero);
+        const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(
+            2, false, 0, false, 0, true, ReflexAiEvidence::Positive);
         if (s1 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s1) ||
-            s2 != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s2) ||
+            s_lost != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s_lost) ||
+            s_zero != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_zero) ||
             s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
-            fail("non-Streamline 2x -> 1x -> 2x transition");
+            fail("non-Streamline 2x -> lost/zero -> 2x transition");
     }
-    // Reset after full swapchain teardown clears lifetime evidence -> Unknown, cap does NOT apply.
+    // Reflex-only game with fresh zero AI report (never presented, no SetOptions) stays Unknown.
     {
-        const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, false, 0, false, 0, false);
+        const FgOffCapState s = FrameGeneration_ResolveOffCapState(
+            1, false, 0, false, 0, false, ReflexAiEvidence::FreshZero);
         if (s != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s))
-            fail("post-teardown state must return to Unknown");
+            fail("Reflex-only fresh zero AI must stay Unknown");
+    }
+    // Pre-poll policy: preserves one-poll-per-frame while guaranteeing AI-only FG-Off
+    // sessions still pre-poll at 1x even when fg_loaded is false.
+    {
+        if (!FrameGeneration_ShouldPrePollReflex(false, true, 1, true) ||
+            !FrameGeneration_ShouldPrePollReflex(false, true, 1, false) ||
+            FrameGeneration_ShouldPrePollReflex(false, true, 2, true) ||
+            FrameGeneration_ShouldPrePollReflex(false, true, 2, false) ||
+            FrameGeneration_ShouldPrePollReflex(false, false, 1, true) ||
+            FrameGeneration_ShouldPrePollReflex(false, false, 1, false) ||
+            !FrameGeneration_ShouldPrePollReflex(true, false, 1, true) ||
+            !FrameGeneration_ShouldPrePollReflex(true, false, 2, false) ||
+            FrameGeneration_ShouldPrePollReflex(true, false, 2, true))
+            fail("FrameGeneration_ShouldPrePollReflex");
+    }
+    // Generation-tagged lifetime latch: a paused reader from generation G cannot arm G+1.
+    {
+        std::atomic<uint64_t> current_gen{1};
+        std::atomic<uint64_t> latched{0};
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should start unset");
+        if (!FgLifetimeLatch_Mark(&latched, current_gen, 1) ||
+            !FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should mark in current generation");
+        current_gen.fetch_add(1, std::memory_order_acq_rel); // teardown: 1 -> 2
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("teardown must clear latch immediately");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 1) ||
+            FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("stale generation 1 commit must not arm generation 2");
+        // Even if latched was 0 before a mid-commit race wrote 1, 1 != 2 stays false.
+        latched.store(1, std::memory_order_release);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("mid-commit write of G must not read as set in G+1");
+        if (!FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
+            !FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should mark in generation 2");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 1) ||
+            latched.load(std::memory_order_acquire) != 2)
+            fail("stale generation 1 must not downgrade generation 2");
+    }
+    // Single-timestamp generation-gated NGX creation publication.
+    {
+        FgGenerationTimestamp ts;
+        if (ts.IsPublished() || ts.CurrentTimestamp() != 0)
+            fail("FgGenerationTimestamp initial state");
+        const uint64_t gen1 = ts.BeginObservation();
+        ts.ClearLocked(); // teardown while CreateFeature is in flight
+        if (ts.TryPublishLocked(gen1, 12345) || ts.IsPublished() || ts.CurrentTimestamp() != 0)
+            fail("stale NGX creation must not publish after teardown");
+        const uint64_t gen2 = ts.BeginObservation();
+        if (!ts.TryPublishLocked(gen2, 54321) || !ts.IsPublished() || ts.CurrentTimestamp() != 54321)
+            fail("fresh NGX creation should publish");
+        ts.ClearLocked();
+        if (ts.IsPublished() || ts.CurrentTimestamp() != 0)
+            fail("ClearLocked must clear NGX creation and timestamp");
+    }
+    // Compatibility-mode late passive evidence re-arming predicate.
+    {
+        if (!FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 1, 7, 7, true))
+            fail("compat late evidence should re-arm deferred inference");
+        if (FrameGeneration_ShouldRearmCompatInference(false, true, false, false, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, false, false, false, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, true, false, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, true, true, 1, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 0, 1, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 0, 7, 7, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 1, 7, 8, true) ||
+            FrameGeneration_ShouldRearmCompatInference(true, true, false, false, true, 1, 1, 7, 7, false))
+            fail("compat late evidence guards");
     }
     // Disabled cap (<= 0) never applies even in Off.
     if (FrameGeneration_ShouldApplyOffCap(0, FgOffCapState::Off) ||

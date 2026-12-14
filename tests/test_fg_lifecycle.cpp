@@ -1,0 +1,450 @@
+// Production-backed x64 FG lifecycle integration tests.
+// Compiles the real streamline_hooks.cpp, ngx_hooks.cpp, feedback.cpp, and
+// fg_divisor.cpp together with deterministic fake driver/hook boundaries.
+#include "../src/streamline_hooks.cpp"
+#include "fg_divisor.h"
+#include "frame_timeline.h"
+#include "nvapi_hooks.h"
+#include "pacing_telemetry.h"
+#include "reflex_clock_map.h"
+#include "test_fg_lifecycle.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
+
+// ── Shared fake globals & minimal stubs for unlinked subsystems ──
+Config g_config;
+
+namespace fg_lifecycle_test {
+bool g_fake_fg_runtime_loaded = false;
+bool g_fake_smooth_motion = false;
+bool g_fake_discovery_dlssg = false;
+bool g_fake_drs_available = false;
+int g_fake_drs_mfg_mode = 0;
+int g_fake_drs_mfg_factor = 0;
+uint32_t g_fake_nvapi_epoch = 1;
+} // namespace fg_lifecycle_test
+
+static int s_fake_device_dummy = 0;
+static std::atomic<uint32_t> s_controller_gen{1};
+
+void Log_Write(LogLevel, const char*, ...) {}
+bool Log_IsEnabled(LogLevel) noexcept { return false; }
+
+bool RuntimeLifecycle_EnterCallback() noexcept { return false; }
+void RuntimeLifecycle_LeaveCallback() noexcept {}
+bool RuntimeLifecycle_IsStopping() noexcept { return false; }
+RuntimeCallbackGuard::RuntimeCallbackGuard() noexcept : stopping_(false), slot_(nullptr) {}
+RuntimeCallbackGuard::~RuntimeCallbackGuard() = default;
+
+HookInstallGuard::HookInstallGuard() noexcept : admitted_(true) {}
+HookInstallGuard::~HookInstallGuard() = default;
+HookBatch::HookBatch(HookBatchSite site) noexcept : site_(site), admitted_(true) {}
+HookBatch::~HookBatch() = default;
+MH_STATUS HookBatch::Apply() noexcept { return MH_OK; }
+bool Hooks_PinTargetModule(void*) noexcept { return true; }
+MH_STATUS InstallHookPublished(void*, void*, void*, HookOriginalPublisher) { return MH_OK; }
+MH_STATUS Hooks_FlushBatch() noexcept { return MH_OK; }
+bool Hooks_TargetEnabled(void*) noexcept { return true; }
+MH_STATUS Hooks_CreateHook(void*, void*, void**) noexcept { return MH_OK; }
+MH_STATUS Hooks_EnableOrQueue(void*) noexcept { return MH_OK; }
+MH_STATUS Hooks_DisableHook(void*) noexcept { return MH_OK; }
+MH_STATUS Hooks_RemoveHook(void*) noexcept { return MH_OK; }
+void Hooks_ForgetTarget(void*) noexcept {}
+bool Hooks_MinHookUnusable() noexcept { return false; }
+
+void LoadLibraryHooks_RequestInstall() noexcept {}
+bool ModulePresence_FrameGenerationRuntime() noexcept { return fg_lifecycle_test::g_fake_fg_runtime_loaded; }
+bool ModulePresence_SmoothMotion() noexcept { return fg_lifecycle_test::g_fake_smooth_motion; }
+StreamlineResolvedFeatures StreamlineDiscovery_Resolve(HMODULE, StreamlineFeatureResolver) noexcept { return {}; }
+bool StreamlineDiscovery_HasDlssG() noexcept { return fg_lifecycle_test::g_fake_discovery_dlssg; }
+void StreamlineHandoff_Invalidate(const char*, uint64_t) noexcept {}
+void StreamlineQueue_BlockFeature() noexcept {}
+void OnFGStateChange() {}
+ActiveAPI SwapMgr_GetActiveAPI() { return ActiveAPI::DX12; }
+HWND SwapMgr_GetHWND() { return nullptr; }
+
+DLSSPresets DLSSPresets_Get() {
+    DLSSPresets p{};
+    p.available = fg_lifecycle_test::g_fake_drs_available;
+    p.mfg_mode_override = fg_lifecycle_test::g_fake_drs_mfg_mode;
+    p.mfg_generation_factor = fg_lifecycle_test::g_fake_drs_mfg_factor;
+    return p;
+}
+
+int64_t GetQPCFrequency() {
+    static const int64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    return freq;
+}
+double qpc_to_us(int64_t delta) {
+    const int64_t freq = GetQPCFrequency();
+    return freq > 0 ? static_cast<double>(delta) * 1'000'000.0 / static_cast<double>(freq) : 0.0;
+}
+
+uint32_t FrameTimeline_CurrentProducerEpoch(FrameIdentityDomain domain) noexcept {
+    return domain == FrameIdentityDomain::NvApiFrame ? fg_lifecycle_test::g_fake_nvapi_epoch : 1;
+}
+uint32_t FrameTimeline_CurrentControllerGeneration() noexcept {
+    return s_controller_gen.load(std::memory_order_acquire);
+}
+
+NvAPIFeedbackDevice NvAPI_AcquireFeedbackDevice() noexcept {
+    NvAPIFeedbackDevice d{};
+    d.device = reinterpret_cast<IUnknown*>(&s_fake_device_dummy);
+    d.producer_epoch = fg_lifecycle_test::g_fake_nvapi_epoch;
+    return d;
+}
+bool NvAPI_IsFeedbackDeviceCurrent(const NvAPIFeedbackDevice& d) noexcept {
+    return d.device == reinterpret_cast<IUnknown*>(&s_fake_device_dummy) &&
+        d.producer_epoch == fg_lifecycle_test::g_fake_nvapi_epoch;
+}
+void NvAPI_ReleaseFeedbackDevice(IUnknown*) noexcept {}
+void NvAPI_ClearFeedbackDevice(const NvAPIFeedbackDevice&) noexcept {}
+
+void PacingTelemetry_PushReflex(const PacingReflexRecord&) noexcept {}
+
+namespace {
+
+struct FakeViewport {
+    uint8_t base[32] = {};
+    uint32_t id = 1;
+};
+struct FakeOptions {
+    uint8_t base[32] = {};
+    uint32_t mode = 0;
+    int num_frames = 0;
+};
+
+static sl_Result __cdecl FakeSetOptionsOrig(const void*, const void*) { return sl_eOk; }
+
+void ResetAllTestState() {
+    g_config = {};
+    fg_lifecycle_test::g_fake_fg_runtime_loaded = false;
+    fg_lifecycle_test::g_fake_smooth_motion = false;
+    fg_lifecycle_test::g_fake_discovery_dlssg = false;
+    fg_lifecycle_test::g_fake_drs_available = false;
+    fg_lifecycle_test::g_fake_drs_mfg_mode = 0;
+    fg_lifecycle_test::g_fake_drs_mfg_factor = 0;
+    fg_lifecycle_test::g_fake_nvapi_epoch = 1;
+    s_orig_SetOptions.store(&FakeSetOptionsOrig, std::memory_order_release);
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+    fg_lifecycle_test::Feedback_InstallFakeGetLatency();
+    fg_lifecycle_test::Feedback_ClearRing();
+    fg_lifecycle_test::Feedback_ResetPollCount();
+    Streamline_ResetLifetime();
+    ResetFeedbackProducerLifecycle();
+    ApplyFeedbackResetRequests();
+}
+
+// 1. NGX CreateFeature(11) failure/null/SEH rejection and multi-threaded teardown race.
+void TestNgxCreationAndTeardownRace() {
+    ResetAllTestState();
+    int dummy_handle = 1;
+    void* out = nullptr;
+
+    // Failed return code does not mark FG created or start cooldown.
+    fg_lifecycle_test::Ngx_SetBehavior(0xBAD00001u, &dummy_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 0xBAD00001u);
+    CHECK(!NGXHooks_IsFGCreated() && !NGXHooks_InFGCreateCooldown());
+
+    // Success with null handle does not mark FG created.
+    fg_lifecycle_test::Ngx_SetBehavior(1u, nullptr, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D11Create(11, &out) == 1u);
+    CHECK(!NGXHooks_IsFGCreated() && !NGXHooks_InFGCreateCooldown());
+
+    // Exception inside CreateFeature does not mark FG created.
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, true);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 0xBAD00000u);
+    CHECK(!NGXHooks_IsFGCreated() && !NGXHooks_InFGCreateCooldown());
+
+    // Blocking CreateFeature(11) overlapping full teardown must NOT contaminate the new lifetime.
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+    fg_lifecycle_test::Ngx_EnableBlockingGate();
+    std::thread create_thread([&] {
+        void* thread_handle = nullptr;
+        const unsigned int res = fg_lifecycle_test::Ngx_CallD3D12Create(11, &thread_handle);
+        CHECK(res == 1u && thread_handle == &dummy_handle);
+    });
+    fg_lifecycle_test::Ngx_WaitUntilEnteredOriginal();
+    Streamline_ResetLifetime(); // calls NGXHooks_ClearFGCreated() while CreateFeature is blocked
+    fg_lifecycle_test::Ngx_ReleaseBlockingGate();
+    create_thread.join();
+    CHECK(!NGXHooks_IsFGCreated() && !NGXHooks_InFGCreateCooldown());
+
+    // A fresh CreateFeature(11) in the new lifetime succeeds and clears cleanly on teardown.
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u && out == &dummy_handle);
+    CHECK(NGXHooks_IsFGCreated() && NGXHooks_InFGCreateCooldown());
+    Streamline_ResetLifetime();
+    CHECK(!NGXHooks_IsFGCreated() && !NGXHooks_InFGCreateCooldown());
+}
+
+// 2. AI-only FG-Off cap recovery, one-poll invariant, and lost vs fresh-zero AI evidence
+//    in both VRR (vrr=true) and Fixed-refresh (vrr=false) modes with reports supplied only on poll.
+void TestAiOnlyFgOffRecoveryAndLostEvidence(bool vrr) {
+    ResetAllTestState();
+    // Non-Streamline game with no recognized FG DLL name.
+    CHECK(!IsFGDllLoaded());
+
+    uint64_t next_fid = 1;
+    const auto run_scheduler_frame = [&](int fg_off_cap, const FakeFeedbackReport* next_ring, size_t ring_count) {
+        if (next_ring) fg_lifecycle_test::Feedback_SetRing(next_ring, ring_count);
+        else fg_lifecycle_test::Feedback_ClearRing();
+
+        const uint64_t polls_before = fg_lifecycle_test::Feedback_PollCount();
+        uint64_t fg_lifetime = Streamline_CurrentLifetimeGeneration();
+        bool fg_sm = false;
+        int fg_div = ComputeFGDivisorRaw(&fg_sm);
+        const bool fg_loaded = IsFGDllLoaded();
+        const bool ever = FrameGeneration_EverPresentingInLifetime();
+        const bool pre_poll = FrameGeneration_ShouldPrePollReflex(fg_loaded, ever, fg_div, vrr);
+        if (pre_poll) {
+            PollReflexLatencyReport(16666.7);
+            fg_lifetime = Streamline_CurrentLifetimeGeneration();
+            fg_div = ComputeFGDivisorRaw(&fg_sm);
+        }
+        FrameGeneration_NotePresentingDivisor(fg_lifetime, fg_div, fg_sm);
+        const FgOffCapState state = FrameGeneration_GetOffCapState(fg_div);
+        const bool capped = FrameGeneration_ShouldApplyOffCap(fg_off_cap, state);
+        const uint64_t fid = next_fid++;
+        if (!vrr && !capped && !pre_poll) {
+            // Fixed-refresh normal path polls before RunPlanned (scheduler.cpp:2083).
+            PollReflexLatencyReport(16666.7);
+        }
+        PublishReflexOwnedSleep(fid, fg_lifecycle_test::g_fake_nvapi_epoch, PacingSourceMarker::SimulationStart, 0.0);
+        if (vrr && !capped && !pre_poll) {
+            // VRR normal path polls after RunPlanned (scheduler.cpp:2159).
+            PollReflexLatencyReport(16666.7);
+        }
+        const uint64_t polls_delta = fg_lifecycle_test::Feedback_PollCount() - polls_before;
+        // Exact one-poll-per-frame invariant whenever FG is active or tracked in this lifetime.
+        CHECK(polls_delta == 1);
+        return std::pair<FgOffCapState, bool>{state, capped};
+    };
+
+    // Frame 1: bootstrap release (no report yet) -> Unknown, uncapped.
+    auto r = run_scheduler_frame(60, nullptr, 0);
+    CHECK(r.first == FgOffCapState::Unknown && !r.second);
+    // Frame 2: completed report for frame 1 with positive AI (3200 us) arrives on poll.
+    FakeFeedbackReport rep_pos{1, 8000, 3200};
+    r = run_scheduler_frame(60, &rep_pos, 1);
+    // Frame 3: sees 2x, latches ever_presenting -> Presenting, not capped.
+    r = run_scheduler_frame(60, nullptr, 0);
+    CHECK(r.first == FgOffCapState::Presenting && !r.second);
+    CHECK(FrameGeneration_EverPresentingInLifetime());
+
+    // Frame 4: completed zero-AI menu report for frame 3 arrives on poll.
+    FakeFeedbackReport rep_zero{3, 8000, 0};
+    r = run_scheduler_frame(60, &rep_zero, 1);
+    // Frame 5: divisor drops to 1 with FreshZero -> FgOffCap activates!
+    // Pre-poll runs even though IsFGDllLoaded() is false.
+    const uint64_t polls_before_cap = fg_lifecycle_test::Feedback_PollCount();
+    r = run_scheduler_frame(60, nullptr, 0);
+    CHECK(r.first == FgOffCapState::Off && r.second);
+    CHECK(fg_lifecycle_test::Feedback_PollCount() == polls_before_cap + 1);
+
+    // Frame 6: gameplay resumes! Positive AI report for frame 5 arrives ONLY on poll.
+    // Because pre-poll ran, FG-Off cap MUST exit immediately on this very frame!
+    FakeFeedbackReport rep_resume{5, 8000, 2900};
+    r = run_scheduler_frame(60, &rep_resume, 1);
+    CHECK(r.first == FgOffCapState::Presenting && !r.second);
+
+    // Lost telemetry (256 frames without a new driver report): AI evidence expires to
+    // Unavailable rather than FreshZero, so the session must NOT lock into FgOffCap.
+    for (int i = 0; i < 260; ++i) {
+        r = run_scheduler_frame(60, nullptr, 0);
+    }
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(r.first == FgOffCapState::Unknown && !r.second);
+    // Pre-poll still runs at 1x with ever_presenting so positive AI recovers immediately.
+    FakeFeedbackReport rep_back{next_fid - 1, 8000, 3100};
+    r = run_scheduler_frame(60, &rep_back, 1);
+    CHECK(r.first == FgOffCapState::Presenting && !r.second);
+}
+
+// 2b. DMFG cold passthrough publishes zero-sleep NvAPI releases so AI-only history bootstraps.
+void TestDmfgColdPassthroughAiBootstrap() {
+    ResetAllTestState();
+    g_config.dynamic_mfg_passthrough = true;
+    CHECK(IsDmfgActive());
+    const uint32_t epoch = fg_lifecycle_test::g_fake_nvapi_epoch;
+
+    // Frame 1: cold DMFG passthrough publishes release with 0.0 owned sleep.
+    PollReflexLatencyReport(16666.7);
+    PublishReflexOwnedSleep(1, epoch, PacingSourceMarker::SimulationStart, 0.0);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+
+    // Frame 2: driver report for frame 1 reports positive AI -> divisor becomes 2x and latches history.
+    FakeFeedbackReport dmfg_pos{1, 8000, 2600};
+    fg_lifecycle_test::Feedback_SetRing(&dmfg_pos, 1);
+    PollReflexLatencyReport(16666.7);
+    const uint64_t lt = Streamline_CurrentLifetimeGeneration();
+    bool sm = false;
+    const int div = ComputeFGDivisorRaw(&sm);
+    CHECK(div == 2 && !sm);
+    FrameGeneration_NotePresentingDivisor(lt, div, sm);
+    CHECK(FrameGeneration_EverPresentingInLifetime());
+    PublishReflexOwnedSleep(2, epoch, PacingSourceMarker::SimulationStart, 0.0);
+
+    // Frame 3: menu zero-AI report for frame 2 -> DmfgFgOffCap activates cleanly.
+    FakeFeedbackReport dmfg_zero{2, 8000, 0};
+    fg_lifecycle_test::Feedback_SetRing(&dmfg_zero, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+}
+
+// 3. Full swapchain teardown on SAME NvAPI device rejects delayed old AI reports,
+//    plus pause-across-teardown and single-capture Smooth Motion races.
+void TestTeardownIsolationAndSmoothMotionCapture() {
+    ResetAllTestState();
+    const uint32_t same_epoch = fg_lifecycle_test::g_fake_nvapi_epoch;
+
+    // Swapchain 1 releases frames 10..12 and observes positive AI on frame 10.
+    PublishReflexOwnedSleep(10, same_epoch, PacingSourceMarker::SimulationStart, 0.0);
+    PublishReflexOwnedSleep(11, same_epoch, PacingSourceMarker::SimulationStart, 0.0);
+    PublishReflexOwnedSleep(12, same_epoch, PacingSourceMarker::SimulationStart, 0.0);
+    FakeFeedbackReport old_pos{10, 8000, 3500};
+    fg_lifecycle_test::Feedback_SetRing(&old_pos, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+
+    // Sample lifetime & 2x BEFORE teardown (simulating a paused marker thread).
+    const uint64_t paused_lifetime = Streamline_CurrentLifetimeGeneration();
+    bool paused_sm = false;
+    const int paused_div = ComputeFGDivisorRaw(&paused_sm);
+    CHECK(paused_div == 2 && !paused_sm);
+
+    // Full swapchain teardown on SAME device (producer_epoch unchanged!).
+    Streamline_ResetLifetime();
+    s_controller_gen.fetch_add(1, std::memory_order_acq_rel);
+    ResetFeedbackAccumulators();
+    ApplyFeedbackResetRequests();
+
+    // Immediately after teardown (before polling), old 2x AI must be gone!
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+
+    // Paused marker thread resumes and attempts to commit its stale 2x sample.
+    FrameGeneration_NotePresentingDivisor(paused_lifetime, paused_div, paused_sm);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+
+    // Delayed driver reports from Swapchain 1 (frames 11 and 12 with positive AI) arrive
+    // in Swapchain 2 on the SAME producer epoch -> MUST BE REJECTED by floor + reset!
+    FakeFeedbackReport delayed_old[2] = {{11, 8000, 3500}, {12, 8000, 3500}};
+    fg_lifecycle_test::Feedback_SetRing(delayed_old, 2);
+    PublishReflexOwnedSleep(13, same_epoch, PacingSourceMarker::SimulationStart, 0.0);
+    PollReflexLatencyReport(16666.7);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+
+    // Swapchain 2 frame 13 completes with zero AI -> accepted as FreshZero, but
+    // Swapchain 2 never presented, so state stays Unknown (ordinary pacing preserved).
+    FakeFeedbackReport new_zero{13, 8000, 0};
+    fg_lifecycle_test::Feedback_SetRing(&new_zero, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+
+    // Single-capture Smooth Motion race: SM unloads between ComputeFGDivisorRaw and NotePresentingDivisor.
+    fg_lifecycle_test::g_fake_smooth_motion = true;
+    const uint64_t sm_lifetime = Streamline_CurrentLifetimeGeneration();
+    bool captured_sm = false;
+    const int sm_div = ComputeFGDivisorRaw(&captured_sm);
+    CHECK(sm_div == 2 && captured_sm);
+    fg_lifecycle_test::g_fake_smooth_motion = false; // concurrent unload!
+    FrameGeneration_NotePresentingDivisor(sm_lifetime, sm_div, captured_sm);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+}
+
+// 4. Manual DMFG (dynamic_mfg_passthrough=true) preserves explicit startup SetOptions(Off).
+void TestManualDmfgStartupOff() {
+    ResetAllTestState();
+    g_config.dynamic_mfg_passthrough = true;
+    CHECK(IsDmfgActive());
+
+    FakeViewport vp{};
+    FakeOptions opts_off{};
+    opts_off.mode = 0;
+    opts_off.num_frames = 0;
+
+    // Normal SetOptions detour.
+    CHECK(Detour_SetOptions(&vp, &opts_off) == sl_eOk);
+    CHECK(Streamline_HasModeData());
+    CHECK(g_fg_mode.load(std::memory_order_acquire) == 0);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+
+    // Compat SetOptions detour after lifetime reset.
+    Streamline_ResetLifetime();
+    CHECK(!Streamline_HasModeData());
+    CHECK(Detour_SetOptions_Compat(&vp, &opts_off) == sl_eOk);
+    CHECK(Streamline_HasModeData());
+    CHECK(g_fg_mode.load(std::memory_order_acquire) == 0);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+}
+
+// 5. Compatibility mode: late NGX CreateFeature(11) success after 3-second window
+//    re-arms deferred inference on Present without immediate presentation.
+void TestCompatLateNgxInferenceRearm() {
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+
+    FakeViewport vp{};
+    FakeOptions opts_on{};
+    opts_on.mode = 1;
+    opts_on.num_frames = 1;
+    CHECK(Detour_SetOptions_Compat(&vp, &opts_on) == sl_eOk);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(s_fg_inference_pending.load(std::memory_order_acquire));
+
+    // Expire initial 3-second confirmation window with no passive evidence yet.
+    const int64_t four_sec_ticks = GetQPCFrequency() * 4;
+    s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+    FrameGeneration_OnPresent();
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(!s_fg_inference_pending.load(std::memory_order_acquire));
+    CHECK(s_fg_inference_awaiting_evidence.load(std::memory_order_acquire));
+
+    // Late valid NGX CreateFeature(11) succeeds -> Present re-arms deferred inference
+    // WITHOUT enabling immediate presentation.
+    int dummy_handle = 42;
+    void* out = nullptr;
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &dummy_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Create(11, &out) == 1u);
+    CHECK(NGXHooks_IsFGCreated());
+
+    FrameGeneration_OnPresent();
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire)); // immediate presentation stays disabled!
+    CHECK(s_fg_inference_pending.load(std::memory_order_acquire));
+    CHECK(!s_fg_inference_awaiting_evidence.load(std::memory_order_acquire));
+
+    // After the re-armed confirmation window completes, Present promotes presenting.
+    s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+    FrameGeneration_OnPresent();
+    CHECK(g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(ComputeFGDivisorRaw() == 2);
+}
+
+} // namespace
+
+int main() {
+    TestNgxCreationAndTeardownRace();
+    TestAiOnlyFgOffRecoveryAndLostEvidence(true);  // VRR
+    TestAiOnlyFgOffRecoveryAndLostEvidence(false); // Fixed refresh
+    TestDmfgColdPassthroughAiBootstrap();
+    TestTeardownIsolationAndSmoothMotionCapture();
+    TestManualDmfgStartupOff();
+    TestCompatLateNgxInferenceRearm();
+    std::puts("FG lifecycle production integration tests passed");
+    return 0;
+}

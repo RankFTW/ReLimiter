@@ -18,9 +18,12 @@ inline std::atomic<int> g_resolved_fg_divisor{1};
 // ComputeFGDivisor: applies SmoothTransition (linear ramp over 50ms wall-clock).
 
 #ifdef _WIN64
-int ComputeFGDivisorRaw();
+int ComputeFGDivisorRaw(bool* out_smooth_motion = nullptr);
 double ComputeFGDivisor();
 #else
-inline int ComputeFGDivisorRaw() { return 1; }
+inline int ComputeFGDivisorRaw(bool* out_smooth_motion = nullptr) {
+    if (out_smooth_motion) *out_smooth_motion = false;
+    return 1;
+}
 inline double ComputeFGDivisor() { return 1.0; }
 #endif

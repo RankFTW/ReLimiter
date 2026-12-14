@@ -68,18 +68,17 @@ static std::atomic<uint32_t> s_out_h{0};
 static std::atomic<int>      s_quality{-1};
 static std::atomic<bool>     s_has_data{false};
 static std::atomic<bool>     s_ray_reconstruction{false};
-static std::atomic<bool>     s_fg_created{false};
 
 // Preset hints
 static std::atomic<int>      s_sr_preset{-1};
 static std::atomic<int>      s_rr_preset{-1};
 
-// FG CreateFeature cooldown — some games (e.g. Neverness to Everness) call
-// CreateFeature(FG) every frame. Without a cooldown, GetState immediately
-// revokes g_fg_presenting (numFramesActuallyPresented=1 during the first
-// frame after creation), causing a toggle-on/toggle-off cycle every frame
-// that floods the log and prevents the scheduler from converging.
-static std::atomic<int64_t> s_fg_create_qpc{0}; // QPC timestamp of last FG CreateFeature
+// FG CreateFeature creation & cooldown state — single generation-gated QPC
+// timestamp (0 = not created in current lifetime, >0 = created & cooldown start).
+// Serialized under s_fg_state_lock only on cold CreateFeature(11) completion
+// and full swapchain teardown clear; readers stay lock-free.
+static SRWLOCK s_fg_state_lock = SRWLOCK_INIT;
+static FgGenerationTimestamp s_fg_create_state;
 static constexpr double FG_CREATE_COOLDOWN_US = 3000000.0;  // 3 seconds
 
 // Handle tracking — only process EvaluateFeature for the SR handle
@@ -87,13 +86,15 @@ static std::atomic<void*> s_dlss_sr_handle{nullptr};
 
 // ── Frame Generation creation tracking ──
 
-static void RecordFGFeatureCreated(unsigned int feature_id) {
-    // Record the timestamp for cooldown before publishing s_fg_created — prevents
-    // GetState from revoking g_fg_presenting immediately after CreateFeature sets it.
+static void RecordFGFeatureCreated(unsigned int feature_id, uint64_t sampled_generation) {
     LARGE_INTEGER qpc_now;
     QueryPerformanceCounter(&qpc_now);
-    s_fg_create_qpc.store(qpc_now.QuadPart, std::memory_order_release);
-    s_fg_created.store(true, std::memory_order_release);
+    const int64_t ts = qpc_now.QuadPart > 0 ? qpc_now.QuadPart : 1;
+
+    AcquireSRWLockExclusive(&s_fg_state_lock);
+    const bool published = s_fg_create_state.TryPublishLocked(sampled_generation, ts);
+    ReleaseSRWLockExclusive(&s_fg_state_lock);
+    if (!published) return;
 
     // Don't set fg_presenting immediately from CreateFeature — doing so
     // before the FG pipeline has initialized can interfere with pacing and
@@ -117,11 +118,11 @@ static void RecordFGFeatureCreated(unsigned int feature_id) {
     }();
     const int64_t last_log = s_last_fg_log_qpc.load(std::memory_order_relaxed);
     const double since_last_log = (last_log > 0 && freq > 0)
-        ? static_cast<double>(qpc_now.QuadPart - last_log) * 1000.0 /
+        ? static_cast<double>(ts - last_log) * 1000.0 /
           static_cast<double>(freq)
         : 999999.0;
     if (since_last_log > 1000.0) {
-        s_last_fg_log_qpc.store(qpc_now.QuadPart, std::memory_order_relaxed);
+        s_last_fg_log_qpc.store(ts, std::memory_order_relaxed);
         LOG_INFO("NGX: DLSS Frame Generation created (feature=%u)", feature_id);
     }
 }
@@ -407,6 +408,10 @@ static NVSDK_NGX_Result __cdecl Hook_D3D12_CreateFeature(
     if (callback.IsStopping())
         return InvokeD3D12Create(original, cmd_list, feature, params, handle);
 
+    const uint64_t fg_generation =
+        (feature == NGX_Feature_FrameGeneration)
+            ? s_fg_create_state.BeginObservation()
+            : 0;
     ExtractDlssParams(params, feature);
     NVSDK_NGX_Result res =
         InvokeD3D12Create(original, cmd_list, feature, params, handle);
@@ -414,7 +419,7 @@ static NVSDK_NGX_Result __cdecl Hook_D3D12_CreateFeature(
         if (feature == NGX_Feature_SuperSampling) {
             s_dlss_sr_handle.store(*handle, std::memory_order_release);
         } else if (feature == NGX_Feature_FrameGeneration) {
-            RecordFGFeatureCreated(feature);
+            RecordFGFeatureCreated(feature, fg_generation);
         }
     }
     return res;
@@ -478,6 +483,10 @@ static NVSDK_NGX_Result __cdecl Hook_D3D11_CreateFeature(
     if (callback.IsStopping())
         return InvokeD3D11Create(original, dev_ctx, feature, params, handle);
 
+    const uint64_t fg_generation =
+        (feature == NGX_Feature_FrameGeneration)
+            ? s_fg_create_state.BeginObservation()
+            : 0;
     ExtractDlssParams(params, feature);
     NVSDK_NGX_Result res =
         InvokeD3D11Create(original, dev_ctx, feature, params, handle);
@@ -485,7 +494,7 @@ static NVSDK_NGX_Result __cdecl Hook_D3D11_CreateFeature(
         if (feature == NGX_Feature_SuperSampling) {
             s_dlss_sr_handle.store(*handle, std::memory_order_release);
         } else if (feature == NGX_Feature_FrameGeneration) {
-            RecordFGFeatureCreated(feature);
+            RecordFGFeatureCreated(feature, fg_generation);
         }
     }
     return res;
@@ -1010,23 +1019,24 @@ bool NGXHooks_Shutdown() {
 }
 
 bool NGXHooks_IsFGCreated() {
-    return s_fg_created.load(std::memory_order_acquire);
+    return s_fg_create_state.IsPublished();
 }
 
 void NGXHooks_ClearFGCreated() {
-    s_fg_created.store(false, std::memory_order_release);
-    s_fg_create_qpc.store(0, std::memory_order_release);
+    AcquireSRWLockExclusive(&s_fg_state_lock);
+    s_fg_create_state.ClearLocked();
+    ReleaseSRWLockExclusive(&s_fg_state_lock);
 }
 
 bool NGXHooks_InFGCreateCooldown() {
-    const int64_t fg_create_qpc =
-        s_fg_create_qpc.load(std::memory_order_acquire);
-    if (fg_create_qpc == 0) return false;
+    const int64_t fg_create_qpc = s_fg_create_state.CurrentTimestamp();
+    if (fg_create_qpc <= 0) return false;
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
-    double elapsed_us = static_cast<double>(now.QuadPart - fg_create_qpc) *
-                        1000000.0 / static_cast<double>(freq.QuadPart);
+    if (freq.QuadPart <= 0 || now.QuadPart < fg_create_qpc) return false;
+    const double elapsed_us = static_cast<double>(now.QuadPart - fg_create_qpc) *
+                              1000000.0 / static_cast<double>(freq.QuadPart);
     return elapsed_us < FG_CREATE_COOLDOWN_US;
 }
 
@@ -1194,7 +1204,7 @@ NGXDLSSInfo NGXHooks_GetInfo(bool include_versions) {
     info.rr_preset     = s_rr_preset.load(std::memory_order_relaxed);
     info.sr_active     = s_has_data.load(std::memory_order_relaxed);
     info.rr_active     = s_ray_reconstruction.load(std::memory_order_relaxed);
-    info.fg_active     = s_fg_created.load(std::memory_order_acquire);
+    info.fg_active     = NGXHooks_IsFGCreated();
     info.available     = info.sr_active;
 
     if (include_versions && info.available) {
