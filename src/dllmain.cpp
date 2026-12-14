@@ -626,7 +626,8 @@ static bool DoInit(HMODULE hModule, HMODULE reshade_module) {
     HangReport_SetActive(g_config.hang_report);
     // Set desired state only. ETW starts lazily after the first valid present.
     NativePcl_SetEnabled(g_config.native_pcl_enabled);
-    LOG_INFO("Config loaded: target_fps=%d", g_config.target_fps);
+    LOG_INFO("Config loaded: target_fps=%d background_fps=%d fg_off_fps=%d",
+             g_config.target_fps, g_config.background_fps, g_config.fg_off_fps);
     LOG_INFO("Config keybinds: toggle=%s prev=%s next=%s",
              g_config.osd_toggle_key.c_str(),
              g_config.osd_preset_prev_key.empty() ? "(none)" : g_config.osd_preset_prev_key.c_str(),

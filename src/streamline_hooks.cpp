@@ -984,8 +984,12 @@ bool HookStreamlinePCL(HMODULE hInterposer) {
 // ── DMFG detection functions ──
 
 bool IsFGDllLoaded() {
-    // Published by the loader scan (module_presence.h): no loader query per call.
-    return ModulePresence_FrameGenerationRuntime();
+    // Published by the loader scan (module_presence.h), Streamline DLSS-G feature discovery
+    // (covers NGX OTA renamed plugins such as 1B0_*.dll), or NGX FG creation (covers NGX OTA
+    // renamed model binaries without Streamline): no loader query per call.
+    return ModulePresence_FrameGenerationRuntime()
+        || StreamlineDiscovery_HasDlssG()
+        || NGXHooks_IsFGCreated();
 }
 
 bool IsDmfgSession() {

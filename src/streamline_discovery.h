@@ -26,9 +26,14 @@ struct StreamlineResolvedFeatures {
 // GetState/SetOptions. Pins and rechecks changed addresses before returning them.
 StreamlineResolvedFeatures StreamlineDiscovery_Resolve(
     HMODULE interposer, StreamlineFeatureResolver resolve) noexcept;
+// True when Streamline discovery currently holds a pinned DLSS-G feature entry point
+// (including NGX OTA / renamed plugin images that do not use the sl.dlss_g.dll filename).
+// Any thread; one atomic load, no loader query.
+bool StreamlineDiscovery_HasDlssG() noexcept;
 // Caller owns a live D3D12 callback. No inspection, logging or deferred access.
 // All transitions reach the qualifier; there is no diagnostic sampling budget.
 void StreamlineDiscovery_RecordBoundary(const StreamlineBoundaryEvidence& evidence) noexcept;
 #else
+inline bool StreamlineDiscovery_HasDlssG() noexcept { return false; }
 inline void StreamlineDiscovery_RecordBoundary(const StreamlineBoundaryEvidence&) noexcept {}
 #endif
