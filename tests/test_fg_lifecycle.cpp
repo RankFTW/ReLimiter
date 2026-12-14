@@ -1441,6 +1441,180 @@ void TestProducerResetDuringDivisorSyncCoherence() {
 #endif
 }
 
+// 21. expiry.cpp Case 1: confirmed GetState 1x arriving BEFORE positive AI expires
+//     must commit into s_committed_facts_word even though effective output is unchanged,
+//     so AI expiry under a paused repeated SetOptions still yields 1x Off.
+void TestGetState1xBeforeAiExpiryCommitsPackedFacts() {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    ResetAllTestState();
+    g_config.streamline_compat = false;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    s_orig_GetState.store(&FakeGetStateSuccess, std::memory_order_release);
+
+    FakeViewport vp{};
+    FakeOptions opts{};
+    opts.mode = 1;
+    opts.num_frames = 3; // configured 4x
+    CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+    PublishAndPollFrame(1, 8000, 3000);
+    CHECK(ComputeFGDivisorRaw() == 4);
+
+    // Three successful GetState 1x readings while positive AI is still active:
+    // effective output stays presenting=true, yet packed facts MUST commit legacy_actual=1.
+    FakeGetStatePayload st{};
+    st.presented = 1;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(Detour_GetState(&vp, &st, nullptr) == sl_eOk);
+        FrameGeneration_OnPresent();
+    }
+    FgFacts committed{};
+    CHECK(FgCommittedFacts_Unpack(
+        s_committed_facts_word.load(std::memory_order_acquire),
+        Streamline_CurrentLifetimeGeneration(), &committed));
+    CHECK(committed.legacy_actual == 1 && !committed.legacy_presenting);
+
+    // Expire positive AI over 256 releases (255 Presents).
+    fg_lifecycle_test::Feedback_ClearRing();
+    for (uint64_t id = 2; id <= 257; ++id) {
+        PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                PacingSourceMarker::SimulationStart, 0.0);
+        PollReflexLatencyReport(16666.7);
+        if (id < 257) FrameGeneration_OnPresent();
+    }
+    CHECK(GetCurrentReflexAiSample().evidence == ReflexAiEvidence::Unavailable);
+    CHECK(FgCommittedFacts_Unpack(
+        s_committed_facts_word.load(std::memory_order_acquire),
+        Streamline_CurrentLifetimeGeneration(), &committed));
+    CHECK(committed.legacy_actual == 1);
+
+    // Pause repeated unchanged SetOptions at stage 1: divisor & cap MUST stay 1 / Off!
+    s_barrier_target_stage.store(1, std::memory_order_release);
+    s_barrier_state.store(0, std::memory_order_release);
+    g_test_publish_locked_pause_hook = &DeterministicPublishPauseHook;
+    std::thread repeated([&] {
+        s_barrier_thread_enabled = true;
+        CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+        s_barrier_thread_enabled = false;
+    });
+    while (s_barrier_state.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+    CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
+    CHECK((s_options_publication_sequence.load(std::memory_order_acquire) & 1u) != 0);
+
+    FgOffCapState during_cap = FgOffCapState::Unknown;
+    const int during_div = ComputeFGDivisorRaw(nullptr, &during_cap);
+    CHECK(during_div == 1);
+    CHECK(during_cap == FgOffCapState::Off);
+    CHECK(FrameGeneration_GetOffCapState(during_div) == FgOffCapState::Off);
+    CHECK(FrameGeneration_ShouldApplyOffCap(60, during_cap));
+
+    s_barrier_state.store(2, std::memory_order_release);
+    repeated.join();
+    g_test_publish_locked_pause_hook = nullptr;
+
+    FgOffCapState after_cap = FgOffCapState::Unknown;
+    const int after_div = ComputeFGDivisorRaw(nullptr, &after_cap);
+    CHECK(after_div == 1 && after_cap == FgOffCapState::Off);
+#endif
+}
+
+// 22. expiry.cpp Case 2: a newly accepted 2x in-band statement arriving between reads
+//     must NEVER yield FgOffCapState::Off (both via single-snapshot ComputeFGDivisorRaw
+//     and via standalone FrameGeneration_GetOffCapState).
+void TestNew2xStatementNeverTriggersFgOffCap() {
+    ResetAllTestState();
+    g_config.streamline_compat = false;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    FakeViewport vp{};
+    FakeOptions opts{};
+    opts.mode = 1;
+    opts.num_frames = 3;
+    CHECK(Detour_SetOptions(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+
+    Streamline_RecordReflexSyncStatement(2, false);
+    FrameGeneration_OnPresent();
+    FgOffCapState first_cap = FgOffCapState::Off;
+    const int first_div = ComputeFGDivisorRaw(nullptr, &first_cap);
+    CHECK(first_div == 1 && first_cap == FgOffCapState::Unknown);
+
+    // Second agreeing 2x statement accepted by Present before a separate cap query.
+    Streamline_RecordReflexSyncStatement(2, false);
+    std::thread presenter([] { FrameGeneration_OnPresent(); });
+    presenter.join();
+    CHECK(Streamline_StatementAuthority());
+    CHECK(g_fg_actual_multiplier.load(std::memory_order_acquire) == 2);
+
+    // Neither the single-snapshot cap nor a standalone query with stale raw=1 may yield Off!
+    const FgOffCapState stale_query_cap = FrameGeneration_GetOffCapState(first_div);
+    CHECK(stale_query_cap == FgOffCapState::Unknown);
+    CHECK(!FrameGeneration_ShouldApplyOffCap(60, stale_query_cap));
+
+    FgOffCapState fresh_cap = FgOffCapState::Unknown;
+    const int fresh_div = ComputeFGDivisorRaw(nullptr, &fresh_cap);
+    CHECK(fresh_div == 2 && fresh_cap == FgOffCapState::Presenting);
+}
+
+// 23. late_route.cpp probe: producer epoch advance + hard reset at stage 1 inside
+//     PublishLocked (after s_ai_evidence_cached was written) must reconcile before
+//     PublishLocked returns, leaving presenting=false, route=fg_not_presenting,
+//     ever=false, and cached AI=Unavailable immediately upon return.
+void TestLateStage1ProducerResetReconcilesRouteAndCache() {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    FakeViewport vp{};
+    FakeOptions opts{};
+    opts.mode = 1;
+    opts.num_frames = 3;
+    CHECK(Detour_SetOptions_Compat(&vp, &opts) == sl_eOk);
+    ApplyFeedbackResetRequests();
+
+    PublishReflexOwnedSleep(1, fg_lifecycle_test::g_fake_nvapi_epoch,
+                            PacingSourceMarker::SimulationStart, 0.0);
+    FakeFeedbackReport r{1, 8000, 3000};
+    fg_lifecycle_test::Feedback_SetRing(&r, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(GetCurrentReflexAiSample().evidence == ReflexAiEvidence::Positive);
+
+    s_barrier_target_stage.store(1, std::memory_order_release);
+    s_barrier_state.store(0, std::memory_order_release);
+    g_test_publish_locked_pause_hook = &DeterministicPublishPauseHook;
+
+    int observed_div = 0;
+    std::thread marker([&] {
+        s_barrier_thread_enabled = true;
+        observed_div = ComputeFGDivisorRaw();
+        s_barrier_thread_enabled = false;
+    });
+    while (s_barrier_state.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+    CHECK(s_barrier_state.load(std::memory_order_acquire) == 1);
+    CHECK((s_options_publication_sequence.load(std::memory_order_acquire) & 1u) != 0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+
+    ++fg_lifecycle_test::g_fake_nvapi_epoch;
+    ResetFeedbackProducerLifecycle();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+
+    s_barrier_state.store(2, std::memory_order_release);
+    marker.join();
+    g_test_publish_locked_pause_hook = nullptr;
+
+    // Immediately upon return (before any subsequent sync): ALL consumers see clean state!
+    CHECK(observed_div == 1);
+    CHECK(!g_fg_presenting.load(std::memory_order_acquire));
+    CHECK(s_ai_evidence_cached.load(std::memory_order_acquire) == ReflexAiEvidence::Unavailable);
+    CHECK(Streamline_RouteRejection() == FgRouteRejection::NotPresenting);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+    CHECK(ComputeFGDivisorRaw() == 1);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1466,6 +1640,9 @@ int main() {
     TestGetState1xPreservedAfterAiExpiry();
     TestConcurrentPublishLockedMidWriteCoherence();
     TestProducerResetDuringDivisorSyncCoherence();
+    TestGetState1xBeforeAiExpiryCommitsPackedFacts();
+    TestNew2xStatementNeverTriggersFgOffCap();
+    TestLateStage1ProducerResetReconcilesRouteAndCache();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

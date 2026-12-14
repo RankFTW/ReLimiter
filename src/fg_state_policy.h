@@ -199,10 +199,13 @@ inline FgOffCapState FrameGeneration_ResolveOffCapState(
     ReflexAiEvidence ai_evidence = ReflexAiEvidence::Unavailable) noexcept {
     if (fg_divisor_raw > 1) return FgOffCapState::Presenting;
     if (mode_known && mode == 0) return FgOffCapState::Off;
-    if (mode_known && (statement_authority || actual_multiplier == 1)) return FgOffCapState::Off;
+    // Statement authority covers 1x..6x; only actual_multiplier == 1 confirms
+    // Off (a newly accepted >=2x statement must never yield Off).
+    if (statement_authority && actual_multiplier != 1) return FgOffCapState::Unknown;
+    const bool confirmed_one_x = actual_multiplier == 1;
+    if (mode_known && confirmed_one_x) return FgOffCapState::Off;
     if (ever_presenting_in_lifetime &&
-        (statement_authority || actual_multiplier == 1 ||
-         ai_evidence == ReflexAiEvidence::FreshZero)) {
+        (confirmed_one_x || ai_evidence == ReflexAiEvidence::FreshZero)) {
         return FgOffCapState::Off;
     }
     return FgOffCapState::Unknown;

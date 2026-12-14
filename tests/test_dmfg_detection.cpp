@@ -313,7 +313,14 @@ static bool run_fg_off_cap_state_tests() {
     {
         const FgOffCapState s = FrameGeneration_ResolveOffCapState(1, true, 1, true, 1, false);
         if (s != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s))
-            fail("SetOptions(mode=1) with fresh statement_authority should apply FG-Off cap");
+            fail("SetOptions(mode=1) with fresh statement_authority 1x should apply FG-Off cap");
+    }
+    // Fresh >=2x (or 0) statement_authority must NEVER resolve Off even if paired with stale raw=1.
+    {
+        if (FrameGeneration_ResolveOffCapState(1, true, 1, true, 2, false) != FgOffCapState::Unknown ||
+            FrameGeneration_ResolveOffCapState(1, true, 1, true, 2, true, ReflexAiEvidence::FreshZero) != FgOffCapState::Unknown ||
+            FrameGeneration_ResolveOffCapState(1, true, 1, true, 0, true, ReflexAiEvidence::FreshZero) != FgOffCapState::Unknown)
+            fail("non-1x statement_authority must never resolve Off");
     }
     // Active generation (divisor 2..6) -> Presenting, cap must NOT apply even if ever_presenting or mode==0.
     for (int divisor = 2; divisor <= 6; ++divisor) {

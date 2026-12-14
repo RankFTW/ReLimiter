@@ -52,6 +52,8 @@ struct FgDivisorSnapshot {
     bool mode_known = false;
     int mode = 0;
     double reflex_ai_us = 0.0;
+    ReflexAiEvidence ai_evidence = ReflexAiEvidence::Unavailable;
+    bool ever_presenting_in_lifetime = false;
 };
 
 // Best-effort non-blocking AI sync into published globals (OSD, route), then
@@ -116,6 +118,8 @@ struct FgDivisorSnapshot {
     bool mode_known = false;
     int mode = 0;
     double reflex_ai_us = 0.0;
+    ReflexAiEvidence ai_evidence = ReflexAiEvidence::Unavailable;
+    bool ever_presenting_in_lifetime = false;
 };
 
 inline void FrameGeneration_SyncAiEvidence() noexcept {}

@@ -1015,9 +1015,10 @@ static void RunDmfg(
     // ── DMFG Background FPS cap ──
     if (!IsProcessFocused()) {
         if (s_fg_off_cap_log_active) {
-            const int fg_divisor_raw = ComputeFGDivisorRaw();
+            FgOffCapState fg_off_state = FgOffCapState::Unknown;
+            const int fg_divisor_raw = ComputeFGDivisorRaw(nullptr, &fg_off_state);
             LogFgOffCapTransition(true, false, g_fg_off_fps.load(std::memory_order_relaxed),
-                fg_divisor_raw, FrameGeneration_GetOffCapState(fg_divisor_raw));
+                fg_divisor_raw, fg_off_state);
         }
         const int bg_fps = g_background_fps.load(std::memory_order_relaxed);
         const SchedulerCadenceContext cadence_context = GetCadenceContext(
@@ -1063,11 +1064,11 @@ static void RunDmfg(
     // ── DMFG FG-Off FPS cap ──
     const uint64_t fg_lifetime = Streamline_CurrentLifetimeGeneration();
     bool fg_smooth_motion = false;
-    const int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
+    FgOffCapState fg_off_state = FgOffCapState::Unknown;
+    const int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion, &fg_off_state);
     FrameGeneration_NotePresentingDivisor(fg_lifetime, fg_divisor_raw, fg_smooth_motion);
     FrameSplitting_PublishFgDivisor(fg_divisor_raw);
     const int fg_off_cap = g_fg_off_fps.load(std::memory_order_relaxed);
-    const FgOffCapState fg_off_state = FrameGeneration_GetOffCapState(fg_divisor_raw);
     const bool fg_off_active = FrameGeneration_ShouldApplyOffCap(fg_off_cap, fg_off_state);
     LogFgOffCapTransition(true, fg_off_active, fg_off_cap, fg_divisor_raw, fg_off_state);
     if (fg_off_active) {
@@ -1947,7 +1948,8 @@ void OnMarker(
     // after a frame's plan, or at the VRR passthrough exits below.
     uint64_t fg_lifetime = Streamline_CurrentLifetimeGeneration();
     bool fg_smooth_motion = false;
-    int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
+    FgOffCapState fg_off_state = FgOffCapState::Unknown;
+    int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion, &fg_off_state);
     const bool fg_loaded = IsFGDllLoaded();
     const bool fg_ever_presenting = FrameGeneration_EverPresentingInLifetime();
     const bool fg_poll_candidate = fg_loaded || fg_ever_presenting;
@@ -1956,7 +1958,7 @@ void OnMarker(
             fg_loaded, fg_ever_presenting, fg_divisor_raw, runtime.vrr)) {
         reflex_poll.PollOnce([&] { PollReflexLatencyReport(ReportFeedbackIntervalUs()); });
         fg_lifetime = Streamline_CurrentLifetimeGeneration();
-        fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
+        fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion, &fg_off_state);
     }
     FrameGeneration_NotePresentingDivisor(fg_lifetime, fg_divisor_raw, fg_smooth_motion);
     FrameSplitting_PublishFgDivisor(fg_divisor_raw);
@@ -2024,7 +2026,6 @@ void OnMarker(
     // ── Idle caps: OLED Care, background, FG-off (grid in Idle mode, L = 0) ──
     const int background_fps = g_background_fps.load(std::memory_order_relaxed);
     const int fg_off_cap = g_fg_off_fps.load(std::memory_order_relaxed);
-    const FgOffCapState fg_off_state = FrameGeneration_GetOffCapState(fg_divisor_raw);
     bool fg_off_active = false;
     double idle_interval_us = 0.0;
     if (oled_care_active) {

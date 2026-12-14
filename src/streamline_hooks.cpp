@@ -205,12 +205,19 @@ static FgFacts CurrentFacts() noexcept {
     return facts;
 }
 
-static bool PublishedEquals(const FgEffective& effective, FgRouteRejection rejection) noexcept {
+static bool PublishedEquals(
+    const FgFacts& facts,
+    uint64_t lifetime,
+    const FgEffective& effective,
+    FgRouteRejection rejection) noexcept {
+    const uint64_t expected_word =
+        FgLifetime_IsActive(lifetime) ? FgCommittedFacts_Pack(facts, lifetime) : 0ull;
     return g_fg_presenting.load(std::memory_order_relaxed) == effective.presenting &&
         g_fg_actual_multiplier.load(std::memory_order_relaxed) == effective.actual &&
         g_fg_multiplier.load(std::memory_order_relaxed) == effective.generated &&
         s_statement_authority.load(std::memory_order_relaxed) == effective.statement_authority &&
-        s_route_rejection.load(std::memory_order_relaxed) == rejection;
+        s_route_rejection.load(std::memory_order_relaxed) == rejection &&
+        s_committed_facts_word.load(std::memory_order_acquire) == expected_word;
 }
 
 // Under the options-state write sequence: publishes the resolver's result. A change of the effective state logs one
@@ -223,43 +230,61 @@ static void PublishLocked(const char* why, bool notify = true) noexcept {
         g_test_publish_locked_pause_hook(0);
     }
 #endif
-    // Revalidate live Reflex AI INSIDE the options write sequence on active
-    // lifetimes so a writer that waited behind another writer or a producer
-    // hard reset can never publish a stale pre-reset Positive AI snapshot.
-    const uint64_t active_lifetime =
-        s_streamline_lifetime_generation.load(std::memory_order_acquire);
-    if (notify && FgLifetime_IsActive(active_lifetime)) {
-        const ReflexAiSample live_ai = GetCurrentReflexAiSample();
-        if (live_ai.evidence == ReflexAiEvidence::Positive) {
-            FgLifetimeLatch_Mark(&s_ai_seen_lifetime, s_streamline_lifetime_generation, active_lifetime);
-        }
-        s_ai_evidence_cached.store(live_ai.evidence, std::memory_order_release);
-    }
-#ifdef RELIMITER_FG_LIFECYCLE_TEST
-    if (notify && g_test_publish_locked_pause_hook) {
-        g_test_publish_locked_pause_hook(1);
-    }
-#endif
-    const FgFacts facts = CurrentFacts();
-    const FgEffective effective = FrameGeneration_ResolveState(facts);
-    const FgRouteRejection rejection = FrameGeneration_RouteRejection(facts.dmfg, facts.mode_known, facts.mode,
-        effective.presenting, effective.generated);
     const bool previous_presenting = g_fg_presenting.load(std::memory_order_relaxed);
     const int previous_actual = g_fg_actual_multiplier.load(std::memory_order_relaxed);
     const int previous_generated = g_fg_multiplier.load(std::memory_order_relaxed);
     const bool previous_authority = s_statement_authority.load(std::memory_order_relaxed);
-    g_fg_multiplier.store(effective.generated, std::memory_order_relaxed);
-    g_fg_actual_multiplier.store(effective.actual, std::memory_order_release);
-    g_fg_presenting.store(effective.presenting, std::memory_order_relaxed);
-    if (effective.presenting) {
-        const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
-        FgLifetimeLatch_Mark(&s_ever_presenting_lifetime, s_streamline_lifetime_generation, lifetime);
+
+    FgFacts facts{};
+    FgEffective effective{};
+    FgRouteRejection rejection = FgRouteRejection::NotPresenting;
+    // Bounded reconciliation loop (at most 2 passes): revalidates live Reflex AI
+    // inside the options write sequence so a concurrent producer hard reset cannot
+    // leave stale presenting/route state or spuriously latch lifetime history.
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint64_t active_lifetime =
+            s_streamline_lifetime_generation.load(std::memory_order_acquire);
+        const bool active = FgLifetime_IsActive(active_lifetime);
+        ReflexAiEvidence sampled_ai = ReflexAiEvidence::Unavailable;
+        if (notify && active) {
+            sampled_ai = GetCurrentReflexAiSample().evidence;
+            s_ai_evidence_cached.store(sampled_ai, std::memory_order_release);
+        }
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+        if (pass == 0 && notify && g_test_publish_locked_pause_hook) {
+            g_test_publish_locked_pause_hook(1);
+        }
+#endif
+        if (notify && active) {
+            const ReflexAiEvidence verified_ai = GetCurrentReflexAiSample().evidence;
+            if (verified_ai != sampled_ai) {
+                sampled_ai = verified_ai;
+                s_ai_evidence_cached.store(sampled_ai, std::memory_order_release);
+            }
+            if (sampled_ai == ReflexAiEvidence::Positive) {
+                FgLifetimeLatch_Mark(&s_ai_seen_lifetime, s_streamline_lifetime_generation, active_lifetime);
+            }
+        }
+        facts = CurrentFacts();
+        effective = FrameGeneration_ResolveState(facts);
+        rejection = FrameGeneration_RouteRejection(facts.dmfg, facts.mode_known, facts.mode,
+            effective.presenting, effective.generated);
+        g_fg_multiplier.store(effective.generated, std::memory_order_relaxed);
+        g_fg_actual_multiplier.store(effective.actual, std::memory_order_release);
+        g_fg_presenting.store(effective.presenting, std::memory_order_relaxed);
+        if (effective.presenting) {
+            const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
+            FgLifetimeLatch_Mark(&s_ever_presenting_lifetime, s_streamline_lifetime_generation, lifetime);
+        }
+        s_statement_authority.store(effective.statement_authority, std::memory_order_release);
+        s_route_rejection.store(rejection, std::memory_order_release);
+        s_committed_facts_word.store(
+            active ? FgCommittedFacts_Pack(facts, active_lifetime) : 0ull,
+            std::memory_order_release);
+        if (!notify || !active || GetCurrentReflexAiSample().evidence == sampled_ai) {
+            break;
+        }
     }
-    s_statement_authority.store(effective.statement_authority, std::memory_order_release);
-    s_route_rejection.store(rejection, std::memory_order_release);
-    s_committed_facts_word.store(
-        FgLifetime_IsActive(active_lifetime) ? FgCommittedFacts_Pack(facts, active_lifetime) : 0ull,
-        std::memory_order_release);
     if (previous_presenting == effective.presenting && previous_actual == effective.actual &&
         previous_generated == effective.generated && previous_authority == effective.statement_authority) return;
     LOG_INFO("FG state (%s): presenting %s, multiplier %d, generated %d, from %s (statement %u%s, mode %s%u, "
@@ -278,9 +303,10 @@ static void PublishLocked(const char* why, bool notify = true) noexcept {
 }
 
 static void PublishIfChanged(const char* why) noexcept {
+    const uint64_t lifetime = s_streamline_lifetime_generation.load(std::memory_order_acquire);
     const FgFacts facts = CurrentFacts();
     const FgEffective effective = FrameGeneration_ResolveState(facts);
-    if (PublishedEquals(effective, FrameGeneration_RouteRejection(facts.dmfg, facts.mode_known, facts.mode,
+    if (PublishedEquals(facts, lifetime, effective, FrameGeneration_RouteRejection(facts.dmfg, facts.mode_known, facts.mode,
             effective.presenting, effective.generated))) return;
     const uint64_t write_sequence = BeginOptionsStateWrite();
     PublishLocked(why);
@@ -328,6 +354,8 @@ FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept {
     }
     const uint64_t committed =
         s_committed_facts_word.load(std::memory_order_acquire);
+    const bool ever_presenting =
+        s_ever_presenting_lifetime.load(std::memory_order_acquire) == lifetime_before;
     const ReflexAiSample ai = GetCurrentReflexAiSample();
     if (s_streamline_lifetime_generation.load(std::memory_order_acquire) !=
         lifetime_before) {
@@ -344,6 +372,8 @@ FgDivisorSnapshot FrameGeneration_ResolveDivisorSnapshot() noexcept {
     snap.mode_known = facts.mode_known;
     snap.mode = static_cast<int>(facts.mode);
     snap.reflex_ai_us = ai.frame_time_us;
+    snap.ai_evidence = ai.evidence;
+    snap.ever_presenting_in_lifetime = ever_presenting;
     return snap;
 }
 
