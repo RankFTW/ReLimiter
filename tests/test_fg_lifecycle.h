@@ -39,5 +39,13 @@ void Feedback_SetRing(const FakeFeedbackReport* reports, size_t count);
 void Feedback_ClearRing();
 uint64_t Feedback_PollCount();
 void Feedback_ResetPollCount();
+uint64_t Feedback_CurrentAiResetGen();
+void Feedback_SimulateDelayedAiSampleStore(
+    uint64_t stale_reset_gen,
+    uint32_t producer_epoch,
+    uint64_t frame_id,
+    double ai_us);
+void Feedback_SetResetInsideGetLatency(bool enable);
+size_t Feedback_DrainAdaptationSamples();
 
 } // namespace fg_lifecycle_test

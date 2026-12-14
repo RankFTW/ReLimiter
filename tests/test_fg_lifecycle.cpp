@@ -9,6 +9,7 @@
 #include "reflex_clock_map.h"
 #include "test_fg_lifecycle.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -138,9 +139,11 @@ void ResetAllTestState() {
     fg_lifecycle_test::Feedback_InstallFakeGetLatency();
     fg_lifecycle_test::Feedback_ClearRing();
     fg_lifecycle_test::Feedback_ResetPollCount();
+    fg_lifecycle_test::Feedback_SetResetInsideGetLatency(false);
     Streamline_ResetLifetime();
     ResetFeedbackProducerLifecycle();
     ApplyFeedbackResetRequests();
+    fg_lifecycle_test::Feedback_DrainAdaptationSamples();
 }
 
 // 1. NGX CreateFeature(11) failure/null/SEH rejection and multi-threaded teardown race.
@@ -435,6 +438,331 @@ void TestCompatLateNgxInferenceRearm() {
     CHECK(ComputeFGDivisorRaw() == 2);
 }
 
+// Helper matching fg_review.cpp's poll + observe cycle.
+void PublishAndPollFrame(uint64_t id, uint32_t gpu_us, uint32_t ai_us, bool* out_cadence = nullptr) {
+    PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                            PacingSourceMarker::SimulationStart, 0.0);
+    FakeFeedbackReport rep{id, gpu_us, ai_us};
+    fg_lifecycle_test::Feedback_SetRing(&rep, 1);
+    const bool cadence = PollReflexLatencyReport(16666.7);
+    if (out_cadence) *out_cadence = cadence;
+    const uint64_t lt = Streamline_CurrentLifetimeGeneration();
+    bool sm = false;
+    const int div = ComputeFGDivisorRaw(&sm);
+    FrameGeneration_NotePresentingDivisor(lt, div, sm);
+}
+
+// 6. Case A: CPU-only partial report (zero GPU duration) must NOT emit FreshZero/Off,
+//    and later GPU+AI completion of the SAME frame ID updates AI without duplicating adaptation.
+void TestCaseA_CpuOnlyReportThenSameFrameGpuCompletion() {
+    ResetAllTestState();
+    bool cadence = false;
+
+    // Frame 1: completed GPU + positive AI -> Positive, 2x, Presenting.
+    PublishAndPollFrame(1, 8000, 3000, &cadence);
+    CHECK(cadence);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+
+    // Frame 2 partial CPU-only report (gpu_us=0, ai_us=0): adaptation ingests CPU demand once,
+    // cadence is false, and AI evidence MUST NOT flip to FreshZero/Off.
+    PublishAndPollFrame(2, 0, 0, &cadence);
+    CHECK(!cadence);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+
+    // Frame 2 completes on the SAME frame ID with 8000 us GPU + 3000 us AI ->
+    // AI stays Positive (2x) and adaptation is NOT duplicated (0 new samples).
+    FakeFeedbackReport completed_pos{2, 8000, 3000};
+    fg_lifecycle_test::Feedback_SetRing(&completed_pos, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+
+    // Frame 3 partial CPU-only report -> still Positive, then SAME frame ID completes
+    // with 8000 us GPU + 0 us AI -> flips to FreshZero/Off without duplicating adaptation!
+    PublishAndPollFrame(3, 0, 0, &cadence);
+    CHECK(!cadence);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+
+    FakeFeedbackReport completed_zero{3, 8000, 0};
+    fg_lifecycle_test::Feedback_SetRing(&completed_zero, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+
+    // Frame 4 resumes positive AI cleanly.
+    PublishAndPollFrame(4, 8000, 3000, &cadence);
+    CHECK(cadence);
+    CHECK(fg_lifecycle_test::Feedback_DrainAdaptationSamples() == 1);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+}
+
+// 7. Case B: Teardown generation ordering (both sides of the odd/even transition).
+//    A marker sampling before, during (writer held / odd generation), or after
+//    Streamline_ResetLifetime() can NEVER carry old 2x state into the new lifetime.
+void TestCaseB_TeardownGenerationOrderingBothSides() {
+    ResetAllTestState();
+    Streamline_RecordReflexSyncStatement(2, false);
+    Streamline_RecordReflexSyncStatement(2, false);
+    FrameGeneration_OnPresent();
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_EverPresentingInLifetime());
+
+    // Side 1: hold options writer while another thread enters Streamline_ResetLifetime().
+    const uint64_t w = BeginOptionsStateWrite();
+    const uint64_t before = Streamline_CurrentLifetimeGeneration();
+    CHECK(FgLifetime_IsActive(before));
+    std::thread reset([] { Streamline_ResetLifetime(); });
+    // Yield briefly to let reset thread block on BeginOptionsStateWrite().
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Generation MUST NOT advance to the new lifetime while the writer still holds old state!
+    const uint64_t during_blocked_writer = Streamline_CurrentLifetimeGeneration();
+    CHECK(during_blocked_writer == before);
+    bool sm = false;
+    const int raw_while_held = ComputeFGDivisorRaw(&sm);
+    CHECK(raw_while_held == 2);
+    FrameGeneration_NotePresentingDivisor(during_blocked_writer, raw_while_held, sm);
+    // Odd in-progress generation tag must also be rejected unconditionally.
+    FrameGeneration_NotePresentingDivisor(before + 1, 2, false);
+    EndOptionsStateWrite(w);
+    reset.join();
+
+    // After reset: generation advanced by 2 (next even), payload and history are clean.
+    const uint64_t after = Streamline_CurrentLifetimeGeneration();
+    CHECK(after == before + 2 && FgLifetime_IsActive(after));
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+    CHECK(!Streamline_HasModeData());
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+
+    // Side 2: sampling immediately after reset sees raw=1; first matched zero-AI in
+    // the new lifetime stays Unknown (must NOT activate FG-Off cap).
+    ResetFeedbackAccumulators();
+    ApplyFeedbackResetRequests();
+    PublishAndPollFrame(4, 8000, 0);
+    CHECK(!FrameGeneration_EverPresentingInLifetime());
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+}
+
+// 8. Overlapping feedback.cpp commit across ResetReflexAiEvidence() AND delayed
+//    owned pre-reset report arriving BEFORE owned-sleep slots are cleared.
+void TestFeedbackOverlappingCommitAndPreClearDelayedReport() {
+    ResetAllTestState();
+    const uint32_t epoch = fg_lifecycle_test::g_fake_nvapi_epoch;
+
+    // Part 1: owned delayed report BEFORE ApplyFeedbackResetRequests() clears slots.
+    PublishReflexOwnedSleep(20, epoch, PacingSourceMarker::SimulationStart, 0.0);
+    PublishReflexOwnedSleep(21, epoch, PacingSourceMarker::SimulationStart, 0.0);
+    FakeFeedbackReport rep20{20, 8000, 3500};
+    fg_lifecycle_test::Feedback_SetRing(&rep20, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+
+    // Call ResetReflexAiEvidence() WITHOUT clearing s_reflex_owned_sleep (slot 21 stays live!).
+    ResetReflexAiEvidence();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+
+    FakeFeedbackReport delayed21{21, 8000, 3500};
+    fg_lifecycle_test::Feedback_SetRing(&delayed21, 1);
+    PollReflexLatencyReport(16666.7);
+    // Slot 21 matched, yet floor_fid=21 MUST reject delayed pre-reset frame 21!
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(ComputeFGDivisorRaw() == 1);
+
+    // Post-reset frame 22 (> floor 21) is accepted normally.
+    PublishReflexOwnedSleep(22, epoch, PacingSourceMarker::SimulationStart, 0.0);
+    FakeFeedbackReport fresh22{22, 8000, 0};
+    fg_lifecycle_test::Feedback_SetRing(&fresh22, 1);
+    PollReflexLatencyReport(16666.7);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+
+    // Part 2: paused matched poll resuming its seqlock sample write AFTER ResetReflexAiEvidence().
+    PublishReflexOwnedSleep(30, epoch, PacingSourceMarker::SimulationStart, 0.0);
+    const uint64_t stale_gen = fg_lifecycle_test::Feedback_CurrentAiResetGen();
+    ResetReflexAiEvidence();
+    CHECK(fg_lifecycle_test::Feedback_CurrentAiResetGen() == stale_gen + 2);
+    // Simulate the paused poll writing its stale-generation sample after reset finished.
+    fg_lifecycle_test::Feedback_SimulateDelayedAiSampleStore(stale_gen, epoch, 30, 3500.0);
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(ComputeFGDivisorRaw() == 1);
+
+    // Part 3: real mid-poll ResetReflexAiEvidence() firing inside GetLatency().
+    PublishReflexOwnedSleep(31, epoch, PacingSourceMarker::SimulationStart, 0.0);
+    FakeFeedbackReport rep31{31, 8000, 3500};
+    fg_lifecycle_test::Feedback_SetRing(&rep31, 1);
+    fg_lifecycle_test::Feedback_SetResetInsideGetLatency(true);
+    CHECK(!PollReflexLatencyReport(16666.7));
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(ComputeFGDivisorRaw() == 1);
+}
+
+// 9. Cases C & D: compat mode with SetOptions(On) and AI-only presentation:
+//    - Case C: 257 report gaps (Unavailable AI) must resolve Unknown, NOT Off.
+//    - Case D: positive AI after expired 3s window must NOT rearm/latch sticky
+//      s_legacy_presenting, so later zero-AI pauses cleanly enter Off and resume 2x.
+void TestCaseCD_CompatAiOnlyMissingReportsAndPause() {
+    // Case C
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    FakeViewport vp{};
+    FakeOptions on{};
+    on.mode = 1;
+    on.num_frames = 1;
+    CHECK(Detour_SetOptions_Compat(&vp, &on) == sl_eOk);
+    ResetFeedbackAccumulators();
+    ApplyFeedbackResetRequests();
+    PublishAndPollFrame(1, 8000, 3000);
+    CHECK(FrameGeneration_EverPresentingInLifetime());
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+
+    fg_lifecycle_test::Feedback_ClearRing();
+    for (uint64_t id = 2; id <= 258; ++id) {
+        PublishReflexOwnedSleep(id, fg_lifecycle_test::g_fake_nvapi_epoch,
+                                PacingSourceMarker::SimulationStart, 0.0);
+        PollReflexLatencyReport(16666.7);
+    }
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Unavailable);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(Streamline_HasModeData());
+    CHECK(FrameGeneration_EverPresentingInLifetime());
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Unknown);
+    CHECK(!FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+
+    // Case D
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    CHECK(Detour_SetOptions_Compat(&vp, &on) == sl_eOk);
+    ResetFeedbackAccumulators();
+    ApplyFeedbackResetRequests();
+
+    const int64_t four_sec_ticks = GetQPCFrequency() * 4;
+    s_fg_inference_start_qpc.fetch_sub(four_sec_ticks, std::memory_order_acq_rel);
+    FrameGeneration_OnPresent();
+    CHECK(s_fg_inference_awaiting_evidence.load(std::memory_order_acquire));
+    CHECK(!s_legacy_presenting.load(std::memory_order_acquire));
+
+    // Positive Reflex AI arrives without NGX creation: drives 2x dynamically without
+    // re-arming or promoting sticky s_legacy_presenting!
+    PublishAndPollFrame(1, 8000, 3000);
+    FrameGeneration_OnPresent();
+    CHECK(!s_fg_inference_pending.load(std::memory_order_acquire));
+    CHECK(!s_legacy_presenting.load(std::memory_order_acquire));
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+
+    PublishAndPollFrame(2, 8000, 3000);
+    FrameGeneration_OnPresent();
+    CHECK(!s_legacy_presenting.load(std::memory_order_acquire));
+    CHECK(ComputeFGDivisorRaw() == 2);
+
+    // Pause / menu with completed zero-AI reports while mode stays On -> Off!
+    ResetFeedbackAccumulators();
+    ApplyFeedbackResetRequests();
+    PublishAndPollFrame(3, 8000, 0);
+    FrameGeneration_OnPresent();
+    PublishAndPollFrame(4, 8000, 0);
+    FrameGeneration_OnPresent();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::FreshZero);
+    CHECK(ComputeFGDivisorRaw() == 1);
+    CHECK(FrameGeneration_GetOffCapState(1) == FgOffCapState::Off);
+    CHECK(FrameGeneration_ShouldApplyOffCap(60, FrameGeneration_GetOffCapState(1)));
+
+    // Resume gameplay -> positive AI returns immediately to 2x / Presenting!
+    PublishAndPollFrame(5, 8000, 3000);
+    FrameGeneration_OnPresent();
+    CHECK(GetCurrentReflexAiEvidence() == ReflexAiEvidence::Positive);
+    CHECK(ComputeFGDivisorRaw() == 2);
+    CHECK(FrameGeneration_GetOffCapState(2) == FgOffCapState::Presenting);
+}
+
+// 10. Case E: Forza-like explicit Off, On 2x, explicit Off, On 2x, mode-preserving 1x and 2x.
+void TestCaseE_ForzaLikeSequence() {
+    ResetAllTestState();
+    g_config.streamline_compat = false;
+    fg_lifecycle_test::g_fake_discovery_dlssg = true;
+    FakeViewport vp{};
+    FakeOptions off{};
+    off.mode = 0;
+    off.num_frames = 1;
+    FakeOptions on{};
+    on.mode = 1;
+    on.num_frames = 1;
+
+    const auto statement = [](uint32_t n) {
+        Streamline_RecordReflexSyncStatement(n, false);
+        Streamline_RecordReflexSyncStatement(n, false);
+        FrameGeneration_OnPresent();
+    };
+    const auto verify = [](FgOffCapState expected) {
+        const int div = ComputeFGDivisorRaw();
+        CHECK(FrameGeneration_GetOffCapState(div) == expected);
+        CHECK(FrameGeneration_ShouldApplyOffCap(60, expected) == (expected == FgOffCapState::Off));
+        CHECK(!FrameGeneration_ShouldApplyOffCap(0, expected));
+    };
+
+    statement(1);
+    verify(FgOffCapState::Unknown);
+    CHECK(Detour_SetOptions(&vp, &off) == sl_eOk);
+    verify(FgOffCapState::Off);
+    CHECK(Detour_SetOptions(&vp, &on) == sl_eOk);
+    statement(2);
+    verify(FgOffCapState::Presenting);
+    CHECK(Detour_SetOptions(&vp, &off) == sl_eOk);
+    verify(FgOffCapState::Off);
+    CHECK(Detour_SetOptions(&vp, &on) == sl_eOk);
+    statement(2);
+    verify(FgOffCapState::Presenting);
+    statement(1);
+    verify(FgOffCapState::Off);
+    statement(2);
+    verify(FgOffCapState::Presenting);
+}
+
+// 11. Fixed driver_limiter failure fallback single-poll invariant with real Reflex polling.
+void TestFixedDriverLimiterFallbackSinglePoll() {
+    ResetAllTestState();
+    // No recognized FG DLL, AI-only history at raw 2x, Fixed refresh (vrr=false).
+    CHECK(!IsFGDllLoaded());
+    PublishAndPollFrame(1, 8000, 3000);
+    CHECK(FrameGeneration_EverPresentingInLifetime());
+    CHECK(ComputeFGDivisorRaw() == 2);
+
+    const uint64_t polls_before = fg_lifecycle_test::Feedback_PollCount();
+    const bool fg_loaded = IsFGDllLoaded();
+    const bool ever = FrameGeneration_EverPresentingInLifetime();
+    const bool fg_poll_candidate = fg_loaded || ever;
+    const int fg_div = ComputeFGDivisorRaw();
+    ReflexPollGuard reflex_poll;
+    if (FrameGeneration_ShouldPrePollReflex(fg_loaded, ever, fg_div, /*vrr=*/false)) {
+        reflex_poll.PollOnce([&] { PollReflexLatencyReport(16666.7); });
+    }
+    CHECK(!reflex_poll.polled); // raw=2 without DLL does not pre-poll on Fixed
+    // Fixed branch polls before ApplyDriverLimiter.
+    reflex_poll.PollOnce([&] { PollReflexLatencyReport(16666.7); });
+    // ApplyDriverLimiter fails and falls back to run_test_passthrough -> must NOT poll again!
+    if (fg_poll_candidate) {
+        reflex_poll.PollOnce([&] { PollReflexLatencyReport(16666.7); });
+    }
+    CHECK(fg_lifecycle_test::Feedback_PollCount() - polls_before == 1);
+}
+
 } // namespace
 
 int main() {
@@ -445,6 +773,12 @@ int main() {
     TestTeardownIsolationAndSmoothMotionCapture();
     TestManualDmfgStartupOff();
     TestCompatLateNgxInferenceRearm();
+    TestCaseA_CpuOnlyReportThenSameFrameGpuCompletion();
+    TestCaseB_TeardownGenerationOrderingBothSides();
+    TestFeedbackOverlappingCommitAndPreClearDelayedReport();
+    TestCaseCD_CompatAiOnlyMissingReportsAndPause();
+    TestCaseE_ForzaLikeSequence();
+    TestFixedDriverLimiterFallbackSinglePoll();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

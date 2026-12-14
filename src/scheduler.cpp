@@ -1950,10 +1950,11 @@ void OnMarker(
     int fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
     const bool fg_loaded = IsFGDllLoaded();
     const bool fg_ever_presenting = FrameGeneration_EverPresentingInLifetime();
-    const bool polled_before_routing = FrameGeneration_ShouldPrePollReflex(
-        fg_loaded, fg_ever_presenting, fg_divisor_raw, runtime.vrr);
-    if (polled_before_routing) {
-        PollReflexLatencyReport(ReportFeedbackIntervalUs());
+    const bool fg_poll_candidate = fg_loaded || fg_ever_presenting;
+    ReflexPollGuard reflex_poll;
+    if (FrameGeneration_ShouldPrePollReflex(
+            fg_loaded, fg_ever_presenting, fg_divisor_raw, runtime.vrr)) {
+        reflex_poll.PollOnce([&] { PollReflexLatencyReport(ReportFeedbackIntervalUs()); });
         fg_lifetime = Streamline_CurrentLifetimeGeneration();
         fg_divisor_raw = ComputeFGDivisorRaw(&fg_smooth_motion);
     }
@@ -2016,8 +2017,8 @@ void OnMarker(
                                            double fg_divisor, const PacingPipelineSnapshot& pipeline) noexcept {
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger), trigger, marker, regime, cap_fps),
             pipeline, extra_flags, fg_divisor);
-        if ((fg_loaded || fg_ever_presenting) && !polled_before_routing)
-            PollReflexLatencyReport(ReportFeedbackIntervalUs());
+        if (fg_poll_candidate)
+            reflex_poll.PollOnce([&] { PollReflexLatencyReport(ReportFeedbackIntervalUs()); });
     };
 
     // ── Idle caps: OLED Care, background, FG-off (grid in Idle mode, L = 0) ──
@@ -2074,8 +2075,8 @@ void OnMarker(
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger), trigger,
             marker, input.regime, input.target_fps), ResolvePipeline(trigger, config, runtime),
             input.extra_flags, input.fg_divisor);
-        if ((fg_loaded || fg_ever_presenting) && !polled_before_routing)
-            PollReflexLatencyReport(ReportFeedbackIntervalUs());
+        if (fg_poll_candidate)
+            reflex_poll.PollOnce([&] { PollReflexLatencyReport(ReportFeedbackIntervalUs()); });
         return;
     }
     // Test mode reflex_only: ReLimiter paces nothing whatever the saved cap and the timing regime (the cap is not
@@ -2114,8 +2115,8 @@ void OnMarker(
         input.fixed = g_vblank_phase.Reference();
         input.base_interval_us = interval_us;
         input.period_identity_us = ComputeFixedInterval(static_cast<double>(fg_divisor_raw));
-        // Poll once on fixed-refresh non-FG (when FG is loaded, polled already ran before routing).
-        if (!polled_before_routing) PollReflexLatencyReport(interval_us);
+        // Poll once on fixed-refresh non-FG (when FG is loaded, pre-poll already ran before routing).
+        reflex_poll.PollOnce([&] { PollReflexLatencyReport(interval_us); });
         // This frame's Reflex reports, before its plan.
         DrainReflexReports(config);
         input.interval_us = interval_us;
@@ -2151,8 +2152,8 @@ void OnMarker(
         RunPassthrough(GetCadenceContext(Scheduler_MakePlanKey(frameID, trigger), trigger,
             marker, input.regime, target_fps), ResolvePipeline(trigger, config, runtime),
             0, input.fg_divisor);
-        if ((fg_loaded || fg_ever_presenting) && !polled_before_routing)
-            PollReflexLatencyReport(ReportFeedbackIntervalUs());
+        if (fg_poll_candidate)
+            reflex_poll.PollOnce([&] { PollReflexLatencyReport(ReportFeedbackIntervalUs()); });
         return;
     }
     input.regime = SchedulerCadenceRegime::Vrr;
@@ -2174,13 +2175,13 @@ void OnMarker(
     input.period_identity_us = VrrPeriodIdentityUs(vrr_target_fps, fg_divisor_raw);
     // This frame's reports were drained before the end-of-frame poll; keep
     // that poll's samples for the next frame's drain (unless already polled before routing).
-    pending_feedback.retain_for_drain = !polled_before_routing;
+    pending_feedback.retain_for_drain = !reflex_poll.polled;
     if (pipeline.placement == PacingSourcePlacement::DriverLimiter) {
         if (ApplyDriverLimiter(DriverLimiterIntervalUs(input))) {
             driver_limiter.active = true;
             driver_limiter.interval_us = DriverLimiterIntervalUs(input);
             RunDriverLimited(input, pipeline);
-            if (!polled_before_routing) PollReflexLatencyReport(input.interval_us);
+            reflex_poll.PollOnce([&] { PollReflexLatencyReport(input.interval_us); });
             return;
         }
         runtime.driver_limiter_unavailable = true;
@@ -2192,5 +2193,5 @@ void OnMarker(
         }
     }
     RunPlanned(input, pipeline, config);
-    if (!polled_before_routing) PollReflexLatencyReport(input.interval_us);
+    reflex_poll.PollOnce([&] { PollReflexLatencyReport(input.interval_us); });
 }

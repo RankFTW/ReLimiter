@@ -15,9 +15,13 @@ namespace {
 std::mutex s_ring_mutex;
 std::vector<FakeFeedbackReport> s_ring_reports;
 std::atomic<uint64_t> s_poll_count{0};
+std::atomic<bool> s_reset_inside_get_latency{false};
 
 int __cdecl FakeGetLatency(IUnknown*, NV_LATENCY_RESULT_PARAMS_LOCAL* params) {
     s_poll_count.fetch_add(1, std::memory_order_relaxed);
+    if (s_reset_inside_get_latency.exchange(false, std::memory_order_acq_rel)) {
+        ResetReflexAiEvidence();
+    }
     if (!params) return -1;
     std::memset(params->frameReport, 0, sizeof(params->frameReport));
     std::lock_guard<std::mutex> lock(s_ring_mutex);
@@ -64,6 +68,31 @@ uint64_t Feedback_PollCount() {
 
 void Feedback_ResetPollCount() {
     s_poll_count.store(0, std::memory_order_release);
+}
+
+uint64_t Feedback_CurrentAiResetGen() {
+    return s_reflex_ai_reset_gen.load(std::memory_order_acquire);
+}
+
+void Feedback_SimulateDelayedAiSampleStore(
+    uint64_t stale_reset_gen,
+    uint32_t producer_epoch,
+    uint64_t frame_id,
+    double ai_us) {
+    StoreReflexAiSample(stale_reset_gen, producer_epoch, frame_id, ai_us);
+}
+
+void Feedback_SetResetInsideGetLatency(bool enable) {
+    s_reset_inside_get_latency.store(enable, std::memory_order_release);
+}
+
+size_t Feedback_DrainAdaptationSamples() {
+    size_t count = 0;
+    ReflexFrameTimeSample sample{};
+    while (ConsumeReflexFrameTimeSample(&sample)) {
+        ++count;
+    }
+    return count;
 }
 
 } // namespace fg_lifecycle_test

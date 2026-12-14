@@ -173,12 +173,10 @@ inline FgOffCapState FrameGeneration_ResolveOffCapState(
     if (fg_divisor_raw > 1) return FgOffCapState::Presenting;
     if (mode_known && mode == 0) return FgOffCapState::Off;
     if (mode_known && (statement_authority || actual_multiplier == 1)) return FgOffCapState::Off;
-    if (ever_presenting_in_lifetime) {
-        if (mode_known || statement_authority || actual_multiplier == 1 ||
-            ai_evidence == ReflexAiEvidence::FreshZero) {
-            return FgOffCapState::Off;
-        }
-        return FgOffCapState::Unknown;
+    if (ever_presenting_in_lifetime &&
+        (statement_authority || actual_multiplier == 1 ||
+         ai_evidence == ReflexAiEvidence::FreshZero)) {
+        return FgOffCapState::Off;
     }
     return FgOffCapState::Unknown;
 }
@@ -201,16 +199,37 @@ inline bool FrameGeneration_ShouldPrePollReflex(
     return ever_presenting_in_lifetime && fg_divisor_raw == 1;
 }
 
+// Enforces the one-poll-per-frame invariant across all branches of one
+// scheduler invocation (pre-poll, Fixed/VRR polls, and fallback passthrough).
+struct ReflexPollGuard {
+    bool polled = false;
+
+    template <typename Fn>
+    bool PollOnce(Fn&& poll_fn) noexcept {
+        if (polled) return false;
+        polled = true;
+        poll_fn();
+        return true;
+    }
+};
+
+// Odd/even lifetime generation predicate: even non-zero generations denote a
+// stable active lifetime; odd generations denote teardown in progress.
+inline bool FgLifetime_IsActive(uint64_t generation) noexcept {
+    return generation != 0 && (generation & 1u) == 0;
+}
+
 // Lock-free monotonic lifetime-generation latch. Callers sample
 // `current_generation` BEFORE reading FG evidence; committing
-// `sampled_generation` advances `latched_generation` up to `sampled_generation`
-// only while `current_generation` matches. Even if teardown increments
-// `current_generation` from G to G+1 mid-commit, writing G never equals G+1.
+// `sampled_generation` rejects odd (in-progress teardown) generations and
+// advances `latched_generation` up to `sampled_generation` only while
+// `current_generation` matches. Because teardown transitions even G -> odd G+1
+// (clear payload) -> even G+2, a paused reader from G or G+1 can never match G+2.
 inline bool FgLifetimeLatch_Mark(
     std::atomic<uint64_t>* latched_generation,
     const std::atomic<uint64_t>& current_generation,
     uint64_t sampled_generation) noexcept {
-    if (!latched_generation || sampled_generation == 0) return false;
+    if (!latched_generation || !FgLifetime_IsActive(sampled_generation)) return false;
     if (current_generation.load(std::memory_order_acquire) != sampled_generation) return false;
     uint64_t prev = latched_generation->load(std::memory_order_acquire);
     while (prev < sampled_generation) {
@@ -228,7 +247,8 @@ inline bool FgLifetimeLatch_IsSet(
     const std::atomic<uint64_t>& latched_generation,
     const std::atomic<uint64_t>& current_generation) noexcept {
     const uint64_t current = current_generation.load(std::memory_order_acquire);
-    return current != 0 && latched_generation.load(std::memory_order_acquire) == current;
+    return FgLifetime_IsActive(current) &&
+        latched_generation.load(std::memory_order_acquire) == current;
 }
 
 // Single-timestamp generation-gated publication (used by NGX CreateFeature(11)
@@ -262,10 +282,12 @@ struct FgGenerationTimestamp {
 };
 
 // Compatibility-mode deferred inference re-arming predicate: when an earlier
-// 3-second confirmation window expired without passive runtime evidence, a
-// later valid NGX FG creation or positive Reflex AI report for the same
-// configured viewport re-arms the deferred confirmation window on Present
-// (never setting immediate presentation).
+// 3-second confirmation window expired without NGX FG creation, a later valid
+// NGX CreateFeature(11) for the same configured viewport re-arms the deferred
+// confirmation window on Present (never setting immediate presentation).
+// Live Reflex AI frame time alone MUST NOT re-arm sticky legacy presentation,
+// because FrameGeneration_SelectDivisor already responds dynamically to live
+// positive/zero AI reports without locking pauses at 2x.
 inline bool FrameGeneration_ShouldRearmCompatInference(
     bool compat_mode,
     bool awaiting_evidence,
@@ -276,7 +298,7 @@ inline bool FrameGeneration_ShouldRearmCompatInference(
     int configured_generated,
     uint64_t awaiting_viewport,
     uint64_t configured_viewport,
-    bool passive_runtime_evidence) noexcept {
+    bool ngx_fg_created) noexcept {
     return compat_mode &&
         awaiting_evidence &&
         !inference_pending &&
@@ -285,7 +307,7 @@ inline bool FrameGeneration_ShouldRearmCompatInference(
         configured_generated > 0 &&
         awaiting_viewport != 0 &&
         awaiting_viewport == configured_viewport &&
-        passive_runtime_evidence;
+        ngx_fg_created;
 }
 
 inline const char* FgOffCapState_Text(FgOffCapState state) noexcept {

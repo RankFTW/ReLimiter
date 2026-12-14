@@ -198,15 +198,27 @@ static bool run_fg_off_cap_state_tests() {
             }
         }
     }
-    // Transition 2x -> 1x -> 2x with Streamline mode_known=true (mode=1) and ever_presenting=true.
+    // Transition 2x -> 1x -> 2x with Streamline mode_known=true (mode=1) and ever_presenting=true:
+    // - Streamline 1x confirmation (statement_authority or actual==1) or completed zero-AI -> Off.
+    // - Missing AI evidence without Streamline 1x confirmation (Case C: 257 report gaps) -> Unknown.
     {
         const FgOffCapState s1 = FrameGeneration_ResolveOffCapState(2, true, 1, false, 2, true);
-        const FgOffCapState s2 = FrameGeneration_ResolveOffCapState(1, true, 1, false, 0, true);
+        const FgOffCapState s_missing = FrameGeneration_ResolveOffCapState(
+            1, true, 1, false, 0, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s_zero = FrameGeneration_ResolveOffCapState(
+            1, true, 1, false, 0, true, ReflexAiEvidence::FreshZero);
+        const FgOffCapState s_stmt = FrameGeneration_ResolveOffCapState(
+            1, true, 1, true, 1, true, ReflexAiEvidence::Unavailable);
+        const FgOffCapState s_getstate = FrameGeneration_ResolveOffCapState(
+            1, true, 1, false, 1, true, ReflexAiEvidence::Unavailable);
         const FgOffCapState s3 = FrameGeneration_ResolveOffCapState(2, true, 1, false, 2, true);
         if (s1 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s1) ||
-            s2 != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s2) ||
+            s_missing != FgOffCapState::Unknown || FrameGeneration_ShouldApplyOffCap(60, s_missing) ||
+            s_zero != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_zero) ||
+            s_stmt != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_stmt) ||
+            s_getstate != FgOffCapState::Off || !FrameGeneration_ShouldApplyOffCap(60, s_getstate) ||
             s3 != FgOffCapState::Presenting || FrameGeneration_ShouldApplyOffCap(60, s3))
-            fail("Streamline 2x -> 1x -> 2x transition");
+            fail("Streamline mode_known=true 2x -> missing/zero/1x -> 2x transition");
     }
     // Transition 2x -> 1x -> 2x without Streamline (mode_known=false, ever_presenting=true):
     // Fresh zero AI report confirms Off; lost/unavailable AI report stays Unknown so
@@ -247,31 +259,65 @@ static bool run_fg_off_cap_state_tests() {
             FrameGeneration_ShouldPrePollReflex(true, false, 2, true))
             fail("FrameGeneration_ShouldPrePollReflex");
     }
-    // Generation-tagged lifetime latch: a paused reader from generation G cannot arm G+1.
+    // ReflexPollGuard: enforces single poll per invocation including Fixed driver_limiter
+    // failure falling back to run_test_passthrough when pre-poll did not run.
     {
-        std::atomic<uint64_t> current_gen{1};
+        int poll_count = 0;
+        ReflexPollGuard guard;
+        const bool pre_poll = FrameGeneration_ShouldPrePollReflex(false, true, 2, false);
+        if (pre_poll) fail("AI-only 2x Fixed without DLL should not pre-poll");
+        // Fixed mode polls once before DrainReflexReports / ApplyDriverLimiter.
+        if (!guard.PollOnce([&] { ++poll_count; })) fail("Fixed first poll should run");
+        // Driver limiter fails and falls back to run_test_passthrough -> must NOT poll again.
+        if (guard.PollOnce([&] { ++poll_count; }) || poll_count != 1)
+            fail("Fixed driver_limiter fallback must not poll Reflex twice");
+
+        int pre_poll_count = 0;
+        ReflexPollGuard pre_guard;
+        if (!FrameGeneration_ShouldPrePollReflex(false, true, 1, false))
+            fail("AI-only 1x Fixed should pre-poll");
+        if (!pre_guard.PollOnce([&] { ++pre_poll_count; }) ||
+            pre_guard.PollOnce([&] { ++pre_poll_count; }) ||
+            pre_poll_count != 1)
+            fail("Pre-polled frame must not poll Reflex a second time");
+    }
+    // Odd/even generation-tagged lifetime latch: rejects 0 and odd (teardown-in-progress)
+    // generations, and prevents a paused reader from G or G+1 from arming G+2.
+    {
+        std::atomic<uint64_t> current_gen{2};
         std::atomic<uint64_t> latched{0};
+        if (FgLifetime_IsActive(0) || FgLifetime_IsActive(1) || FgLifetime_IsActive(3) ||
+            !FgLifetime_IsActive(2) || !FgLifetime_IsActive(4))
+            fail("FgLifetime_IsActive parity");
         if (FgLifetimeLatch_IsSet(latched, current_gen))
             fail("latch should start unset");
-        if (!FgLifetimeLatch_Mark(&latched, current_gen, 1) ||
-            !FgLifetimeLatch_IsSet(latched, current_gen))
-            fail("latch should mark in current generation");
-        current_gen.fetch_add(1, std::memory_order_acq_rel); // teardown: 1 -> 2
-        if (FgLifetimeLatch_IsSet(latched, current_gen))
-            fail("teardown must clear latch immediately");
-        if (FgLifetimeLatch_Mark(&latched, current_gen, 1) ||
-            FgLifetimeLatch_IsSet(latched, current_gen))
-            fail("stale generation 1 commit must not arm generation 2");
-        // Even if latched was 0 before a mid-commit race wrote 1, 1 != 2 stays false.
-        latched.store(1, std::memory_order_release);
-        if (FgLifetimeLatch_IsSet(latched, current_gen))
-            fail("mid-commit write of G must not read as set in G+1");
         if (!FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
             !FgLifetimeLatch_IsSet(latched, current_gen))
-            fail("latch should mark in generation 2");
-        if (FgLifetimeLatch_Mark(&latched, current_gen, 1) ||
-            latched.load(std::memory_order_acquire) != 2)
-            fail("stale generation 1 must not downgrade generation 2");
+            fail("latch should mark in even generation 2");
+        // Teardown begins: 2 -> 3 (odd).
+        current_gen.fetch_add(1, std::memory_order_acq_rel);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("odd teardown generation must read unset");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 3) ||
+            FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("odd teardown generation must reject marks");
+        // Teardown finishes: 3 -> 4 (even).
+        current_gen.fetch_add(1, std::memory_order_acq_rel);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("new even generation 4 must start unset");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
+            FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("stale generation 2 commit must not arm generation 4");
+        // Even if a mid-commit race wrote 2 while current_gen moved to 4, 2 != 4 stays false.
+        latched.store(2, std::memory_order_release);
+        if (FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("mid-commit write of G must not read as set in G+2");
+        if (!FgLifetimeLatch_Mark(&latched, current_gen, 4) ||
+            !FgLifetimeLatch_IsSet(latched, current_gen))
+            fail("latch should mark in even generation 4");
+        if (FgLifetimeLatch_Mark(&latched, current_gen, 2) ||
+            latched.load(std::memory_order_acquire) != 4)
+            fail("stale generation 2 must not downgrade generation 4");
     }
     // Single-timestamp generation-gated NGX creation publication.
     {
