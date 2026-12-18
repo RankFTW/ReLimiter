@@ -3,6 +3,7 @@
 // fg_divisor.cpp together with deterministic fake driver/hook boundaries.
 #include "../src/streamline_hooks.cpp"
 #include "fg_divisor.h"
+#include "fg_divisor_policy.h"
 #include "frame_timeline.h"
 #include "nvapi_hooks.h"
 #include "pacing_telemetry.h"
@@ -65,9 +66,13 @@ bool ModulePresence_FrameGenerationRuntime() noexcept { return fg_lifecycle_test
 bool ModulePresence_SmoothMotion() noexcept { return fg_lifecycle_test::g_fake_smooth_motion; }
 StreamlineResolvedFeatures StreamlineDiscovery_Resolve(HMODULE, StreamlineFeatureResolver) noexcept { return {}; }
 bool StreamlineDiscovery_HasDlssG() noexcept { return fg_lifecycle_test::g_fake_discovery_dlssg; }
+static std::atomic<uint32_t> s_fg_multiplier_changed_invalidations{0};
 void StreamlineHandoff_Invalidate(const char* reason, uint64_t) noexcept {
-    if (reason && std::strcmp(reason, "streamline_lifetime_reset") == 0) {
+    if (!reason) return;
+    if (std::strcmp(reason, "streamline_lifetime_reset") == 0) {
         s_reset_handoff_entered.store(true, std::memory_order_release);
+    } else if (std::strcmp(reason, "fg_multiplier_changed") == 0) {
+        s_fg_multiplier_changed_invalidations.fetch_add(1, std::memory_order_relaxed);
     }
 }
 void StreamlineQueue_BlockFeature() noexcept {}
@@ -147,6 +152,7 @@ void ResetAllTestState() {
     fg_lifecycle_test::g_fake_nvapi_epoch = 1;
     s_on_fg_state_change_flushes = false;
     s_reset_handoff_entered.store(false, std::memory_order_release);
+    s_fg_multiplier_changed_invalidations.store(0, std::memory_order_relaxed);
 #ifdef RELIMITER_FG_LIFECYCLE_TEST
     g_test_publish_locked_pause_hook = nullptr;
 #endif
@@ -547,6 +553,7 @@ void TestCaseB_TeardownGenerationOrderingBothSides() {
     const uint64_t before = Streamline_CurrentLifetimeGeneration();
     CHECK(FgLifetime_IsActive(before));
     s_reset_handoff_entered.store(false, std::memory_order_release);
+    s_fg_multiplier_changed_invalidations.store(0, std::memory_order_relaxed);
     std::thread reset([] { Streamline_ResetLifetime(); });
     // Deterministic handshake: wait until reset thread has entered Streamline_ResetLifetime()
     // and is blocking on BeginOptionsStateWrite() without any wall-clock sleep.
@@ -1946,6 +1953,77 @@ void TestPackedOnlyFactUpdateDoesNotBlockPresent() {
 #endif
 }
 
+// 27. Off -> On in compatibility mode clears stale Off-era 1x in-band statement
+//     so g_fg_multiplier does not bounce 1 -> 0 -> 1 or emit spurious
+//     fg_multiplier_changed invalidations; confirming 2x in-band cancels pending
+//     deferred inference; a genuine 2x -> 3x change still invalidates.
+void TestCompatModeToggleClearsStaleStatementAndCancelsDeferredInference() {
+    ResetAllTestState();
+    g_config.streamline_compat = true;
+    fg_lifecycle_test::g_fake_fg_runtime_loaded = true;
+
+    FakeViewport vp{};
+    vp.id = 1;
+    FakeOptions off{};
+    off.mode = 0;
+    off.num_frames = 1;
+    FakeOptions on{};
+    on.mode = 1;
+    on.num_frames = 1;
+
+    const auto send_statement = [](uint32_t n) {
+        Streamline_RecordReflexSyncStatement(n, false);
+        Streamline_RecordReflexSyncStatement(n, false);
+        FrameGeneration_OnPresent();
+    };
+
+    // Start in Off with configured=1 (2x) and active Off-era 1x statements.
+    CHECK(Detour_SetOptions_Compat(&vp, &off) == sl_eOk);
+    send_statement(1);
+    CheckDivisorAndCap(1, FgOffCapState::Off);
+    CHECK(g_fg_multiplier.load(std::memory_order_relaxed) == 1);
+
+    // Toggle Off -> On with same configured=1 (2x): stale 1x statement must be
+    // cleared immediately, keeping g_fg_multiplier == 1 (no 1 -> 0 bounce) and
+    // zero fg_multiplier_changed invalidations.
+    s_fg_multiplier_changed_invalidations.store(0, std::memory_order_relaxed);
+    CHECK(Detour_SetOptions_Compat(&vp, &on) == sl_eOk);
+    CHECK(g_fg_multiplier.load(std::memory_order_relaxed) == 1);
+    CHECK(!g_fg_presenting.load(std::memory_order_relaxed));
+    CHECK(!Streamline_StatementAuthority());
+    CHECK(s_fg_multiplier_changed_invalidations.load(std::memory_order_relaxed) == 0);
+    CHECK(s_fg_inference_pending.load(std::memory_order_acquire));
+    CheckDivisorAndCap(1, FgOffCapState::Unknown);
+
+    // Two agreeing 2x in-band statements confirm presentation without bouncing
+    // g_fg_multiplier and cancel pending deferred inference (so no redundant
+    // 3s promotion occurs later).
+    send_statement(2);
+    CHECK(g_fg_presenting.load(std::memory_order_relaxed));
+    CHECK(g_fg_actual_multiplier.load(std::memory_order_relaxed) == 2);
+    CHECK(g_fg_multiplier.load(std::memory_order_relaxed) == 1);
+    CHECK(Streamline_StatementAuthority());
+    CHECK(!s_fg_inference_pending.load(std::memory_order_acquire));
+    CHECK(s_fg_multiplier_changed_invalidations.load(std::memory_order_relaxed) == 0);
+    CheckDivisorAndCap(2, FgOffCapState::Presenting);
+
+    // Even when live Reflex AI is zero/unavailable (e.g. mode-change floor or
+    // driver zero-AI frame), the resolved divisor and OSD display stay at 2x.
+    const FgOsdDisplay osd = FrameGeneration_ResolveOsdDisplay(
+        false, false, ComputeFGDivisorRaw(),
+        Streamline_RouteRejection() == FgRouteRejection::Dynamic);
+    CHECK(osd.mode == FgOsdMode::Fixed && osd.multiplier == 2 &&
+          osd.show_output_fps && osd.scale_lows_by_divisor);
+
+    // Genuine 2x -> 3x statement change still updates g_fg_multiplier (1 -> 2)
+    // and invalidates the FG input binding with fg_multiplier_changed.
+    send_statement(3);
+    CHECK(g_fg_actual_multiplier.load(std::memory_order_relaxed) == 3);
+    CHECK(g_fg_multiplier.load(std::memory_order_relaxed) == 2);
+    CHECK(s_fg_multiplier_changed_invalidations.load(std::memory_order_relaxed) == 1);
+    CheckDivisorAndCap(3, FgOffCapState::Presenting);
+}
+
 } // namespace
 
 int main() {
@@ -1982,6 +2060,7 @@ int main() {
     TestPostVerifyProducerResetDoesNotLatchHistory();
     TestBoundedAiValidation();
     TestPackedOnlyFactUpdateDoesNotBlockPresent();
+    TestCompatModeToggleClearsStaleStatementAndCancelsDeferredInference();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

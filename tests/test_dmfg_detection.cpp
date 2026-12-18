@@ -640,6 +640,66 @@ static bool run_divisor_source_priority_tests() {
     return true;
 }
 
+static bool run_fg_osd_display_tests() {
+    bool ok = true;
+    const auto fail = [&ok](const char* what) { std::printf("FAIL: %s\n", what); ok = false; };
+
+    // Inactive FG (divisor <= 1, no SM, no DMFG).
+    for (int d : {INT_MIN, 0, 1}) {
+        const FgOsdDisplay off = FrameGeneration_ResolveOsdDisplay(false, false, d, false);
+        if (off.mode != FgOsdMode::Off || off.multiplier != 1 ||
+            off.show_output_fps || off.scale_lows_by_divisor)
+            fail("inactive FG must resolve Off");
+        // Streamline dynamic flag must not light up OSD when divisor == 1.
+        const FgOsdDisplay dyn_off = FrameGeneration_ResolveOsdDisplay(false, false, d, true);
+        if (dyn_off.mode != FgOsdMode::Off || dyn_off.show_output_fps)
+            fail("streamline dynamic with divisor 1 must resolve Off");
+    }
+
+    // Active fixed FG (2x..6x, including AI-only / statement / DRS-forced divisors)
+    // and oversized divisor clamping.
+    for (int d = 2; d <= 6; ++d) {
+        const FgOsdDisplay fixed = FrameGeneration_ResolveOsdDisplay(false, false, d, false);
+        if (fixed.mode != FgOsdMode::Fixed || fixed.multiplier != d ||
+            !fixed.show_output_fps || !fixed.scale_lows_by_divisor)
+            fail("active fixed FG divisor must show Nx, output FPS, and scaled lows");
+    }
+    {
+        const FgOsdDisplay clamped = FrameGeneration_ResolveOsdDisplay(false, false, 99, false);
+        if (clamped.mode != FgOsdMode::Fixed || clamped.multiplier != 6)
+            fail("oversized resolved divisor must clamp to 6x");
+    }
+
+    // Streamline Dynamic mode (mode == 3) while presenting (divisor >= 2).
+    {
+        const FgOsdDisplay dyn = FrameGeneration_ResolveOsdDisplay(false, false, 2, true);
+        if (dyn.mode != FgOsdMode::Dynamic || dyn.multiplier != 2 ||
+            !dyn.show_output_fps || !dyn.scale_lows_by_divisor)
+            fail("streamline dynamic with divisor >= 2 must resolve Dynamic");
+    }
+
+    // Smooth Motion always takes precedence at 2x.
+    {
+        const FgOsdDisplay sm = FrameGeneration_ResolveOsdDisplay(true, true, 1, true);
+        if (sm.mode != FgOsdMode::SmoothMotion || sm.multiplier != 2 ||
+            !sm.show_output_fps || !sm.scale_lows_by_divisor)
+            fail("Smooth Motion must resolve SmoothMotion at 2x");
+    }
+
+    // Dynamic MFG passthrough shows output FPS, scales lows only when divisor >= 2.
+    {
+        const FgOsdDisplay dmfg1 = FrameGeneration_ResolveOsdDisplay(false, true, 1, false);
+        if (dmfg1.mode != FgOsdMode::DynamicPassthrough || dmfg1.multiplier != 1 ||
+            !dmfg1.show_output_fps || dmfg1.scale_lows_by_divisor)
+            fail("DMFG at divisor 1 must not scale lows");
+        const FgOsdDisplay dmfg4 = FrameGeneration_ResolveOsdDisplay(false, true, 4, false);
+        if (dmfg4.mode != FgOsdMode::DynamicPassthrough || dmfg4.multiplier != 4 ||
+            !dmfg4.show_output_fps || !dmfg4.scale_lows_by_divisor)
+            fail("DMFG at divisor 4 must scale lows by 4");
+    }
+    return ok;
+}
+
 int main() {
     constexpr int ITERATIONS = 200;
     constexpr unsigned seed = 0x524C4D54u;
@@ -690,6 +750,11 @@ int main() {
         std::printf("FAILED: FG-Off cap state policy\n");
         ++failures;
     }
-    std::printf("=== Summary: %d/6 test groups passed ===\n", 6 - failures);
+    std::printf("=== OSD FG display policy ===\n");
+    if (!run_fg_osd_display_tests()) {
+        std::printf("FAILED: OSD FG display policy\n");
+        ++failures;
+    }
+    std::printf("=== Summary: %d/7 test groups passed ===\n", 7 - failures);
     return failures > 0 ? 1 : 0;
 }

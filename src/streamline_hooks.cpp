@@ -224,6 +224,8 @@ static bool PublishedPackedEquals(
     return s_committed_facts_word.load(std::memory_order_acquire) == expected_word;
 }
 
+static void CancelDeferredFGInference() noexcept;
+
 // Under the options-state write sequence: publishes the resolver's result. A change of the effective state logs one
 // line and, with `notify`, flushes the correlator once and invalidates the route's binding when the generated count
 // changes (the binding keys its inputs to one multiplier). The lifetime reset publishes without notifying: it has
@@ -299,6 +301,9 @@ static void PublishLocked(const char* why, bool notify = true) noexcept {
                 s_streamline_lifetime_generation,
                 active_lifetime);
         }
+    }
+    if (notify && effective.statement_authority && effective.presenting) {
+        CancelDeferredFGInference();
     }
     if (previous_presenting == effective.presenting && previous_actual == effective.actual &&
         previous_generated == effective.generated && previous_authority == effective.statement_authority) return;
@@ -498,11 +503,20 @@ static void BeginDeferredFGInference(
             : "FG presenting deferred — waiting for GetState confirmation");
 }
 
+static void ResetInbandStatement() noexcept {
+    s_statement_word.store(0, std::memory_order_release);
+    s_statement_qpc.store(0, std::memory_order_release);
+    s_statement_accepted.store(0, std::memory_order_relaxed);
+    s_statement_accepted_lifetime.store(0, std::memory_order_relaxed);
+    s_statement_fresh.store(false, std::memory_order_relaxed);
+}
+
 static void ApplyExplicitFGModeTransition(
     bool mode_changed,
     uint32_t mode) noexcept {
     if (!mode_changed) return;
     CancelDeferredFGInference();
+    ResetInbandStatement();
     ResetReflexAiEvidence(ReflexAiReset::ModeChange);
     if (mode != 0) return;
 

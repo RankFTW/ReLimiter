@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 // statement_authority: Streamline's fresh in-band statement decided frame generation's state (streamline_hooks.h,
 // FrameGeneration_ResolveState); statement_multiplier is the stated multiplier. A statement of 1 says nothing is
@@ -72,4 +73,49 @@ inline int FrameGeneration_SelectDivisor(
     }
 
     return 1;
+}
+
+// Unified OSD display state derived from the single resolved FG divisor
+// (g_resolved_fg_divisor) so the FG badge, FPS line, and 1%/0.1% lows agree
+// with the scheduler and settings panel instead of applying separate legacy
+// Reflex-AI or configured-multiplier gates.
+enum class FgOsdMode : uint8_t { Off, SmoothMotion, DynamicPassthrough, Dynamic, Fixed };
+
+struct FgOsdDisplay {
+    FgOsdMode mode = FgOsdMode::Off;
+    int multiplier = 1; // 2..6 when active, 1 when Off
+    bool show_output_fps = false;
+    bool scale_lows_by_divisor = false;
+};
+
+inline FgOsdDisplay FrameGeneration_ResolveOsdDisplay(
+    bool smooth_motion_active,
+    bool dmfg_active,
+    int resolved_divisor,
+    bool streamline_dynamic) noexcept
+{
+    resolved_divisor = std::clamp(resolved_divisor, 1, 6);
+    FgOsdDisplay display{};
+    if (smooth_motion_active) {
+        display.mode = FgOsdMode::SmoothMotion;
+        display.multiplier = 2;
+        display.show_output_fps = true;
+        display.scale_lows_by_divisor = true;
+        return display;
+    }
+    if (dmfg_active) {
+        display.mode = FgOsdMode::DynamicPassthrough;
+        display.multiplier = resolved_divisor;
+        display.show_output_fps = true;
+        display.scale_lows_by_divisor = resolved_divisor >= 2;
+        return display;
+    }
+    if (resolved_divisor >= 2) {
+        display.mode = streamline_dynamic ? FgOsdMode::Dynamic : FgOsdMode::Fixed;
+        display.multiplier = resolved_divisor;
+        display.show_output_fps = true;
+        display.scale_lows_by_divisor = true;
+        return display;
+    }
+    return display;
 }

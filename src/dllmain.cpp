@@ -472,6 +472,10 @@ static void on_present_impl(reshade::api::command_queue* queue,
         }
     }
 
+    // Ensure NVIDIA DRS profile polling starts even when the OSD/panel is off,
+    // so driver-forced MFG multipliers and Dynamic MFG overrides are detected.
+    DLSSPresets_EnsureStarted();
+
     // Frame generation's state: the deferred inference, Streamline's in-band statement, the resolver's publication
     FrameGeneration_OnPresent();
 

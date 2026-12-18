@@ -8,6 +8,7 @@
 #include "pacing_resolver.h"
 #include "fg_pending_diagnosis.h"
 #include "fg_divisor.h"
+#include "fg_divisor_policy.h"
 #include "display_state.h"
 #include "unified_pacer.h"
 #include "marker_log.h"
@@ -2294,8 +2295,6 @@ static void DrawOSDImpl(reshade::api::effect_runtime* runtime) {
     }
 
     const char* fg_label = "off";
-    int fg_mult = g_fg_multiplier.load(std::memory_order_relaxed);
-    bool fg_presenting = g_fg_presenting.load(std::memory_order_relaxed);
     char fg_buf[32] = {};
     // Histories are independent of ImGui window visibility/collapse and never
     // train on overlay repeats, invalid zeros, or publication overlap.
@@ -2304,20 +2303,26 @@ static void DrawOSDImpl(reshade::api::effect_runtime* runtime) {
         s_ft_history_idx = (s_ft_history_idx + 1) % FT_HISTORY_SIZE;
         if (s_ft_history_count < FT_HISTORY_SIZE) s_ft_history_count++;
     }
+    if (!panel_frame && (g_config.osd_show_fps || g_config.osd_show_1pct_low ||
+        g_config.osd_show_0_1pct_low || g_config.osd_show_fg ||
+        g_config.osd_show_limiter || g_config.osd_show_dlss_presets))
+        s_panel.presets = DLSSPresets_Get();
+    const auto& presets = s_panel.presets;
     const bool smooth_motion = IsNvSmoothMotionActive();
+#ifdef _WIN64
+    const bool dmfg = (presets.available && presets.mfg_mode_override == 4) || g_config.dynamic_mfg_passthrough;
+#else
+    constexpr bool dmfg = false;
+#endif
+    const FgOsdDisplay fg_osd = FrameGeneration_ResolveOsdDisplay(
+        smooth_motion,
+        dmfg,
+        g_resolved_fg_divisor.load(std::memory_order_relaxed),
+        Streamline_RouteRejection() == FgRouteRejection::Dynamic);
     if (cadence.new_sample && (g_config.osd_show_1pct_low || g_config.osd_show_0_1pct_low)) {
-
         double display_ft = ft;
-        if (smooth_motion)
-            display_ft = ft / 2.0;  // SM always 2x
-        else if (fg_presenting && fg_mult > 0) {
-            // Preserve the existing low-FPS divisor/label semantics.
-            const int divisor = g_resolved_fg_divisor.load(std::memory_order_relaxed);
-            if (divisor >= 2)
-                display_ft = ft / static_cast<double>(divisor);
-            else
-                display_ft = ft / static_cast<double>(fg_mult + 1);
-        }
+        if (fg_osd.scale_lows_by_divisor && fg_osd.multiplier >= 2)
+            display_ft = ft / static_cast<double>(fg_osd.multiplier);
         s_low_history[s_low_history_idx] = display_ft;
         s_low_history_idx = (s_low_history_idx + 1) % LOW_HISTORY_SIZE;
         if (s_low_history_count < LOW_HISTORY_SIZE) s_low_history_count++;
@@ -2327,41 +2332,17 @@ static void DrawOSDImpl(reshade::api::effect_runtime* runtime) {
         }
     }
 
-    // Driver-authoritative FG confirmation: if the Reflex ring is reporting GPU data
-    // but aiFrameTimeUs is 0, FG isn't actually producing interpolated frames.
-    // Prevents false positives where compat poll reports FG active but it's off in-game.
-    const double ai_us = (g_config.osd_show_fg || g_config.osd_show_fg_time)
+    const double ai_us = g_config.osd_show_fg_time
         ? g_reflex_ai_frame_time_us.load(std::memory_order_relaxed) : 0.0;
-    const double active_us = (g_config.osd_show_fg || g_config.osd_show_gpu_render_time)
+    const double active_us = g_config.osd_show_gpu_render_time
         ? g_reflex_gpu_active_us.load(std::memory_order_relaxed) : 0.0;
-    const bool fg_display_active = g_config.osd_show_fg && fg_presenting &&
-        !(Streamline_HasModeData() && g_fg_mode.load(std::memory_order_relaxed) == 0) &&
-        !(active_us > 0.0 && ai_us == 0.0);
-    if (!panel_frame && (g_config.osd_show_fps || g_config.osd_show_fg ||
-        g_config.osd_show_limiter || g_config.osd_show_dlss_presets))
-        s_panel.presets = DLSSPresets_Get();
-    const auto& presets = s_panel.presets;
-#ifdef _WIN64
-    const bool dmfg = (presets.available && presets.mfg_mode_override == 4) || g_config.dynamic_mfg_passthrough;
-#else
-    constexpr bool dmfg = false;
-#endif
-    if (fg_display_active && !dmfg && !smooth_motion && Streamline_RouteRejection() == FgRouteRejection::Dynamic) {
-        fg_label = "Dynamic";
-    } else if (fg_display_active && !dmfg && !smooth_motion && fg_mult > 0) {
-        // Use actual driver multiplier when available (handles control panel overrides)
-        int actual = g_fg_actual_multiplier.load(std::memory_order_relaxed);
-        int display_mult = (actual >= 2) ? actual : (fg_mult + 1);
-
-        // DRS MFG override: if Profile Inspector sets a higher generation factor, show that
-        if (presets.available && presets.mfg_generation_factor > 0) {
-            int drs_mult = presets.mfg_generation_factor + 1;
-            if (drs_mult > display_mult)
-                display_mult = drs_mult;
+    if (g_config.osd_show_fg) {
+        if (fg_osd.mode == FgOsdMode::Dynamic) {
+            fg_label = "Dynamic";
+        } else if (fg_osd.mode == FgOsdMode::Fixed) {
+            snprintf(fg_buf, sizeof(fg_buf), "%dx", fg_osd.multiplier);
+            fg_label = fg_buf;
         }
-
-        snprintf(fg_buf, sizeof(fg_buf), "%dx", display_mult);
-        fg_label = fg_buf;
     }
 
     // Compute pixel position from screen percentage
@@ -2409,14 +2390,13 @@ static void DrawOSDImpl(reshade::api::effect_runtime* runtime) {
             double output = s_display_output_fps;
             char buf[64];
             // With frame generation: the output rate, and the rendered rate in brackets.
-            if (smooth_motion) {
+            if (fg_osd.mode == FgOsdMode::SmoothMotion) {
                 snprintf(buf, sizeof(buf), "%.0f fps (%.1f)", s_display_fps * 2.0, s_display_fps);
-            } else if (dmfg && output > 0.0) {
+            } else if (fg_osd.show_output_fps && output > 0.0) {
                 snprintf(buf, sizeof(buf), "%.0f fps (%.1f)", output, s_display_fps);
-            } else if (output > 0.0 && fg_presenting && fg_mult > 0)
-                snprintf(buf, sizeof(buf), "%.0f fps (%.1f)", output, s_display_fps);
-            else
+            } else {
                 snprintf(buf, sizeof(buf), "%.1f fps", s_display_fps);
+            }
             OSDTextColored(ColPerf(), buf);
         }
 
