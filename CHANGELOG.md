@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.1.16
+
+### Frame generation and OSD
+
+- **Fixed the OSD showing `FG: off` or native-only FPS while frame generation is active.** The OSD's FG badge, output FPS readout, and 1%/0.1% low scaling now follow the same resolved frame generation multiplier as the pacer and settings panel, instead of hiding FG when a Reflex latency report has zero AI frame time or when configured Streamline options are absent.
+- **Smoother frame generation transitions across menus and toggles.** Switching DLSS Frame Generation off and back on no longer carries the previous off-state multiplier into the first frames after re-enabling, eliminating redundant FG binding resets and duplicate promotion transitions.
+- **Driver-profile Multi Frame Generation overrides now work with the OSD hidden.** NVIDIA driver profile polling starts on the first frame rather than waiting for the OSD or settings panel to be drawn.
+
 ## 4.1.15
 
 ### Frame generation
