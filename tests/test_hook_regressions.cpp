@@ -1416,6 +1416,8 @@ UINT s_p1_last_interval = 99;
 UINT s_p1_last_flags = 99;
 unsigned s_p1_calls = 0;
 bool s_p1_reject_tearing = false;
+uint64_t s_test_generation = 1;
+unsigned s_readiness_retries = 0;
 
 HRESULT STDMETHODCALLTYPE RecordPresent1(IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) {
     ++s_p1_calls;
@@ -1424,6 +1426,10 @@ HRESULT STDMETHODCALLTYPE RecordPresent1(IDXGISwapChain1*, UINT sync, UINT flags
     if (s_p1_reject_tearing && (flags & DXGI_PRESENT_ALLOW_TEARING))
         return DXGI_ERROR_INVALID_CALL;
     return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE RecordPresent(IDXGISwapChain*, UINT sync, UINT flags) {
+    return RecordPresent1(nullptr, sync, flags, nullptr);
 }
 
 unsigned s_sc1_queries = 0;
@@ -1491,7 +1497,44 @@ void TestPresent1AndShortVtable() {
           s_p1_calls == 2 && s_p1_last_interval == 0 &&
           s_p1_last_flags == DXGI_PRESENT_DO_NOT_WAIT,
           "Present1 mode 1 retries without ALLOW_TEARING after DXGI_ERROR_INVALID_CALL");
+    const auto saved_present = s_present_targets[0].original.exchange(RecordPresent);
+    const auto saved_context = s_native_context;
+    NativeGate_SetMode(NativeGateMode::Native);
+    for (bool use_present1 : {false, true}) {
+        const auto generation = ++s_test_generation;
+        s_native_context = {s_native_handle_override, generation, 2, 3, 0, 10'000'000, true, true};
+        const auto retries = s_readiness_retries;
+        for (uint64_t frame = 1; frame <= 34; ++frame) {
+            s_native_context.now_qpc = CapturePresentQpc();
+            const bool qualified = NativeGate_OnMarker(s_native_context,
+                {PacingIdentityDomain::NvApiFrame, 2, 3, generation * 100 + frame});
+            Check(qualified == (frame == 34), "one retry then 32 clean frames restore native qualification");
+            NativeGate_OnMarkerReleased(s_native_context.now_qpc);
+            NativeGate_BeginScope(s_native_handle_override, generation);
+            s_p1_calls = 0;
+            const auto hr = use_present1 ? s_present1_thunks[0](self, 1, 0, nullptr)
+                                         : s_present_thunks[0](self, 1, 0);
+            NativeGate_EndScope(s_native_handle_override, generation);
+            Check(hr == S_OK && s_p1_calls == (frame == 1 ? 2u : 1u) && s_p1_last_flags == 0 &&
+                  s_readiness_retries == retries + 1, "only the first frame retries without tearing");
+        }
+        s_p1_calls = 0;
+        Check(s_present_thunks[0](self, 1, DXGI_PRESENT_ALLOW_TEARING) == S_OK &&
+              s_p1_calls == 1 && s_p1_last_flags == 0, "rejection is shared across both entry points");
+    }
+    NativeGate_SetMode(NativeGateMode::Marker);
+    s_native_context = saved_context;
+    s_present_targets[0].original = saved_present;
     s_p1_reject_tearing = false;
+    Obj other{object.vptr};
+    s_native_handle_override = reinterpret_cast<uint64_t>(&other);
+    Check(s_present1_thunks[0](reinterpret_cast<IDXGISwapChain1*>(&other), 1, 0, nullptr) == S_OK &&
+          s_p1_last_flags == DXGI_PRESENT_ALLOW_TEARING, "different identity probes tearing");
+    s_native_handle_override = reinterpret_cast<uint64_t>(&object);
+    ++s_test_generation;
+    Check(s_present1_thunks[0](self, 1, 0, nullptr) == S_OK && s_p1_last_flags == DXGI_PRESENT_ALLOW_TEARING,
+          "new generation at the same address probes tearing");
+    s_test_generation = 1;
 
     // mode 2: forces interval 1 and strips ALLOW_TEARING.
     s_vsync_mode.store(2);
@@ -1719,7 +1762,7 @@ bool FrameTimeline_BeginPresentAttempt(
       const PresentTimelineCall&, uint32_t, PresentTimelineSpan* span, bool runtime) noexcept {
       span->capture_epoch=s_capture_native?1:0;return s_capture_native || runtime;
 }
-uint64_t FrameTimeline_GetPresentSwapchainGeneration(uint64_t) noexcept { return 1; }
+uint64_t FrameTimeline_GetPresentSwapchainGeneration(uint64_t) noexcept { return s_test_generation; }
 uint64_t FrameTimeline_PresentGenerationLockFailures() noexcept { return 0; }
 uint64_t SwapMgr_GetNativeHandle() {
       if (s_raise_at_selection) RaiseException(0xE0000042u, 0, 0, nullptr);
@@ -1865,6 +1908,7 @@ GpuReadinessCall::~GpuReadinessCall() { --s_readiness_depth; }
 // Completion runs after the native call, when the attempt span handed to the
 // scope holds its final gate trace and P/E; capture it for the placement checks.
 void GpuReadinessCall::Complete(bool success, bool retried) noexcept {
+      if (retried) ++s_readiness_retries;
       const PresentTimelineSpan* span = s_readiness_span;
       s_readiness_span = nullptr;
       if (!span) return;

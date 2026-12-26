@@ -308,7 +308,6 @@ static NativeGateContext GetNativeCallContext(uint64_t native_swapchain) noexcep
     context.supported = context.supported && context.native_swapchain == native_swapchain;
     context.native_swapchain = native_swapchain;
     context.swapchain_generation = FrameTimeline_GetPresentSwapchainGeneration(native_swapchain);
-    context.now_qpc = CapturePresentQpc();
     return context;
 }
 
@@ -1013,12 +1012,33 @@ static PFN_Present1 LoadPresent1Original(PresentEntryKind kind, size_t slot) noe
     return reinterpret_cast<PFN_Present1>(ForwardOf(slot, true));
 }
 
-static void ApplyDxgiVSyncOverride(int mode, const DXGI_PRESENT_PARAMETERS* params,
+// A failed probe is conclusive only after a successful retry. Share the result
+// across Present and Present1. Never wait for another presenter or cache a
+// missing generation (the timeline registry may be busy).
+static std::atomic<uint64_t> s_tearing_sequence{0}, s_rejected_identity{0}, s_rejected_generation{0};
+
+static bool TearingRejected(const NativeGateContext& context) noexcept {
+    const auto seq = s_tearing_sequence.load();
+    return !(seq & 1) && context.swapchain_generation &&
+        s_rejected_generation.load() == context.swapchain_generation &&
+        s_rejected_identity.load() == context.native_swapchain && s_tearing_sequence.load() == seq;
+}
+
+static void RememberTearingRejection(const NativeGateContext& context) noexcept {
+    auto seq = s_tearing_sequence.load();
+    if (!context.swapchain_generation || (seq & 1) ||
+        !s_tearing_sequence.compare_exchange_strong(seq, seq + 1)) return;
+    s_rejected_identity.store(context.native_swapchain);
+    s_rejected_generation.store(context.swapchain_generation);
+    s_tearing_sequence.store(seq + 2);
+}
+
+static void ApplyDxgiVSyncOverride(int mode, const NativeGateContext& context, const DXGI_PRESENT_PARAMETERS* params,
                                    UINT* interval, UINT* flags) noexcept {
     if (mode == 1) {
         const UINT game_interval = *interval;
         *interval = 0;
-        if (params && (params->DirtyRectsCount || params->pScrollRect)) {
+        if ((params && (params->DirtyRectsCount || params->pScrollRect)) || TearingRejected(context)) {
             *flags &= ~DXGI_PRESENT_ALLOW_TEARING;
             return;
         }
@@ -1054,7 +1074,8 @@ __declspec(noinline) static HRESULT PresentBody(
     UINT override_interval = SyncInterval;
     UINT override_flags = Flags;
     const int mode = s_vsync_mode.load(std::memory_order_acquire);
-    ApplyDxgiVSyncOverride(mode, nullptr, &override_interval, &override_flags);
+    auto context = GetNativeCallContext(identity);
+    ApplyDxgiVSyncOverride(mode, context, nullptr, &override_interval, &override_flags);
 
     PresentTimelineCall timeline_call{};
     const bool capture_call = FrameTimeline_BeginPresentCall(
@@ -1066,7 +1087,8 @@ __declspec(noinline) static HRESULT PresentBody(
         timeline_call, 0, override_interval, override_flags, &first_attempt);
 
     PacingTelemetry_ResetGpuOutputAttribution();
-    NativeGateCall native_gate(GetNativeCallContext(identity), override_flags);
+    context.now_qpc = CapturePresentQpc();
+    NativeGateCall native_gate(context, override_flags);
     const bool early_readiness=GpuPresent_GetConfig().mode!=ReadyPresentMode::Off &&
         native_gate.trace.status==NativeGateStatus::Native;
     if(!early_readiness)NativeGate_Execute(&native_gate, identity);
@@ -1136,6 +1158,7 @@ __declspec(noinline) static HRESULT PresentBody(
     }
     pacing_attempt.result = hr;
 
+    if (retried && hr == S_OK) RememberTearingRejection(context);
     native_gate.Complete(hr == S_OK, retried);
     readiness.Complete(hr == S_OK, retried);
     PushPacingPresent(reinterpret_cast<uint64_t>(self), pacing_attempt, native_gate.trace, replaced);
@@ -1309,7 +1332,8 @@ __declspec(noinline) static HRESULT Present1Body(
     UINT override_interval = SyncInterval;
     UINT override_flags = PresentFlags;
     const int mode = s_vsync_mode.load(std::memory_order_acquire);
-    ApplyDxgiVSyncOverride(mode, PresentParameters, &override_interval, &override_flags);
+    auto context = GetNativeCallContext(identity);
+    ApplyDxgiVSyncOverride(mode, context, PresentParameters, &override_interval, &override_flags);
 
     PresentTimelineCall timeline_call{};
     const bool capture_call = FrameTimeline_BeginPresentCall(
@@ -1321,7 +1345,8 @@ __declspec(noinline) static HRESULT Present1Body(
         timeline_call, 0, override_interval, override_flags, &attempt);
 
     PacingTelemetry_ResetGpuOutputAttribution();
-    NativeGateCall native_gate(GetNativeCallContext(identity), override_flags);
+    context.now_qpc = CapturePresentQpc();
+    NativeGateCall native_gate(context, override_flags);
     const bool early_readiness=GpuPresent_GetConfig().mode!=ReadyPresentMode::Off &&
         native_gate.trace.status==NativeGateStatus::Native;
     if(!early_readiness)NativeGate_Execute(&native_gate, identity);
@@ -1390,6 +1415,7 @@ __declspec(noinline) static HRESULT Present1Body(
         }
     }
     pacing_attempt.result = result;
+    if (retried && result == S_OK) RememberTearingRejection(context);
     native_gate.Complete(result == S_OK, retried);
     readiness.Complete(result == S_OK, retried);
     PushPacingPresent(reinterpret_cast<uint64_t>(self), pacing_attempt, native_gate.trace, replaced);
