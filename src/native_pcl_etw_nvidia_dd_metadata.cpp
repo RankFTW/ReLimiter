@@ -157,9 +157,6 @@ namespace
                     if (valid_alloc) {
                         found_alloc = true;
                         matched = true;
-                        if (!property_size_known) {
-                            matched_size = sizeof(uint64_t);
-                        }
                     }
                 }
                 else if (!found_vid_pn_source_id && std::wcscmp(name, L"vidPnSourceId") == 0) {
@@ -181,13 +178,25 @@ namespace
                     }
                 }
 
-                if (matched && fixed_offset_known && property_size_known) {
+                if (matched) {
+                    if (!fixed_offset_known || !property_size_known ||
+                        matched_size > (std::numeric_limits<size_t>::max)() - running_offset) {
+                        return false;
+                    }
                     required_bytes = (std::max)(required_bytes, running_offset + matched_size);
                 }
             }
 
             if (fixed_offset_known && property_size_known) {
-                running_offset += element_size * property.count;
+                if (element_size > 0 &&
+                    property.count > (std::numeric_limits<size_t>::max)() / element_size) {
+                    return false;
+                }
+                const size_t prop_bytes = element_size * property.count;
+                if (prop_bytes > (std::numeric_limits<size_t>::max)() - running_offset) {
+                    return false;
+                }
+                running_offset += prop_bytes;
             }
             else {
                 fixed_offset_known = false;
@@ -197,14 +206,12 @@ namespace
         if (!(found_alloc && found_vid_pn_source_id && found_ts && found_token)) {
             return false;
         }
+        if (required_bytes == 0 || required_bytes > (std::numeric_limits<uint16_t>::max)()) {
+            return false;
+        }
 
         if (min_payload_bytes != nullptr) {
-            if (required_bytes > 0 && required_bytes <= std::numeric_limits<uint16_t>::max()) {
-                *min_payload_bytes = static_cast<uint16_t>(required_bytes);
-            }
-            else {
-                *min_payload_bytes = 1;
-            }
+            *min_payload_bytes = static_cast<uint16_t>(required_bytes);
         }
         return true;
     }
@@ -353,6 +360,18 @@ bool NativePclEtw_SeedNvidiaDdFlipRequestMetadata(
     }
 }
 
+bool NativePclEtw_ValidateFlipRequestTei(
+    const _TRACE_EVENT_INFO* tei,
+    size_t buffer_size,
+    uint16_t header_flags,
+    uint16_t* min_payload_bytes) noexcept
+{
+    if (tei == nullptr || buffer_size < sizeof(TRACE_EVENT_INFO)) {
+        return false;
+    }
+    return ValidateSystemFlipRequestTei(*tei, buffer_size, header_flags, min_payload_bytes);
+}
+
 NativePclNvidiaDdMetadataSource NativePclEtw_InitNvidiaDdDecodeState(
     NativePclNvidiaDdDecodeState* state,
     EventMetadata* metadata) noexcept
@@ -369,6 +388,9 @@ NativePclNvidiaDdMetadataSource NativePclEtw_InitNvidiaDdDecodeState(
     EVENT_RECORD probe{};
     probe.EventHeader.ProviderId = NvidiaDisplayDriver_Events::GUID;
     probe.EventHeader.EventDescriptor = canonical;
+    probe.EventHeader.Flags = (sizeof(void*) == 8)
+        ? EVENT_HEADER_FLAG_64_BIT_HEADER
+        : EVENT_HEADER_FLAG_32_BIT_HEADER;
 
     uint16_t min_payload_bytes = kNativePclNvidiaDdFlipRequestPayloadBytes;
     if (QuerySystemFlipRequestMetadata(probe, &min_payload_bytes)) {

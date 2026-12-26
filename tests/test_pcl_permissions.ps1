@@ -38,6 +38,10 @@ function Assert-Fails($arguments, $expected) {
 $status = & $utility
 Assert-True ($status.TargetSid -eq $sid -and -not $status.DirectMember) 'Default status failed'
 Assert-True $status.TargetIsCurrentAccount 'Wrong current account'
+$unmappedSid = 'S-1-5-21-123456-789012-345678-9999'
+$unmappedStatus = & $utility -TargetSid $unmappedSid
+Assert-True ($unmappedStatus.TargetSid -eq $unmappedSid -and $unmappedStatus.Account -eq $unmappedSid) 'Unmapped SID did not fall back to SID string'
+Assert-True (-not $unmappedStatus.TargetIsCurrentAccount) 'Unmapped SID matched current account'
 Assert-Fails @{ Action = 'Enable'; Confirm = $false } 'requires -TargetSid'
 Assert-Fails @{ Action = 'Remove'; Confirm = $false } 'requires -TargetSid'
 Assert-Fails @{ TargetSid = 'invalid-sid' } 'sddlForm'

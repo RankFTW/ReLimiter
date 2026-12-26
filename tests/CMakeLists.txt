@@ -1044,6 +1044,7 @@ target_include_directories(test_feedback_device_identity PRIVATE
 target_compile_definitions(test_feedback_device_identity PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN)
 add_executable(test_oled_care test_oled_care.cpp)
+add_executable(test_blackout_focus test_blackout_focus.cpp)
 add_executable(test_osd_position test_osd_position.cpp)
 add_executable(test_module_presence test_module_presence.cpp
     ${CMAKE_SOURCE_DIR}/src/module_presence.cpp)
@@ -1139,7 +1140,7 @@ foreach(regression_target IN ITEMS test_hook_regressions test_hook_batch test_ho
     test_config_async
     test_scheduler_cadence test_osd_cadence
     test_feedback_device_identity
-    test_oled_care test_osd_position test_module_presence test_hotkey_edge test_flip_model
+    test_oled_care test_blackout_focus test_osd_position test_module_presence test_hotkey_edge test_flip_model
         test_shutdown_lifecycle test_swapchain_selection_policy test_pacing_sleep)
     set_target_properties(${regression_target} PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
@@ -1173,6 +1174,7 @@ add_test(NAME feedback_device_lock_fixture COMMAND test_feedback_device_identity
 set_tests_properties(feedback_device_lock_fixture PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "FAIL line [0-9]+: owner.load\\(\\) != self")
 add_test(NAME oled_care COMMAND test_oled_care)
+add_test(NAME blackout_focus COMMAND test_blackout_focus)
 add_test(NAME osd_position COMMAND test_osd_position)
 add_test(NAME module_presence COMMAND test_module_presence)
 add_test(NAME hotkey_edge COMMAND test_hotkey_edge)

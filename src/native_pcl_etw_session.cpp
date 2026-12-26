@@ -226,11 +226,6 @@ ULONG NativePclEtw_StartSession(
     PMTraceSession& session,
     const wchar_t* session_name) noexcept
 {
-    s_callback_poisoned.store(false, std::memory_order_release);
-    s_nvidia_dd_state = {};
-    s_nvidia_dd_decode_broken = false;
-    s_nvidia_dd_failure_logged = false;
-    NativePclInternal_SetFlipDelayDecodeBroken(false);
     if (session.mPMConsumer == nullptr || session_name == nullptr ||
         session_name[0] == L'\0' ||
         std::wcslen(session_name) >= MAX_PATH ||
@@ -238,6 +233,12 @@ ULONG NativePclEtw_StartSession(
         session.mTraceHandle != INVALID_PROCESSTRACE_HANDLE) {
         return ERROR_INVALID_PARAMETER;
     }
+
+    s_callback_poisoned.store(false, std::memory_order_release);
+    s_nvidia_dd_state = {};
+    s_nvidia_dd_decode_broken = false;
+    s_nvidia_dd_failure_logged = false;
+    NativePclInternal_SetFlipDelayDecodeBroken(false);
 
     session.mStartTimestamp.QuadPart = 0;
     session.mContinueProcessingBuffers = TRUE;

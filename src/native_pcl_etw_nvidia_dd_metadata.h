@@ -6,6 +6,7 @@
 #include <cstdint>
 
 struct EventMetadata;
+struct _TRACE_EVENT_INFO;
 
 enum class NativePclNvidiaDdMetadataSource : uint8_t
 {
@@ -65,6 +66,14 @@ bool NativePclEtw_SeedNvidiaDdFlipRequestMetadata(
 // manifest, otherwise seeds the canonical v0 FlipRequest schema in-process.
 NativePclNvidiaDdMetadataSource NativePclEtw_PrepareNvidiaDdMetadata(
     EventMetadata* metadata) noexcept;
+
+// Validates that a TDH TRACE_EVENT_INFO contains the required scalar FlipRequest
+// fields at known fixed offsets within UINT16_MAX payload bytes.
+bool NativePclEtw_ValidateFlipRequestTei(
+    const struct _TRACE_EVENT_INFO* tei,
+    size_t buffer_size,
+    uint16_t header_flags,
+    uint16_t* min_payload_bytes) noexcept;
 
 // Initializes per-session NVIDIA-DD-External decode state and seeds fallback
 // metadata into EventMetadata when system TDH lacks a valid manifest.

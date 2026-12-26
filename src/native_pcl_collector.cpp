@@ -1220,6 +1220,7 @@ void NativePclCollector_Run() noexcept
 
                 const ULONGLONG now_ms = GetTickCount64();
                 if (now_ms - last_status_query_ms >= kEtwStatusQueryMilliseconds) {
+                    last_status_query_ms = now_ms;
                     EtwStatus etw_status{};
                     if (!session.QueryEtwStatus(&etw_status)) {
                         ++consecutive_status_query_failures;
@@ -1258,7 +1259,6 @@ void NativePclCollector_Run() noexcept
                     }
                     accumulator.UpdateEtwStatus(etw_status);
                     accumulator.EvaluateAvailability(QueryQpc());
-                    last_status_query_ms = now_ms;
                 }
             }
         }
