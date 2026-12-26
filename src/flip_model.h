@@ -2,6 +2,27 @@
 
 #include <cstdint>
 
+// ReShade dispatches create_swapchain for ResizeBuffers too. Only init_swapchain
+// identifies a successful creation. DXGI then reports the current fullscreen
+// state through the same event used for explicit SetFullscreenState requests.
+struct BorderlessTransition {
+    void* requested_window = nullptr;
+    const void* resize_notification = nullptr;
+
+    bool OnInit(bool resize, const void* dxgi_chain, void* window) noexcept {
+        resize_notification = resize ? dxgi_chain : nullptr;
+        const bool apply = !resize && window && window == requested_window;
+        requested_window = nullptr;
+        return apply;
+    }
+
+    bool ConsumeResizeNotification(const void* chain) noexcept {
+        if (!chain || chain != resize_notification) return false;
+        resize_notification = nullptr;
+        return true;
+    }
+};
+
 // Flip model override — forces DX11 bitblt and FLIP_SEQUENTIAL swapchains to
 // FLIP_DISCARD to enable true VRR operation and eliminate DWM composition latency,
 // and D3D12 FLIP_SEQUENTIAL swapchains to FLIP_DISCARD.

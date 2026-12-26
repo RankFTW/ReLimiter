@@ -208,6 +208,9 @@ static void on_destroy_device(reshade::api::device* device) {
         OutputDebugStringA("ReLimiter: destroy_device callback rejected an exception.\n");
     }
 }
+// The descriptor and init events run synchronously on the creating thread.
+static thread_local BorderlessTransition s_borderless;
+
 static void on_init_swapchain(reshade::api::swapchain* sc, bool resize) {
     RuntimeCallbackGuard callback;
     if (callback.IsStopping()) return;
@@ -216,29 +219,30 @@ static void on_init_swapchain(reshade::api::swapchain* sc, bool resize) {
         QueryPerformanceCounter(&init_qpc);
         HangProgress_SwapchainInit(static_cast<uint64_t>(init_qpc.QuadPart));
     }
-    const bool init_has_device = sc && sc->get_device();
+    const auto* device = sc ? sc->get_device() : nullptr;
+    const auto api = device ? device->get_api() : reshade::api::device_api{};
     LifecycleTrail trail(TrailKind::InitSwapchainEnter, TrailKind::InitSwapchainLeave,
-        init_has_device ? TrailApiOf(sc->get_device()->get_api()) : 0, sc ? sc->get_native() : 0, resize ? 1 : 0);
+        device ? TrailApiOf(api) : 0, sc ? sc->get_native() : 0, resize ? 1 : 0);
     try {
     SwapMgr_OnInitSwapchain(sc, resize);
-    if (sc && sc->get_device() && sc->get_device()->get_api() == reshade::api::device_api::d3d12) {
+    const bool dxgi = api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12;
+    void* window = !resize && sc && s_borderless.requested_window ? sc->get_hwnd() : nullptr;
+    if (s_borderless.OnInit(resize, dxgi ? sc : nullptr, window))
+        BackgroundTasks_Start(ApplyBorderlessTask, window);
+    if (api == reshade::api::device_api::d3d12) {
         StreamlineDiscovery_RecordBoundary({StreamlineBoundaryStage::InitSwapchain,
-            sc->get_native(), 0, sc->get_device()->get_native(),
+            sc->get_native(), 0, device->get_native(),
             FrameTimeline_GetPresentSwapchainGeneration(sc->get_native()), 0, resize});
     }
-    if (sc && sc->get_device())
-        TraceSwapchainLifecycle("init_swapchain", sc->get_device()->get_api(), sc,
+    if (device)
+        TraceSwapchainLifecycle("init_swapchain", api, sc,
                                sc->get_native(), resize, nullptr);
     // Apply GPU thread priority on first swapchain init (DXGI only — Vulkan
     // native handles are VkSwapchainKHR, not IDXGISwapChain*)
-    if (!resize && sc && sc->get_device()) {
-        const auto api = sc->get_device()->get_api();
-        if (api == reshade::api::device_api::d3d12 ||
-            api == reshade::api::device_api::d3d11) {
-            uint64_t native = sc->get_native();
-            if (native)
-                Hardening_OnDevice(reinterpret_cast<void*>(native));
-        }
+    if (!resize && dxgi) {
+        uint64_t native = sc->get_native();
+        if (native)
+            Hardening_OnDevice(reinterpret_cast<void*>(native));
     }
     }
     catch (...) {
@@ -311,22 +315,15 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
         }
     }
 
-    // Before the flip model override: it also clears fullscreen_state, which would
-    // skip the borderless resize here.
+    const bool was_fullscreen = desc.fullscreen_state;
     if (g_config.fake_fullscreen && desc.fullscreen_state) {
         desc.fullscreen_state = false;
         modified = true;
         LOG_INFO("Fake fullscreen: blocked exclusive fullscreen at swapchain creation");
-
-        // Apply borderless window style on a background thread (can't block here)
-        HWND target = static_cast<HWND>(hwnd);
-        if (target)
-            BackgroundTasks_Start(ApplyBorderlessTask, target);
     }
 
     // Flip model override. D3D12 is always flip model; only its swap effect changes.
     if (api == reshade::api::device_api::d3d11) {
-        const bool was_fullscreen = desc.fullscreen_state;
         const uint32_t samples = desc.back_buffer.texture.samples;
         const bool is_srgb = IsSrgbFormat(desc.back_buffer.texture.format);
         // ReShade dispatches create_swapchain before its native DXGI call. Its
@@ -337,22 +334,19 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
                                   desc.back_buffer_count, desc.fullscreen_state,
                                   samples, is_srgb)) {
             modified = true;
-            if (!g_config.fake_fullscreen && was_fullscreen && !desc.fullscreen_state) {
-                HWND target = static_cast<HWND>(hwnd);
-                if (target)
-                    BackgroundTasks_Start(ApplyBorderlessTask, target);
-            }
         }
     } else if (api == reshade::api::device_api::d3d12) {
         if (FlipModel_TryUpgradeD3D12(desc.present_mode))
             modified = true;
     }
+    s_borderless.requested_window = was_fullscreen && !desc.fullscreen_state ? hwnd : nullptr;
     return modified;
 }
 
-static bool on_set_fullscreen_state(reshade::api::swapchain*, bool fullscreen, void*) {
+static bool on_set_fullscreen_state(reshade::api::swapchain* sc, bool fullscreen, void*) {
     RuntimeCallbackGuard callback;
     if (callback.IsStopping()) return false;
+    if (s_borderless.ConsumeResizeNotification(sc)) return false;
     if (g_config.fake_fullscreen && fullscreen) {
         LOG_INFO("Fake fullscreen: blocked SetFullscreenState(TRUE)");
 

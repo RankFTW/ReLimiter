@@ -47,6 +47,21 @@ bool Upgrade(Desc* d, uint32_t samples = 1, bool is_srgb = false) {
     return FlipModel_TryUpgrade(d->swap_effect, d->flags, d->buffers, d->fullscreen, samples, is_srgb);
 }
 
+void TestBorderlessTransition() {
+    int window, other, chain;
+    BorderlessTransition pending;
+    pending.requested_window = &window;
+    CHECK(!pending.OnInit(true, &chain, &window));
+    CHECK(pending.ConsumeResizeNotification(&chain));
+    CHECK(!pending.ConsumeResizeNotification(&chain)); // later explicit request
+    CHECK(!pending.OnInit(false, &chain, &window)); // no stale resize request
+    pending.requested_window = &window;
+    CHECK(!pending.OnInit(false, &chain, &other));
+    pending.requested_window = &window;
+    CHECK(pending.OnInit(false, &chain, &window));
+    CHECK(!pending.OnInit(false, &chain, &window));
+}
+
 void TestOffLeavesEverySwapEffect() {
     g_config.flip_model_override = false;
     for (uint32_t effect : {0u, 1u, 3u, 4u}) {
@@ -274,6 +289,7 @@ int main(int argc, char** argv) {
                     !std::strcmp(argv[1], "probe"));
         return 0;
     }
+    TestBorderlessTransition();
     TestOffLeavesEverySwapEffect();
     TestBitbltUpgrades();
     TestFlipSequentialUpgrades();  // before the FLIP_DISCARD case: native status is sticky
