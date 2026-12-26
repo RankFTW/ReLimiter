@@ -62,6 +62,7 @@ bool throw_writes = false;
 unsigned creates = 0;
 unsigned closes = 0;
 unsigned reads = 0; // every profile read the production code made (counted under `mutex`)
+unsigned cache_flushes = 0; // Win32 PrivateProfile cache flushes (null section/key/value)
 std::atomic<int> applied_log_level{ -1 }; // the LogLevel the production code last applied (-1: none since launch)
 std::atomic<bool> logger_alive{ true };
 std::atomic<unsigned> logger_shutdowns{ 0 };
@@ -105,6 +106,14 @@ UINT WINAPI ReadInt(LPCSTR section, LPCSTR key, INT fallback, LPCSTR path) {
     return static_cast<UINT>(atoi(out));
 }
 BOOL WINAPI WriteProfile(LPCSTR section, LPCSTR key, LPCSTR value, LPCSTR path) {
+    if (!section && !key && !value) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++cache_flushes;
+        }
+        return ::WritePrivateProfileStringA(nullptr, nullptr, nullptr, path);
+    }
+    if (!section) return FALSE;
     std::unique_lock<std::mutex> lock(mutex);
     entered_io = true;
     changed.notify_all();
@@ -3075,6 +3084,145 @@ void TestDynamicMfgPassthroughPreservesObservedFgMode() {
     ReleaseStart();CHECK(OwnerShutdown());
 #endif
 }
+
+void TestNonFiniteValuesAndBomStrip() {
+    // Direct ValidateConfig checks for non-finite and out-of-range OSD floats.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float bad : {nan, inf, -inf}) {
+        g_config = {};
+        g_config.osd_opacity = bad;
+        g_config.osd_scale = bad;
+        g_config.osd_text_brightness = bad;
+        ValidateConfig();
+        CHECK(g_config.osd_opacity == 0.6f);
+        CHECK(g_config.osd_scale == 1.0f);
+        CHECK(g_config.osd_text_brightness == 1.0f);
+    }
+
+    // [FrameLimiter] INI parsing of nan/inf/-inf/0/-5/999.
+    for (const char* token : {"nan", "inf", "-inf"}) {
+        Reset(false, false, {{"config_version", "8"},
+                             {"osd_opacity", token},
+                             {"osd_scale", token},
+                             {"osd_text_brightness", token}});
+        CHECK(g_config.osd_opacity == 0.6f);
+        CHECK(g_config.osd_scale == 1.0f);
+        CHECK(g_config.osd_text_brightness == 1.0f);
+        ReleaseStart(); CHECK(OwnerShutdown());
+    }
+    Reset(false, false, {{"config_version", "8"},
+                         {"osd_opacity", "0"},
+                         {"osd_scale", "0"},
+                         {"osd_text_brightness", "0"}});
+    CHECK(g_config.osd_opacity == 0.0f && g_config.osd_scale == 0.5f && g_config.osd_text_brightness == 0.0f);
+    ReleaseStart(); CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"},
+                         {"osd_opacity", "-5"},
+                         {"osd_scale", "-5"},
+                         {"osd_text_brightness", "-5"}});
+    CHECK(g_config.osd_opacity == 0.0f && g_config.osd_scale == 0.5f && g_config.osd_text_brightness == 0.0f);
+    ReleaseStart(); CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"},
+                         {"osd_opacity", "999"},
+                         {"osd_scale", "999"},
+                         {"osd_text_brightness", "999"}});
+    CHECK(g_config.osd_opacity == 1.0f && g_config.osd_scale == 2.0f && g_config.osd_text_brightness == 1.0f);
+    ReleaseStart(); CHECK(OwnerShutdown());
+
+    // [OSD_Default_Preset] and [OSD_Preset_1] clamp finite and reset non-finite values.
+    const std::vector<std::pair<const char*, std::pair<float, float>>> cases = {
+        {"nan", {1.0f, 0.6f}},
+        {"inf", {1.0f, 0.6f}},
+        {"-inf", {1.0f, 0.6f}},
+        {"0", {0.5f, 0.0f}},
+        {"-5", {0.5f, 0.0f}},
+        {"999", {2.0f, 1.0f}},
+    };
+    for (const auto& c : cases) {
+        extra_seed = {
+            {shared_path, "OSD_Default_Preset", "name", "BadDef"},
+            {shared_path, "OSD_Default_Preset", "osd_x", c.first},
+            {shared_path, "OSD_Default_Preset", "osd_y", c.first},
+            {shared_path, "OSD_Default_Preset", "osd_scale", c.first},
+            {shared_path, "OSD_Default_Preset", "osd_opacity", c.first},
+            {shared_path, "OSD_Preset_1", "name", "BadSlot1"},
+            {shared_path, "OSD_Preset_1", "osd_x", c.first},
+            {shared_path, "OSD_Preset_1", "osd_y", c.first},
+            {shared_path, "OSD_Preset_1", "osd_scale", c.first},
+            {shared_path, "OSD_Preset_1", "osd_opacity", c.first},
+        };
+        Reset(false, false, {{"config_version", "8"}, {"shared_presets", "true"}});
+        CHECK(std::isfinite(OSDPreset_GetDefault().osd_x) && std::isfinite(OSDPreset_GetDefault().osd_y));
+        CHECK(g_config.osd_scale == c.second.first && g_config.osd_opacity == c.second.second);
+        const OSDPreset& slot1 = OSDPreset_GetSlot(0);
+        CHECK(std::isfinite(slot1.osd_x) && std::isfinite(slot1.osd_y));
+        CHECK(slot1.osd_scale == c.second.first && slot1.osd_opacity == c.second.second);
+        ReleaseStart(); CHECK(OwnerShutdown());
+    }
+
+    // Direct OSDPreset_ApplyToConfig defense-in-depth for non-finite fields.
+    OSDPreset direct{};
+    direct.occupied = true;
+    direct.osd_x = nan;
+    direct.osd_y = -inf;
+    direct.osd_scale = nan;
+    direct.osd_opacity = inf;
+    OSDPreset_ApplyToConfig(direct);
+    CHECK(std::isfinite(g_config.osd_x) && std::isfinite(g_config.osd_y));
+    CHECK(g_config.osd_scale == 1.0f && g_config.osd_opacity == 0.6f);
+
+    // Real temp-file test for StripUtf8BomIfPresent, including Win32 PrivateProfile
+    // cache invalidation and readability of the leading [FrameLimiter] section.
+    char temp_dir[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathA(MAX_PATH, temp_dir);
+    CHECK(temp_len > 0 && temp_len < MAX_PATH);
+    char temp_file[MAX_PATH] = {};
+    CHECK(GetTempFileNameA(temp_dir, "rlb", 0, temp_file) != 0);
+    const char ini_body[] = "[FrameLimiter]\r\ntarget_fps=144\r\n";
+    std::vector<unsigned char> content_with_bom = {0xEF, 0xBB, 0xBF};
+    content_with_bom.insert(content_with_bom.end(), ini_body, ini_body + sizeof(ini_body) - 1);
+    {
+        std::FILE* wf = nullptr;
+        CHECK(fopen_s(&wf, temp_file, "wb") == 0 && wf);
+        CHECK(std::fwrite(content_with_bom.data(), 1, content_with_bom.size(), wf) == content_with_bom.size());
+        CHECK(std::fclose(wf) == 0);
+    }
+    // Pre-strip read populates Win32's PrivateProfile cache and proves BOM breaks [FrameLimiter].
+    char profile_val[64] = {};
+    ::GetPrivateProfileStringA("FrameLimiter", "target_fps", "0", profile_val, sizeof(profile_val), temp_file);
+    CHECK(std::strcmp(profile_val, "0") == 0);
+
+    const unsigned flushes_before = cache_flushes;
+    CHECK(StripUtf8BomIfPresent(temp_file));
+    CHECK(cache_flushes == flushes_before + 1);
+    CHECK(!StripUtf8BomIfPresent(temp_file));  // already stripped -> no-op
+    CHECK(cache_flushes == flushes_before + 1);
+
+    // Post-strip read through Win32 PrivateProfile must see the stripped [FrameLimiter] immediately.
+    ::GetPrivateProfileStringA("FrameLimiter", "target_fps", "0", profile_val, sizeof(profile_val), temp_file);
+    CHECK(std::strcmp(profile_val, "144") == 0);
+
+    {
+        std::FILE* rf = nullptr;
+        CHECK(fopen_s(&rf, temp_file, "rb") == 0 && rf);
+        unsigned char read_back[64] = {};
+        const size_t n = std::fread(read_back, 1, sizeof(read_back), rf);
+        std::fclose(rf);
+        CHECK(n == content_with_bom.size() - 3);
+        CHECK(std::memcmp(read_back, content_with_bom.data() + 3, n) == 0);
+    }
+    char pid_tmp[MAX_PATH + 32] = {};
+    snprintf(pid_tmp, sizeof(pid_tmp), "%s.%lu.tmp",
+             temp_file, static_cast<unsigned long>(GetCurrentProcessId()));
+    CHECK(::GetFileAttributesA(pid_tmp) == INVALID_FILE_ATTRIBUTES);
+
+    ::WritePrivateProfileStringA(nullptr, nullptr, nullptr, temp_file);
+    DeleteFileA(temp_file);
+    CHECK(!StripUtf8BomIfPresent(temp_file));  // missing file -> no-op
+}
 } // namespace config_test
 
 int main() {
@@ -3124,6 +3272,7 @@ int main() {
     TestStoppedEntryPointsDoNoIo();
     TestUiThemeValidationAndSave();
     TestDynamicMfgPassthroughPreservesObservedFgMode();
+    TestNonFiniteValuesAndBomStrip();
     TestImmutableCoalescingAndDestinations();
     TestBlockedIOTimeoutAndInFlightReplacement();
     TestFailedOnlyRetry(true, false);

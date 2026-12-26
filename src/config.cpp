@@ -155,6 +155,64 @@ static void WriteINIBool(const char* section, const char* key, bool val,
 template<typename T>
 static T Clamp(T val, T lo, T hi) { return val < lo ? lo : (val > hi ? hi : val); }
 
+static float ClampFinite(float val, float lo, float hi, float def) {
+    if (!std::isfinite(val)) return def;
+    return Clamp(val, lo, hi);
+}
+
+// Strips a leading UTF-8 BOM (EF BB BF) from an INI file before Win32 PrivateProfile APIs read it,
+// because those APIs treat the BOM as part of the first section name (e.g. "\xEF\xBB\xBF[FrameLimiter]").
+// Uses std::FILE* so no extra Win32 HANDLE/CloseHandle calls are introduced.
+static bool StripUtf8BomIfPresent(const char* path) {
+    if (!path || path[0] == '\0') return false;
+    std::FILE* f = nullptr;
+    if (fopen_s(&f, path, "rb") != 0 || !f) return false;
+    unsigned char bom[3] = {};
+    const size_t head_read = std::fread(bom, 1, sizeof(bom), f);
+    if (head_read < 3 || bom[0] != 0xEF || bom[1] != 0xBB || bom[2] != 0xBF) {
+        std::fclose(f);
+        return false;
+    }
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    const long file_size = std::ftell(f);
+    constexpr long kMaxBomStripBytes = 4L * 1024L * 1024L;
+    if (file_size < 3 || file_size > kMaxBomStripBytes || std::fseek(f, 3, SEEK_SET) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    const size_t body_len = static_cast<size_t>(file_size - 3);
+    std::vector<unsigned char> body(body_len);
+    const size_t body_read = body_len > 0 ? std::fread(body.data(), 1, body_len, f) : 0;
+    const bool read_ok = (body_read == body_len) && !std::ferror(f);
+    std::fclose(f);
+    if (!read_ok) return false;
+
+    char tmp_path[MAX_PATH + 32] = {};
+    const int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp",
+                                 path, static_cast<unsigned long>(GetCurrentProcessId()));
+    if (tmp_len <= 0 || static_cast<size_t>(tmp_len) >= sizeof(tmp_path)) return false;
+
+    std::FILE* out = nullptr;
+    if (fopen_s(&out, tmp_path, "wb") != 0 || !out) return false;
+    const size_t written = body_len > 0 ? std::fwrite(body.data(), 1, body_len, out) : 0;
+    const bool write_ok = (written == body_len) && (std::fflush(out) == 0) && !std::ferror(out);
+    if (std::fclose(out) != 0 || !write_ok) {
+        std::remove(tmp_path);
+        return false;
+    }
+    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::remove(tmp_path);
+        return false;
+    }
+    // Invalidate kernel32's PrivateProfile cache for this path so subsequent
+    // runtime reads (e.g. OSDPreset_LoadAll) observe the stripped file.
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, path);
+    return true;
+}
+
 // ── Validate a string against a whitelist, reset to default if invalid ──
 static void ValidateEnum(std::string& val, const char* const* allowed, int count, const char* def) {
     for (int i = 0; i < count; i++)
@@ -184,9 +242,9 @@ void ValidateConfig() {
         LOG_WARN("Config: non-finite OSD position, resetting affected coordinates to 0.005");
     g_config.osd_x               = osd_position_policy::ClampCoordinate(g_config.osd_x);
     g_config.osd_y               = osd_position_policy::ClampCoordinate(g_config.osd_y);
-    g_config.osd_opacity          = Clamp(g_config.osd_opacity, 0.0f, 1.0f);
-    g_config.osd_scale            = Clamp(g_config.osd_scale, 0.5f, 2.0f);
-    g_config.osd_text_brightness  = Clamp(g_config.osd_text_brightness, 0.0f, 1.0f);
+    g_config.osd_opacity          = ClampFinite(g_config.osd_opacity, 0.0f, 1.0f, 0.6f);
+    g_config.osd_scale            = ClampFinite(g_config.osd_scale, 0.5f, 2.0f, 1.0f);
+    g_config.osd_text_brightness  = ClampFinite(g_config.osd_text_brightness, 0.0f, 1.0f, 1.0f);
     if (g_config.ui_theme < kUiThemeReShade || g_config.ui_theme >= kUiThemeCount)
         g_config.ui_theme = kUiThemeReShade;
 
@@ -353,13 +411,31 @@ void LoadConfig(HMODULE hModule) {
         s_save_stopping = false;
     }
     // Build INI path next to the DLL
-    GetModuleFileNameA(hModule, s_ini_path, MAX_PATH);
+    const DWORD module_len = GetModuleFileNameA(hModule, s_ini_path, MAX_PATH);
+    if (module_len == 0 || module_len >= MAX_PATH) {
+        LOG_ERROR("Config: failed to resolve addon path (len=%lu)",
+                  static_cast<unsigned long>(module_len));
+        s_ini_path[0] = '\0';
+        return;
+    }
     LOG_INFO("Config: DLL path = %s", s_ini_path);
 
-    // Replace extension with .ini
-    char* dot = strrchr(s_ini_path, '.');
-    if (dot) strcpy(dot, ".ini");
-    else strcat(s_ini_path, ".ini");
+    // Replace extension with .ini (search for '.' only after the last path separator).
+    char* last_bslash = strrchr(s_ini_path, '\\');
+    char* last_fslash = strrchr(s_ini_path, '/');
+    char* last_sep = (last_bslash && last_fslash)
+        ? (last_bslash > last_fslash ? last_bslash : last_fslash)
+        : (last_bslash ? last_bslash : last_fslash);
+    char* file_part = last_sep ? last_sep + 1 : s_ini_path;
+    char* dot = strrchr(file_part, '.');
+    const size_t prefix_len = dot ? static_cast<size_t>(dot - s_ini_path)
+                                  : static_cast<size_t>(module_len);
+    if (prefix_len + 4 >= MAX_PATH) {
+        LOG_ERROR("Config: INI path exceeds MAX_PATH");
+        s_ini_path[0] = '\0';
+        return;
+    }
+    memcpy(s_ini_path + prefix_len, ".ini", 5);
 
     LOG_INFO("Config: INI path = %s", s_ini_path);
 
@@ -374,6 +450,8 @@ void LoadConfig(HMODULE hModule) {
 
     // Detect first launch: INI file does not yet exist
     s_first_launch = (GetFileAttributesA(s_ini_path) == INVALID_FILE_ATTRIBUTES);
+    if (!s_first_launch)
+        StripUtf8BomIfPresent(s_ini_path);
 
     const char* S = "FrameLimiter";
     const char* P = s_ini_path;
@@ -1386,8 +1464,8 @@ OSDPreset OSDPreset_FromConfig() {
 void OSDPreset_ApplyToConfig(const OSDPreset& p) {
     g_config.osd_x                     = osd_position_policy::ClampCoordinate(p.osd_x);
     g_config.osd_y                     = osd_position_policy::ClampCoordinate(p.osd_y);
-    g_config.osd_scale                 = p.osd_scale;
-    g_config.osd_opacity               = p.osd_opacity;
+    g_config.osd_scale                 = ClampFinite(p.osd_scale, 0.5f, 2.0f, 1.0f);
+    g_config.osd_opacity               = ClampFinite(p.osd_opacity, 0.0f, 1.0f, 0.6f);
     g_config.osd_show_clock            = p.show_clock;
     g_config.osd_show_fps              = p.show_fps;
     g_config.osd_show_frametime        = p.show_frametime;
@@ -1475,10 +1553,10 @@ static bool ReadPresetSection(const char* S, const char* P, OSDPreset* out) {
     p = {};
     snprintf(p.name, sizeof(p.name), "%s", name.c_str());
     p.occupied              = true;
-    p.osd_x                 = static_cast<float>(ReadINIDouble(S, "osd_x", 0.005, P));
-    p.osd_y                 = static_cast<float>(ReadINIDouble(S, "osd_y", 0.005, P));
-    p.osd_scale             = static_cast<float>(ReadINIDouble(S, "osd_scale", 1.0, P));
-    p.osd_opacity           = static_cast<float>(ReadINIDouble(S, "osd_opacity", 0.6, P));
+    p.osd_x                 = osd_position_policy::ClampCoordinate(static_cast<float>(ReadINIDouble(S, "osd_x", 0.005, P)));
+    p.osd_y                 = osd_position_policy::ClampCoordinate(static_cast<float>(ReadINIDouble(S, "osd_y", 0.005, P)));
+    p.osd_scale             = ClampFinite(static_cast<float>(ReadINIDouble(S, "osd_scale", 1.0, P)), 0.5f, 2.0f, 1.0f);
+    p.osd_opacity           = ClampFinite(static_cast<float>(ReadINIDouble(S, "osd_opacity", 0.6, P)), 0.0f, 1.0f, 0.6f);
     p.show_clock            = ReadINIBool(S, "show_clock", false, P);
     p.show_fps              = ReadINIBool(S, "show_fps", false, P);
     p.show_frametime        = ReadINIBool(S, "show_frametime", false, P);
@@ -1534,6 +1612,8 @@ void OSDPreset_LoadAll() {
     if (!Config_FlushPending()) return;
     std::lock_guard<std::mutex> io_lock(s_ini_mutex);
     const char* P = GetPresetsINIPath();
+    if (P != s_ini_path)
+        StripUtf8BomIfPresent(P);
 
     s_user_presets.clear();
     s_default_preset = {};
