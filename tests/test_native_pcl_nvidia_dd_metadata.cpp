@@ -26,6 +26,27 @@
 #include "PresentMonTraceConsumer.hpp"
 #include "TraceConsumer.hpp"
 
+// Exercise both TDH calls in the production session and event paths. Keep
+// embedded-layout fixtures independent of the host's installed manifest.
+static const std::vector<uint8_t>* s_schema = nullptr;
+static bool s_use_system = false;
+static ULONG TestEventInformation(EVENT_RECORD* record, ULONG count, TDH_CONTEXT* context,
+                                  TRACE_EVENT_INFO* info, ULONG* size) {
+    if (s_use_system) return TdhGetEventInformation(record, count, context, info, size);
+    if (!s_schema) return ERROR_NOT_FOUND;
+    const ULONG bytes = static_cast<ULONG>(s_schema->size());
+    if (!info || *size < bytes) {
+        *size = bytes;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    std::memcpy(info, s_schema->data(), bytes);
+    *size = bytes;
+    return ERROR_SUCCESS;
+}
+#define TdhGetEventInformation TestEventInformation
+#include "../src/native_pcl_etw_nvidia_dd_metadata.cpp"
+#undef TdhGetEventInformation
+
 namespace
 {
 int g_failures = 0;
@@ -526,6 +547,46 @@ void TestValidateFlipRequestTeiEdgeCases()
                   min_bytes == kNativePclNvidiaDdFlipRequestPayloadBytes,
               "canonical TEI validates to 44 bytes");
     }
+    for (const auto index : {1, 3, 5}) {
+        for (const auto type : {TDH_INTYPE_POINTER, TDH_INTYPE_SIZET}) {
+            auto fields = canonical;
+            fields[index].in_type = static_cast<uint16_t>(type);
+            const auto bytes = BuildSyntheticTei(fields);
+            Check(!NativePclEtw_ValidateFlipRequestTei(reinterpret_cast<const TRACE_EVENT_INFO*>(bytes.data()),
+                  bytes.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, nullptr), "pointer in a fixed scalar is incompatible");
+        }
+    }
+    {
+        auto fields = canonical;
+        fields.insert(fields.begin(), {L"token", TDH_INTYPE_UINT64, 8, 1, 0});
+        auto bytes = BuildSyntheticTei(fields);
+        Check(!NativePclEtw_ValidateFlipRequestTei(reinterpret_cast<const TRACE_EVENT_INFO*>(bytes.data()),
+              bytes.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, nullptr), "wide first token cannot be skipped");
+        EventMetadata metadata;
+        NativePclNvidiaDdDecodeState state{};
+        s_schema = &bytes;
+        Check(NativePclEtw_InitNvidiaDdDecodeState(&state, &metadata) == NativePclNvidiaDdMetadataSource::Unavailable &&
+              !state.cache_count && metadata.metadata_.empty(), "incompatible schema does not seed v0");
+        s_schema = nullptr;
+        Check(NativePclEtw_InitNvidiaDdDecodeState(&state, &metadata) == NativePclNvidiaDdMetadataSource::EmbeddedFallback &&
+              state.cache_count == 1 && metadata.metadata_.size() == 1, "absent system schema seeds v0");
+        auto variant = NativePclEtw_CanonicalNvidiaDdFlipRequestDescriptor();
+        variant.Keyword |= 1;
+        FlipRequestWirePayload payload{};
+        s_schema = &bytes;
+        Check(NativePclEtw_PrepareNvidiaDdEvent(&metadata, MakeFlipRequestRecord(variant, &payload), &state) ==
+              NativePclNvidiaDdEventStatus::MetadataMissing && metadata.metadata_.size() == 1,
+              "incompatible new descriptor never receives embedded metadata");
+        fields.front() = canonical[1];
+        bytes = BuildSyntheticTei(fields);
+        Check(!NativePclEtw_ValidateFlipRequestTei(reinterpret_cast<const TRACE_EVENT_INFO*>(bytes.data()),
+              bytes.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, nullptr), "duplicate valid token rejected");
+        bytes = BuildSyntheticTei(canonical);
+        EventMetadata valid;
+        Check(NativePclEtw_InitNvidiaDdDecodeState(&state, &valid) == NativePclNvidiaDdMetadataSource::SystemTdh &&
+              state.cache_count == 1 && valid.metadata_.empty(), "compatible TDH schema takes precedence");
+        s_schema = nullptr;
+    }
     {
         auto var_props = canonical;
         var_props.insert(var_props.begin(), {L"prefix", TDH_INTYPE_UNICODESTRING, 0, 1, 0});
@@ -577,7 +638,9 @@ int main()
     TestPrepareEventEmbeddedFallbackAndNonCanonicalDescriptors();
     TestRuntimeDecodeGuardRejectsInvalidSchemasAndTruncatedPayloads();
     TestEndToEndNvTraceConsumerFlipDelay();
+    s_use_system = true;
     TestPrepareAndOptionalSystemTdhParity();
+    s_use_system = false;
     TestValidateFlipRequestTeiEdgeCases();
     if (g_failures != 0) {
         std::cerr << g_failures << " native PCL NVIDIA-DD metadata checks failed\n";

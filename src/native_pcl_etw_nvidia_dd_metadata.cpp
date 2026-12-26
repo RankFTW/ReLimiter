@@ -110,6 +110,8 @@ namespace
     {
         const auto* base = reinterpret_cast<const uint8_t*>(&tei);
         const size_t array_offset = offsetof(TRACE_EVENT_INFO, EventPropertyInfoArray);
+        if (buffer_size < array_offset || tei.TopLevelPropertyCount > tei.PropertyCount ||
+            tei.PropertyCount > (buffer_size - array_offset) / sizeof(EVENT_PROPERTY_INFO)) return false;
 
         bool found_alloc = false;
         bool found_vid_pn_source_id = false;
@@ -121,12 +123,6 @@ namespace
         size_t required_bytes = 0;
 
         for (ULONG index = 0; index < tei.TopLevelPropertyCount; ++index) {
-            const size_t entry_end =
-                array_offset + (static_cast<size_t>(index) + 1) * sizeof(EVENT_PROPERTY_INFO);
-            if (entry_end > buffer_size) {
-                return false;
-            }
-
             const EVENT_PROPERTY_INFO& property = tei.EventPropertyInfoArray[index];
             size_t element_size = 0;
             bool property_size_known = false;
@@ -161,45 +157,31 @@ namespace
                 }
             }
 
-            const bool scalar = !IsVariableLengthProperty(property) && property.count == 1;
-            if (name != nullptr && scalar) {
-                bool matched = false;
-                size_t matched_size = element_size;
-                if (!found_alloc && std::wcscmp(name, L"alloc") == 0) {
-                    const bool valid_alloc =
-                        property.length == sizeof(uint64_t) ||
-                        IsPointerInType(property.nonStructType.InType);
-                    if (valid_alloc) {
-                        found_alloc = true;
-                        matched = true;
-                    }
+            // PresentMon takes the first match and copies the effective element
+            // width. Only alloc permits its zero-extending 32-bit pointer read.
+            if (property.NameOffset && !name) return false;
+            bool* found = nullptr;
+            size_t width = sizeof(uint32_t);
+            if (name && std::wcscmp(name, L"alloc") == 0) {
+                found = &found_alloc;
+                width = sizeof(uint64_t);
+            } else if (name && std::wcscmp(name, L"vidPnSourceId") == 0) {
+                found = &found_vid_pn_source_id;
+            } else if (name && std::wcscmp(name, L"ts") == 0) {
+                found = &found_ts;
+                width = sizeof(uint64_t);
+            } else if (name && std::wcscmp(name, L"token") == 0) {
+                found = &found_token;
+            }
+            if (found) {
+                if (*found || !fixed_offset_known || !property_size_known || property.count != 1)
+                    return false;
+                if (IsPointerInType(property.nonStructType.InType)) {
+                    if (found != &found_alloc || (element_size != 4 && element_size != 8)) return false;
+                } else if (element_size != width) {
+                    return false;
                 }
-                else if (!found_vid_pn_source_id && std::wcscmp(name, L"vidPnSourceId") == 0) {
-                    if (property.length == sizeof(uint32_t)) {
-                        found_vid_pn_source_id = true;
-                        matched = true;
-                    }
-                }
-                else if (!found_ts && std::wcscmp(name, L"ts") == 0) {
-                    if (property.length == sizeof(uint64_t)) {
-                        found_ts = true;
-                        matched = true;
-                    }
-                }
-                else if (!found_token && std::wcscmp(name, L"token") == 0) {
-                    if (property.length == sizeof(uint32_t)) {
-                        found_token = true;
-                        matched = true;
-                    }
-                }
-
-                if (matched) {
-                    if (!fixed_offset_known || !property_size_known ||
-                        matched_size > (std::numeric_limits<size_t>::max)() - running_offset) {
-                        return false;
-                    }
-                    required_bytes = (std::max)(required_bytes, running_offset + matched_size);
-                }
+                *found = true;
             }
 
             if (fixed_offset_known && property_size_known) {
@@ -212,6 +194,7 @@ namespace
                     return false;
                 }
                 running_offset += prop_bytes;
+                if (found) required_bytes = running_offset;
             }
             else {
                 fixed_offset_known = false;
@@ -231,7 +214,9 @@ namespace
         return true;
     }
 
-    bool QuerySystemFlipRequestMetadata(
+    enum class SystemSchema { Absent, Valid, Incompatible };
+
+    SystemSchema QuerySystemFlipRequestMetadata(
         const EVENT_RECORD& event_record,
         uint16_t* min_payload_bytes) noexcept
     {
@@ -240,25 +225,28 @@ namespace
             ULONG buffer_size = 0;
             ULONG status = TdhGetEventInformation(
                 &probe, 0, nullptr, nullptr, &buffer_size);
+            if (status == ERROR_NOT_FOUND || status == ERROR_FILE_NOT_FOUND)
+                return SystemSchema::Absent;
             if (status != ERROR_INSUFFICIENT_BUFFER ||
                 buffer_size < sizeof(TRACE_EVENT_INFO)) {
-                return false;
+                return SystemSchema::Incompatible;
             }
 
             std::vector<uint8_t> buffer(buffer_size, 0);
             auto* tei = reinterpret_cast<TRACE_EVENT_INFO*>(buffer.data());
             status = TdhGetEventInformation(&probe, 0, nullptr, tei, &buffer_size);
-            if (status != ERROR_SUCCESS ||
+            if (status != ERROR_SUCCESS || buffer_size > buffer.size() ||
                 buffer_size < sizeof(TRACE_EVENT_INFO) ||
                 tei->TopLevelPropertyCount < 4) {
-                return false;
+                return SystemSchema::Incompatible;
             }
 
             return ValidateSystemFlipRequestTei(
-                *tei, buffer_size, probe.EventHeader.Flags, min_payload_bytes);
+                *tei, buffer_size, probe.EventHeader.Flags, min_payload_bytes)
+                ? SystemSchema::Valid : SystemSchema::Incompatible;
         }
         catch (...) {
-            return false;
+            return SystemSchema::Incompatible;
         }
     }
 
@@ -306,7 +294,7 @@ bool NativePclEtw_HasSystemNvidiaDdFlipRequestMetadata() noexcept
     probe.EventHeader.EventDescriptor =
         NativePclEtw_CanonicalNvidiaDdFlipRequestDescriptor();
     probe.EventHeader.Flags = KernelProbeEventHeaderFlags();
-    return QuerySystemFlipRequestMetadata(probe, nullptr);
+    return QuerySystemFlipRequestMetadata(probe, nullptr) == SystemSchema::Valid;
 }
 
 bool NativePclEtw_SeedNvidiaDdFlipRequestMetadata(
@@ -407,7 +395,9 @@ NativePclNvidiaDdMetadataSource NativePclEtw_InitNvidiaDdDecodeState(
     probe.EventHeader.Flags = KernelProbeEventHeaderFlags();
 
     uint16_t min_payload_bytes = kNativePclNvidiaDdFlipRequestPayloadBytes;
-    if (QuerySystemFlipRequestMetadata(probe, &min_payload_bytes)) {
+    const auto schema = QuerySystemFlipRequestMetadata(probe, &min_payload_bytes);
+    if (schema == SystemSchema::Incompatible) return NativePclNvidiaDdMetadataSource::Unavailable;
+    if (schema == SystemSchema::Valid) {
         if (state != nullptr) {
             state->source = NativePclNvidiaDdMetadataSource::SystemTdh;
             RememberDescriptor(state, canonical, min_payload_bytes, true);
@@ -465,16 +455,11 @@ NativePclNvidiaDdEventStatus NativePclEtw_PrepareNvidiaDdEvent(
         return NativePclNvidiaDdEventStatus::MetadataMissing;
     }
 
-    bool ready = false;
     uint16_t min_payload_bytes = 0;
-    const bool is_v0 = IsFlipRequestV0(descriptor);
-    if (state->source == NativePclNvidiaDdMetadataSource::SystemTdh ||
-        !is_v0 ||
-        descriptor.Channel == 0xB) {
-        ready = QuerySystemFlipRequestMetadata(event_record, &min_payload_bytes);
-    }
+    const auto schema = QuerySystemFlipRequestMetadata(event_record, &min_payload_bytes);
+    bool ready = schema == SystemSchema::Valid;
 
-    if (!ready && is_v0 && descriptor.Channel != 0xB) {
+    if (schema == SystemSchema::Absent && IsFlipRequestV0(descriptor) && descriptor.Channel != 0xB) {
         // Avoid polluting EventMetadata with a truncated unknown v0 record.
         if (event_record.UserData == nullptr ||
             event_record.UserDataLength < kNativePclNvidiaDdFlipRequestPayloadBytes) {

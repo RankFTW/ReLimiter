@@ -64,7 +64,7 @@ bool NativePclEtw_SeedNvidiaDdFlipRequestMetadata(
 
 // Prepares a collector session's EventMetadata before ProcessTrace starts:
 // keeps Windows TDH when the system already has a valid NVIDIA-DD-External
-// manifest, otherwise seeds the canonical v0 FlipRequest schema in-process.
+// manifest, seeding canonical v0 only when the system manifest is absent.
 NativePclNvidiaDdMetadataSource NativePclEtw_PrepareNvidiaDdMetadata(
     EventMetadata* metadata) noexcept;
 
@@ -77,7 +77,7 @@ bool NativePclEtw_ValidateFlipRequestTei(
     uint16_t* min_payload_bytes) noexcept;
 
 // Initializes per-session NVIDIA-DD-External decode state and seeds fallback
-// metadata into EventMetadata when system TDH lacks a valid manifest.
+// metadata into EventMetadata only when TDH reports the schema absent.
 NativePclNvidiaDdMetadataSource NativePclEtw_InitNvidiaDdDecodeState(
     NativePclNvidiaDdDecodeState* state,
     EventMetadata* metadata) noexcept;
