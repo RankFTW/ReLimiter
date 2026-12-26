@@ -7,6 +7,8 @@
 #include <MinHook.h>
 #include <atomic>
 #include <mutex>
+#include <array>
+#include <utility>
 
 // Install/remove serialize writers. Window callbacks never take the writer lock.
 // Windows may already have dispatched a call that has not entered our proc.
@@ -17,7 +19,12 @@ struct WndProcSlot {
     std::atomic<bool> in_chain{false};
 };
 
-static WndProcSlot s_wndproc_slots[64];
+static constexpr size_t kMaxWndProcSlots = 64, kNoSlot = kMaxWndProcSlots;
+static WndProcSlot s_wndproc_slots[kMaxWndProcSlots];
+// The sentinel is the uninstalled state, published with the active index.
+static std::atomic<size_t> s_active_slot{kNoSlot};
+static std::atomic<WPARAM> s_next_probe{1}, s_expected_probe{0}, s_probe_hit_token{0};
+static std::atomic<size_t> s_probe_hit_slot{kNoSlot};
 static std::mutex s_focus_lock_mutex;
 static std::atomic<HWND> s_hwnd{nullptr};
 static constexpr LRESULT kProbeMagic = 0x524C464C;
@@ -25,12 +32,6 @@ static constexpr LRESULT kProbeMagic = 0x524C464C;
 static UINT ChainProbeMessage() {
     static const UINT message = RegisterWindowMessageW(L"ReLimiter_FocusLock_Probe");
     return message;
-}
-
-static WndProcSlot* FindSlot(HWND hwnd) noexcept {
-    for (auto& slot : s_wndproc_slots)
-        if (slot.hwnd.load() == hwnd) return &slot;
-    return nullptr;
 }
 
 static std::atomic<decltype(&GetForegroundWindow)> s_orig_GetForegroundWindow{nullptr};
@@ -79,12 +80,19 @@ static BOOL WINAPI Hook_ClipCursor(const RECT* lpRect) {
     return s_orig_ClipCursor ? s_orig_ClipCursor(lpRect) : FALSE;
 }
 
-static LRESULT CALLBACK FocusLockWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+template<size_t Index>
+static LRESULT CALLBACK FocusLockWndProcSlot(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     RuntimeCallbackGuard callback;
-    if (msg && msg == ChainProbeMessage()) return kProbeMagic;
-    WndProcSlot* slot = FindSlot(hwnd);
-    const WNDPROC original = slot ? slot->orig.load() : nullptr;
-    if (!callback.IsStopping() && hwnd == s_hwnd.load()) {
+    auto& slot = s_wndproc_slots[Index];
+    if (hwnd != slot.hwnd.load()) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg && msg == ChainProbeMessage() && wParam && wParam == s_expected_probe.load()) {
+        // The outer proc can discard our return value. Publish the hit directly.
+        s_probe_hit_slot.store(Index, std::memory_order_release);
+        s_probe_hit_token.store(wParam, std::memory_order_release);
+        return kProbeMagic;
+    }
+    if (!callback.IsStopping() && Index == s_active_slot.load(std::memory_order_acquire) &&
+        hwnd == s_hwnd.load(std::memory_order_acquire)) {
         if (msg == WM_ACTIVATEAPP && wParam == FALSE)
             return 0;
         if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
@@ -92,30 +100,49 @@ static LRESULT CALLBACK FocusLockWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         if (msg == WM_KILLFOCUS)
             return 0;
     }
-    const LRESULT result = original
-        ? CallWindowProcW(original, hwnd, msg, wParam, lParam)
-        : DefWindowProcW(hwnd, msg, wParam, lParam);
+    const LRESULT result = CallWindowProcW(slot.orig.load(), hwnd, msg, wParam, lParam);
     if (msg == WM_NCDESTROY) {
-        if (slot) slot->in_chain.store(false);
-        s_hwnd.compare_exchange_strong(hwnd, nullptr);
+        slot.in_chain.store(false);
+        size_t active = Index;
+        if (s_active_slot.compare_exchange_strong(active, kNoSlot))
+            s_hwnd.compare_exchange_strong(hwnd, nullptr);
     }
     return result;
 }
 
+template<size_t... Indices>
+static constexpr auto MakeWndProcThunks(std::index_sequence<Indices...>) {
+    return std::array<WNDPROC, sizeof...(Indices)>{ &FocusLockWndProcSlot<Indices>... };
+}
+static constexpr auto kWndProcThunks = MakeWndProcThunks(std::make_index_sequence<kMaxWndProcSlots>{});
+
 void FocusLock_Install(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
-    // An overlay may have restored its predecessor, dropping us. Call out
-    // before taking either lock. A timeout cannot prove we were unlinked.
-    const UINT probe = ChainProbeMessage();
-    const auto* existing = FindSlot(hwnd);
-    LONG_PTR dropped_head = 0;
-    if (probe && existing && existing->in_chain.load()) {
-        const LONG_PTR head = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (!hwnd || !IsWindow(hwnd) || s_hwnd.load()) return;
+    const auto head = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    size_t index = kNoSlot;
+    bool probe_needed = false;
+    for (size_t i = 0; i < kMaxWndProcSlots; ++i) {
+        if (head == kWndProcThunks[i]) {
+            index = i;
+            break;
+        }
+        const auto& slot = s_wndproc_slots[i];
+        if (slot.hwnd.load() == hwnd && slot.in_chain.load()) probe_needed = true;
+    }
+    // Probe outside both installer locks. A missed probe is never evidence
+    // that a saved predecessor can be overwritten.
+    if (index == kNoSlot && probe_needed) {
+        const UINT message = ChainProbeMessage();
+        WPARAM token = s_next_probe.fetch_add(1);
+        if (!token) token = s_next_probe.fetch_add(1);
+        WPARAM idle = 0;
+        if (!message || !s_expected_probe.compare_exchange_strong(idle, token)) return;
         DWORD_PTR reply = 0;
-        if (head && head != reinterpret_cast<LONG_PTR>(FocusLockWndProc) &&
-            SendMessageTimeoutW(hwnd, probe, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 20, &reply) &&
-            reply != kProbeMagic)
-            dropped_head = head;
+        const auto sent = SendMessageTimeoutW(hwnd, message, token, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 20, &reply);
+        if (s_probe_hit_token.load(std::memory_order_acquire) == token)
+            index = s_probe_hit_slot.load(std::memory_order_acquire);
+        s_expected_probe.store(0);
+        if (!sent && index == kNoSlot) return;
     }
     // The creates below need the install lock (the batch only takes it at its first enable), so the site holds it
     // as before. One batch: the four hooks are enabled by one MinHook freeze instead of four.
@@ -127,32 +154,59 @@ void FocusLock_Install(HWND hwnd) {
     // Shutdown closes hook admission before Remove, which only takes this mutex.
     std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
     if (s_hwnd.load() || !IsWindow(hwnd)) return;
-    WndProcSlot* slot = FindSlot(hwnd);
-    if (dropped_head && slot == existing && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == dropped_head)
-        slot->in_chain.store(false);
-    if (!slot || !slot->in_chain.load()) {
-        const auto current = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
-        if (!current || current == FocusLockWndProc) {
-            LOG_WARN("FocusLock: missing original WndProc on HWND %p", hwnd);
-            return;
+    const auto current = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    if (!current || current != head) return;
+    if (index != kNoSlot) {
+        auto& slot = s_wndproc_slots[index];
+        if (slot.hwnd.load() != hwnd || !slot.orig.load()) return;
+        if (current == kWndProcThunks[index]) slot.in_chain.store(true);
+    } else {
+        // After a clean detach the same HWND and predecessor can use their
+        // original thunk again. An unacknowledged chain always gets a fresh one.
+        size_t vacant = kNoSlot;
+        for (size_t i = 0; i < kMaxWndProcSlots; ++i) {
+            auto& candidate = s_wndproc_slots[i];
+            if (!candidate.hwnd.load()) {
+                vacant = i;
+                break;
+            }
+            if (!probe_needed && candidate.hwnd.load() == hwnd && !candidate.in_chain.load() &&
+                candidate.orig.load() == current) {
+                index = i;
+                break;
+            }
         }
-        if (!slot) slot = FindSlot(nullptr);
-        if (!slot) {
+        const bool fresh = index == kNoSlot;
+        if (fresh) index = vacant;
+        if (index == kNoSlot) {
             LOG_WARN("FocusLock: no safe WndProc slot for HWND %p", hwnd);
             return;
         }
-        slot->orig.store(current);
-        slot->hwnd.store(hwnd);
-        slot->in_chain.store(true);
-        SetLastError(ERROR_SUCCESS);
+        auto& slot = s_wndproc_slots[index];
+        if (fresh) {
+            slot.orig.store(current);
+            slot.hwnd.store(hwnd);
+        }
+        slot.in_chain.store(true);
+        const auto thunk = kWndProcThunks[index];
         const auto prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-            hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(FocusLockWndProc)));
-        if (!prev && GetLastError() != ERROR_SUCCESS) {
-            slot->in_chain.store(false);
+            hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(thunk)));
+        if (!prev) {
+            slot.in_chain.store(false);
             LOG_WARN("FocusLock: WndProc replacement failed on HWND %p (err=%lu)", hwnd, GetLastError());
             return;
         }
-        if (prev && prev != FocusLockWndProc) slot->orig.store(prev);
+        if (prev != current && prev != thunk) {
+            if (fresh) {
+                slot.orig.store(prev);
+            } else {
+                // Never repoint an already published thunk at a racing overlay.
+                const auto displaced = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prev));
+                if (displaced == reinterpret_cast<LONG_PTR>(thunk)) slot.in_chain.store(false);
+                else if (displaced) SetWindowLongPtrW(hwnd, GWLP_WNDPROC, displaced);
+                return;
+            }
+        }
     }
 
     void* target_fg = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetForegroundWindow");
@@ -187,8 +241,10 @@ void FocusLock_Install(HWND hwnd) {
     hook_install.Apply();
 
     s_hwnd.store(hwnd);
+    s_active_slot.store(index, std::memory_order_release);
     // WM_NCDESTROY can run during hook installation.
-    if (!slot->in_chain.load()) {
+    if (!s_wndproc_slots[index].in_chain.load()) {
+        s_active_slot.store(kNoSlot);
         s_hwnd.store(nullptr);
         return;
     }
@@ -200,16 +256,15 @@ void FocusLock_Install(HWND hwnd) {
 
 void FocusLock_Remove() {
     std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
+    const size_t index = s_active_slot.exchange(kNoSlot);
     const HWND hwnd = s_hwnd.exchange(nullptr);
-    if (!hwnd) return;
-    WndProcSlot* slot = FindSlot(hwnd);
-    // An outer subclass still calls us. Keep forwarding until destruction
-    // or until we are again at the head and can restore our predecessor.
-    if (slot && slot->in_chain.load() &&
-        GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(FocusLockWndProc)) {
-        const auto prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(slot->orig.load()));
-        if (prev == reinterpret_cast<LONG_PTR>(FocusLockWndProc))
-            slot->in_chain.store(false);
+    if (!hwnd || index == kNoSlot) return;
+    auto& slot = s_wndproc_slots[index];
+    const auto thunk = reinterpret_cast<LONG_PTR>(kWndProcThunks[index]);
+    if (slot.in_chain.load() && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == thunk) {
+        const auto prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(slot.orig.load()));
+        if (prev == thunk)
+            slot.in_chain.store(false);
         else if (prev)
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev); // raced an outer subclass, restore its head
     }
@@ -217,7 +272,7 @@ void FocusLock_Remove() {
 }
 
 bool FocusLock_IsActive() {
-    return s_hwnd.load(std::memory_order_acquire) != nullptr;
+    return s_active_slot.load(std::memory_order_acquire) != kNoSlot;
 }
 
 HWND FocusLock_RealGetForegroundWindow() {

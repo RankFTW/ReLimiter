@@ -41,6 +41,8 @@ static std::atomic<int> s_hook_enables{0};
 static std::atomic<int> s_win_a_calls{0};
 static std::atomic<int> s_win_b_calls{0};
 static std::atomic<int> s_outer_calls{0};
+enum class ProbeBehavior { Forward, Swallow, DiscardResult };
+static ProbeBehavior s_probe_behavior = ProbeBehavior::Forward;
 static std::atomic<int> s_wrong_window_calls{0};
 static HWND s_hwnd_a = nullptr;
 static HWND s_hwnd_b = nullptr;
@@ -67,8 +69,14 @@ static LRESULT CALLBACK WndProcB(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 static LRESULT CALLBACK OuterSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static thread_local unsigned depth = 0;
+    if (depth >= 1) return 0xDEAD;
+    if (msg == ChainProbeMessage() && s_probe_behavior == ProbeBehavior::Swallow) return 0;
     if (msg == kTestMsg) s_outer_calls.fetch_add(1, std::memory_order_relaxed);
-    return CallWindowProcW(s_outer_prev, hwnd, msg, wp, lp);
+    ++depth;
+    const auto result = CallWindowProcW(s_outer_prev, hwnd, msg, wp, lp);
+    --depth;
+    return msg == ChainProbeMessage() && s_probe_behavior == ProbeBehavior::DiscardResult ? 0 : result;
 }
 RuntimeCallbackGuard::RuntimeCallbackGuard() noexcept {
     stopping_ = false;
@@ -115,6 +123,7 @@ static void ResetSlotsForTest() {
     s_hwnd_a = nullptr;
     s_hwnd_b = nullptr;
     s_outer_prev = nullptr;
+    s_probe_behavior = ProbeBehavior::Forward;
 }
 
 static void TestInvalidWindowRejected() {
@@ -154,7 +163,7 @@ static void TestRetargetAndOuterSubclassPreservation() {
     CHECK(!FocusLock_IsActive() && GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == original);
     s_allow_batch = true;
     CHECK(s_hook_creates.load() == 0);
-    CHECK(SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(FocusLockWndProc)) == original);
+    CHECK(SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(kWndProcThunks[0])) == original);
     FocusLock_Install(s_hwnd_a);
     CHECK(!FocusLock_IsActive());
     SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, original);
@@ -172,15 +181,18 @@ static void TestRetargetAndOuterSubclassPreservation() {
     const auto saved = SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OuterSubclass));
     s_outer_prev = reinterpret_cast<WNDPROC>(saved);
     FocusLock_Install(s_hwnd_a);
-    CHECK(SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, saved) == reinterpret_cast<LONG_PTR>(FocusLockWndProc));
+    const auto dropped = s_active_slot.load();
+    CHECK(SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, saved) == reinterpret_cast<LONG_PTR>(kWndProcThunks[dropped]));
     FocusLock_Remove();
     FocusLock_Install(s_hwnd_a);
     CHECK(SendMessageW(s_hwnd_a, WM_KILLFOCUS, 0, 0) == 0);
 
     // Inject the outer subclass after the head check but before the restore.
+    const auto restored = s_active_slot.load();
+    CHECK(restored != dropped && s_wndproc_slots[dropped].orig.load() == OuterSubclass);
     s_interpose_remove = true;
     FocusLock_Remove();
-    CHECK(s_outer_prev == FocusLockWndProc);
+    CHECK(s_outer_prev == kWndProcThunks[restored]);
     CHECK(!FocusLock_IsActive());
     CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(OuterSubclass));
     CHECK(SendMessageW(s_hwnd_a, kTestMsg, 0, 0) == 0xA11);
@@ -211,19 +223,21 @@ static void TestRetargetAndOuterSubclassPreservation() {
     // Fill every remaining entry with a live outer chain. Reject overflow
     // without losing A's pass-through or recycling B's detached predecessor.
     FocusLock_Remove();
-    HWND windows[std::size(s_wndproc_slots) - 2]{};
+    HWND windows[std::size(s_wndproc_slots) - 4]{};
     for (HWND& window : windows) {
         window = CreateWindowExW(0, wcA.lpszClassName, L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, inst, nullptr);
         CHECK(window);
         FocusLock_Install(window);
         CHECK(FocusLock_IsActive());
+        const auto window_proc = kWndProcThunks[s_active_slot.load()];
         CHECK(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OuterSubclass))
-              == reinterpret_cast<LONG_PTR>(FocusLockWndProc));
+              == reinterpret_cast<LONG_PTR>(window_proc));
         FocusLock_Remove();
+        SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(window_proc));
     }
     FocusLock_Install(s_hwnd_b);
     const auto dispatched = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(s_hwnd_b, GWLP_WNDPROC));
-    CHECK(dispatched == FocusLockWndProc);
+    CHECK(dispatched == kWndProcThunks[s_active_slot.load()]);
     FocusLock_Remove();
     HWND extra = CreateWindowExW(0, wcA.lpszClassName, L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, inst, nullptr);
     CHECK(extra);
@@ -234,14 +248,14 @@ static void TestRetargetAndOuterSubclassPreservation() {
     CHECK(SendMessageW(s_hwnd_a, kTestMsg, 0, 0) == 0xA11);
     FocusLock_Install(s_hwnd_a);
     CHECK(FocusLock_IsActive());
-    auto* retired = FindSlot(s_hwnd_a);
-    CHECK(retired && retired->in_chain.load());
+    auto* retired = &s_wndproc_slots[s_active_slot.load()];
+    CHECK(retired->in_chain.load());
     CHECK(DestroyWindow(s_hwnd_a));
     CHECK(!FocusLock_IsActive() && !retired->in_chain.load());
     FocusLock_Install(s_hwnd_b);
-    CHECK(FocusLock_IsActive() && FindSlot(s_hwnd_b) != retired);
-    CHECK(dispatched(s_hwnd_a, kTestMsg, 0, 0) == 0xA11);
-    CHECK(GetWindowLongPtrW(s_hwnd_b, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(FocusLockWndProc));
+    CHECK(FocusLock_IsActive() && &s_wndproc_slots[s_active_slot.load()] != retired);
+    CHECK(kWndProcThunks[restored](s_hwnd_a, kTestMsg, 0, 0) == 0xA11);
+    CHECK(GetWindowLongPtrW(s_hwnd_b, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(dispatched));
     s_pause_lookup.store(true);
     std::thread remover([extra] {
         while (!s_lookup_entered.load()) std::this_thread::yield();
@@ -253,13 +267,55 @@ static void TestRetargetAndOuterSubclassPreservation() {
     CHECK(SendMessageW(s_hwnd_b, kTestMsg, 0, 0) == 0xB22);
     remover.join();
     FocusLock_Install(extra);
-    CHECK(!FocusLock_IsActive() && FindSlot(extra) == nullptr);
+    CHECK(!FocusLock_IsActive());
+    for (auto& slot : s_wndproc_slots) CHECK(slot.hwnd.load() != extra);
     CHECK(DestroyWindow(extra));
     CHECK(DestroyWindow(s_hwnd_b));
     for (HWND window : windows) CHECK(DestroyWindow(window));
     CHECK(!FocusLock_IsActive() && !s_wrong_window_calls.load());
     UnregisterClassW(wcA.lpszClassName, inst);
     UnregisterClassW(wcB.lpszClassName, inst);
+}
+
+static void TestOverlayProbe(ProbeBehavior behavior) {
+    ResetSlotsForTest();
+    s_probe_behavior = behavior;
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProcA;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"ReLimiterFocusLockProbe";
+    CHECK(RegisterClassW(&wc));
+    s_hwnd_a = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    CHECK(s_hwnd_a);
+    FocusLock_Install(s_hwnd_a);
+    CHECK(s_active_slot.load() == 0);
+    s_outer_prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        s_hwnd_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OuterSubclass)));
+    CHECK(s_outer_prev == kWndProcThunks[0]);
+    FocusLock_Remove();
+    FocusLock_Install(s_hwnd_a);
+    CHECK(SendMessageW(s_hwnd_a, kTestMsg, 0, 0) == 0xA11);
+    CHECK(s_outer_calls.load() == 1 && s_win_a_calls.load() == 1);
+    CHECK(SendMessageW(s_hwnd_a, WM_KILLFOCUS, 0, 0) == 0);
+    CHECK(s_active_slot.load() == (behavior == ProbeBehavior::Swallow ? 1u : 0u));
+    CHECK(s_wndproc_slots[0].orig.load() == WndProcA);
+    if (behavior == ProbeBehavior::Swallow) {
+        CHECK(s_wndproc_slots[1].orig.load() == OuterSubclass);
+        CHECK(s_outer_prev(s_hwnd_a, WM_KILLFOCUS, 0, 0) == 17);
+    } else {
+        CHECK(!s_wndproc_slots[1].hwnd.load());
+    }
+    FocusLock_Remove();
+    CHECK(SendMessageW(s_hwnd_a, kTestMsg, 0, 0) == 0xA11);
+    CHECK(s_outer_calls.load() == 2 && s_win_a_calls.load() == 2);
+    CHECK(SendMessageW(s_hwnd_a, WM_KILLFOCUS, 0, 0) == 17);
+    CHECK(SetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(s_outer_prev)) ==
+          reinterpret_cast<LONG_PTR>(OuterSubclass));
+    FocusLock_Install(s_hwnd_a);
+    CHECK(s_active_slot.load() == 0);
+    FocusLock_Remove();
+    CHECK(DestroyWindow(s_hwnd_a));
+    CHECK(UnregisterClassW(wc.lpszClassName, wc.hInstance));
 }
 
 static void TestCrossThreadRetargetRace() {
@@ -307,6 +363,8 @@ static void TestCrossThreadRetargetRace() {
 
 int main() {
     TestInvalidWindowRejected();
+    TestOverlayProbe(ProbeBehavior::Swallow);
+    TestOverlayProbe(ProbeBehavior::DiscardResult);
     TestRetargetAndOuterSubclassPreservation();
     TestCrossThreadRetargetRace();
     std::puts("focus_lock: all tests passed");
