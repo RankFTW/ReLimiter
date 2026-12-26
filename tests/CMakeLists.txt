@@ -978,6 +978,25 @@ endif()
 
 add_executable(test_shutdown_lifecycle test_shutdown_lifecycle.cpp)
 add_executable(test_native_pcl_snapshot test_native_pcl_snapshot.cpp)
+add_executable(test_focus_lock test_focus_lock.cpp)
+set_target_properties(test_focus_lock PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+)
+target_include_directories(test_focus_lock PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/deps/reshade/include
+    ${CMAKE_SOURCE_DIR}/deps/reshade/deps/minhook/include
+)
+target_compile_definitions(test_focus_lock PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(test_focus_lock PRIVATE user32.lib)
+if(MSVC)
+    set_property(TARGET test_focus_lock PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_focus_lock PRIVATE /W4 /utf-8 /permissive-)
+endif()
+
 add_executable(test_config_async test_config_async.cpp
     ${CMAKE_SOURCE_DIR}/src/pacing_resolver.cpp)
 add_executable(test_cross_thread_slot test_cross_thread_slot.cpp)
@@ -1239,3 +1258,4 @@ add_test(NAME control_file COMMAND test_control_file)
 add_test(NAME external_pacing COMMAND test_external_pacing)
 add_test(NAME dxgi_display_source COMMAND test_dxgi_display_source)
 add_test(NAME pacing_sample_sources COMMAND test_pacing_sample_sources)
+add_test(NAME focus_lock COMMAND test_focus_lock)
