@@ -209,7 +209,9 @@ bool TryOwnSleep(int64_t target_qpc) {
         // Snapshot TSC and QPC BEFORE spin for drift diagnosis
         tsc_before = __rdtsc();
         QueryPerformanceCounter(&qpc_before);
-        tsc_target = g_tsc_cal.QPCToTSC(target_qpc);
+        tsc_target = (std::isfinite(g_tsc_cal.tsc_per_qpc) && g_tsc_cal.tsc_per_qpc > 0.0)
+            ? g_tsc_cal.QPCToTSC(target_qpc)
+            : 0;
 
         HWSpin(target_qpc);
 

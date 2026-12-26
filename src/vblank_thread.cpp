@@ -3,6 +3,7 @@
 #include "swapchain_manager.h"
 #include "wake_guard.h"
 #include "runtime_lifecycle.h"
+#include <cmath>
 
 // NTSTATUS not defined by default with WIN32_LEAN_AND_MEAN
 #ifndef _NTDEF_
@@ -51,9 +52,31 @@ static bool ResolveD3DKMT() {
 // ── Thread state ──
 static std::atomic<bool> s_vblank_running{false};
 static HANDLE s_vblank_thread = nullptr;
+static HANDLE s_stop_event = nullptr;
 static int64_t s_last_vblank_qpc = 0;
 static std::atomic<int64_t> s_latest_vblank_qpc{0};
 static SRWLOCK s_vblank_lifecycle_lock = SRWLOCK_INIT;
+
+static bool IsValidVBlankDeltaUs(double delta_us) noexcept {
+    // Matches pll.cpp's [2000, 50000] us acceptance window (20-500 Hz).
+    return std::isfinite(delta_us) && delta_us >= 2000.0 && delta_us <= 50000.0;
+}
+
+static DWORD NextVBlankBackoffMs(DWORD current_ms) noexcept {
+    if (current_ms < 10) return 10;
+    if (current_ms < 20) return 20;
+    if (current_ms < 50) return 50;
+    if (current_ms < 100) return 100;
+    return 250;
+}
+
+static void WaitVBlankBackoff(DWORD delay_ms) noexcept {
+    if (s_stop_event) {
+        WaitForSingleObject(s_stop_event, delay_ms);
+    } else {
+        Sleep(delay_ms);
+    }
+}
 
 class VBlankLifecycleLock {
 public:
@@ -68,9 +91,11 @@ public:
 static void OnVBlank(int64_t ts) {
     if (s_last_vblank_qpc != 0) {
         double delta_us = qpc_to_us(ts - s_last_vblank_qpc);
-        double current = g_estimated_refresh_us.load(std::memory_order_relaxed);
-        current += 0.02 * (delta_us - current); // EMA α=0.02
-        g_estimated_refresh_us.store(current, std::memory_order_relaxed);
+        if (IsValidVBlankDeltaUs(delta_us)) {
+            double current = g_estimated_refresh_us.load(std::memory_order_relaxed);
+            current += 0.02 * (delta_us - current); // EMA α=0.02
+            g_estimated_refresh_us.store(current, std::memory_order_relaxed);
+        }
     }
     s_last_vblank_qpc = ts;
     // The worker never mutates PLL state. The scheduler owner consumes this
@@ -79,6 +104,7 @@ static void OnVBlank(int64_t ts) {
 }
 
 static void VBlankThreadImpl() {
+    s_last_vblank_qpc = 0;
     // Seed estimated_refresh_us from static ceiling before first vblank
     double ceiling = g_ceiling_interval_us.load(std::memory_order_relaxed);
     g_estimated_refresh_us.store(ceiling, std::memory_order_relaxed);
@@ -111,9 +137,20 @@ static void VBlankThreadImpl() {
 
     // Set thread priority to TIME_CRITICAL
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    DWORD backoff_ms = 0;
 
     while (s_vblank_running.load(std::memory_order_relaxed)) {
         if (s_WaitVBlank(&wb) != 0) {
+            if (!s_vblank_running.load(std::memory_order_relaxed)) break;
+            s_last_vblank_qpc = 0;
+            // Drop priority while backing off so persistent failures (monitor sleep, RDP, TDR)
+            // never busy-spin a core at TIME_CRITICAL priority.
+            if (backoff_ms == 0)
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            backoff_ms = NextVBlankBackoffMs(backoff_ms);
+            WaitVBlankBackoff(backoff_ms);
+            if (!s_vblank_running.load(std::memory_order_relaxed)) break;
+
             // Adapter handle may be invalid after monitor switch.
             // Re-acquire from current game window's monitor.
             hwnd = SwapMgr_GetHWND();
@@ -143,6 +180,11 @@ static void VBlankThreadImpl() {
             continue;
         }
 
+        if (backoff_ms != 0) {
+            backoff_ms = 0;
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+
         LARGE_INTEGER ts;
         QueryPerformanceCounter(&ts);
         OnVBlank(ts.QuadPart);
@@ -170,6 +212,11 @@ void StartVBlankThread() {
         CloseHandle(s_vblank_thread);
         s_vblank_thread = nullptr;
     }
+    if (!s_stop_event) {
+        s_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(s_stop_event);
+    }
     bool expected = false;
     if (!s_vblank_running.compare_exchange_strong(
             expected, true, std::memory_order_acq_rel)) return;
@@ -182,6 +229,7 @@ void StartVBlankThread() {
 bool StopVBlankThread() {
     VBlankLifecycleLock lifecycle_lock;
     s_vblank_running.store(false, std::memory_order_release);
+    if (s_stop_event) SetEvent(s_stop_event);
     if (s_vblank_thread) {
         if (WaitForSingleObject(s_vblank_thread, 2500) != WAIT_OBJECT_0) {
             OutputDebugStringA(
@@ -190,6 +238,10 @@ bool StopVBlankThread() {
         }
         CloseHandle(s_vblank_thread);
         s_vblank_thread = nullptr;
+    }
+    if (s_stop_event) {
+        CloseHandle(s_stop_event);
+        s_stop_event = nullptr;
     }
     s_last_vblank_qpc = 0;
     s_latest_vblank_qpc.store(0, std::memory_order_release);

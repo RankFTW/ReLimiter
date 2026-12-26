@@ -28,8 +28,7 @@ std::atomic<PacingMode> g_pacing_mode{PacingMode::VRR};
 // ── NvAPI function pointer types (resolved via QueryInterface) ──
 // Only IDs needed for VRR queries.
 // Display enumeration IDs (ResolveDisplayId) moved to Display_Resolver.
-constexpr NvU32 NVAPI_ID_Disp_GetVRRInfo             = 0xDF8FDA57;
-constexpr NvU32 NVAPI_ID_Disp_GetMonitorCapabilities = 0x3B05C7E1;
+constexpr NvU32 NVAPI_ID_Disp_GetVRRInfo = 0xDF8FDA57;
 
 // NvAPI QueryInterface resolver
 static void* (*s_NvAPI_QueryInterface)(NvU32) = nullptr;
@@ -69,43 +68,13 @@ struct NV_VRR_INFO {
 };
 #define NV_VRR_INFO_VER (sizeof(NV_VRR_INFO) | (1 << 16))
 
-// ── NvAPI Monitor Capabilities ──
-struct NV_MONITOR_VSYNC_DATA {
-    NvU32 minRefreshRate;
-    NvU32 maxRefreshRate;
-};
-
-struct NV_MONITOR_CAPS_DATA {
-    NV_MONITOR_VSYNC_DATA vsyncData;
-};
-
-struct NV_MONITOR_CAPABILITIES {
-    NvU32 version;
-    NvU32 type;
-    NvU32 connectorType;
-    NvU32 bIsValidInfo;
-    NV_MONITOR_CAPS_DATA data;
-    NvU32 reserved[16];
-};
-#define NV_MONITOR_CAPABILITIES_VER (sizeof(NV_MONITOR_CAPABILITIES) | (1 << 16))
-
 // ── Typed NvAPI function pointers (VRR only) ──
-using PFN_GetVRRInfo             = NvAPI_Status(__cdecl*)(NvU32, NV_VRR_INFO*);
-using PFN_GetMonitorCapabilities = NvAPI_Status(__cdecl*)(NvU32, NV_MONITOR_CAPABILITIES*);
+using PFN_GetVRRInfo = NvAPI_Status(__cdecl*)(NvU32, NV_VRR_INFO*);
 
-static PFN_GetVRRInfo             s_GetVRRInfo             = nullptr;
-static PFN_GetMonitorCapabilities s_GetMonitorCapabilities = nullptr;
+static PFN_GetVRRInfo s_GetVRRInfo = nullptr;
 
 static NvAPI_Status SafeGetVRRInfo(NvU32 display_id, NV_VRR_INFO* info) noexcept {
     __try { return s_GetVRRInfo(display_id, info); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
-}
-
-static NvAPI_Status SafeGetMonitorCapabilities(
-    NvU32 display_id,
-    NV_MONITOR_CAPABILITIES* capabilities) noexcept
-{
-    __try { return s_GetMonitorCapabilities(display_id, capabilities); }
     __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
 
@@ -115,8 +84,6 @@ static void ResolveFunctions() {
 
     s_GetVRRInfo = reinterpret_cast<PFN_GetVRRInfo>(
         SafeNvAPIQueryInterface(NVAPI_ID_Disp_GetVRRInfo));
-    s_GetMonitorCapabilities = reinterpret_cast<PFN_GetMonitorCapabilities>(
-        SafeNvAPIQueryInterface(NVAPI_ID_Disp_GetMonitorCapabilities));
 }
 
 // ── Public API ──
@@ -187,29 +154,9 @@ void QueryVRRCeiling() {
 }
 
 void QueryVRRFloor() {
-    NvU32 display_id = DispRes_GetDisplayID();
-
-    if (!s_GetMonitorCapabilities || display_id == 0) {
-        // fallback: 30Hz (exact, so a cap at 30 FPS is not below the floor)
-        g_floor_hz.store(30.0, std::memory_order_relaxed);
-        g_floor_interval_us.store(1000000.0 / 30.0, std::memory_order_relaxed);
-        return;
-    }
-
-    NV_MONITOR_CAPABILITIES caps = {};
-    caps.version = NV_MONITOR_CAPABILITIES_VER;
-
-    if (SafeGetMonitorCapabilities(display_id, &caps) == NVAPI_OK) {
-        NvU32 minHz = caps.data.vsyncData.minRefreshRate;
-        if (minHz > 0) {
-            g_floor_hz.store(static_cast<double>(minHz), std::memory_order_relaxed);
-            g_floor_interval_us.store(1000000.0 / static_cast<double>(minHz),
-                                      std::memory_order_relaxed);
-            return;
-        }
-    }
-
-    // fallback: 30Hz (conservative; exact, as above)
+    // Upstream NV_MONITOR_CAPABILITIES_V1 (68 bytes, 0x00010044) exposes HDMI VSDB/VCDB/generic
+    // capability flags only and has no minRefreshRate field. Keep the conservative 30 Hz fallback
+    // instead of passing an incompatible struct layout to NvAPI_DISP_GetMonitorCapabilities.
     g_floor_hz.store(30.0, std::memory_order_relaxed);
     g_floor_interval_us.store(1000000.0 / 30.0, std::memory_order_relaxed);
 }

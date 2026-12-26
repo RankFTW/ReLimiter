@@ -1,25 +1,77 @@
 #include "tsc_cal.h"
 #include <Windows.h>
+#include <cmath>
 #include <intrin.h>
 
 TSCCal g_tsc_cal;
 
-void TSCCal::Calibrate() {
-    struct S { uint64_t t; int64_t q; } s[32];
-    for (int i = 0; i < 32; i++) {
-        _mm_lfence();
-        s[i].t = __rdtsc();
-        LARGE_INTEGER li;
-        QueryPerformanceCounter(&li);
-        s[i].q = li.QuadPart;
-        _mm_lfence();
+namespace {
+class ScopedCalCpuPin {
+    GROUP_AFFINITY previous_{};
+    bool pinned_ = false;
+public:
+    ScopedCalCpuPin() noexcept {
+        PROCESSOR_NUMBER proc{};
+        GetCurrentProcessorNumberEx(&proc);
+        if (proc.Number < sizeof(KAFFINITY) * 8) {
+            GROUP_AFFINITY next{};
+            next.Group = proc.Group;
+            next.Mask = static_cast<KAFFINITY>(1) << proc.Number;
+            pinned_ = SetThreadGroupAffinity(GetCurrentThread(), &next, &previous_) != FALSE;
+        }
     }
-    tsc_per_qpc = static_cast<double>(s[31].t - s[0].t) /
-                  static_cast<double>(s[31].q - s[0].q);
-    tsc0 = s[0].t;
-    qpc0 = s[0].q;
+    ~ScopedCalCpuPin() noexcept {
+        if (pinned_) SetThreadGroupAffinity(GetCurrentThread(), &previous_, nullptr);
+    }
+    ScopedCalCpuPin(const ScopedCalCpuPin&) = delete;
+    ScopedCalCpuPin& operator=(const ScopedCalCpuPin&) = delete;
+};
+} // namespace
+
+void TSCCal::Calibrate() {
+    ScopedCalCpuPin pin;
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const int64_t min_qpc_span = freq.QuadPart > 0 ? (freq.QuadPart / 2000) : 0; // ~0.5 ms
+
+    struct Sample { uint64_t t; int64_t q; };
+    auto sample = []() noexcept -> Sample {
+        _mm_lfence();
+        const uint64_t t = __rdtsc();
+        LARGE_INTEGER li{};
+        QueryPerformanceCounter(&li);
+        _mm_lfence();
+        return Sample{t, li.QuadPart};
+    };
+    const auto first = sample();
+    auto last = first;
+    for (int i = 1; i < 4096; ++i) {
+        last = sample();
+        if (i >= 31 && min_qpc_span > 0 && last.q - first.q >= min_qpc_span)
+            break;
+    }
+
+    const int64_t qpc_delta = last.q - first.q;
+    const uint64_t tsc_delta = last.t - first.t;
+    if (qpc_delta > 0 && last.t > first.t) {
+        const double ratio = static_cast<double>(tsc_delta) / static_cast<double>(qpc_delta);
+        if (std::isfinite(ratio) && ratio > 0.0) {
+            tsc_per_qpc = ratio;
+            tsc0 = first.t;
+            qpc0 = first.q;
+            return;
+        }
+    }
+    tsc_per_qpc = 0.0;
+    tsc0 = first.t;
+    qpc0 = first.q;
 }
 
 uint64_t TSCCal::QPCToTSC(int64_t qpc) const {
-    return tsc0 + static_cast<uint64_t>((qpc - qpc0) * tsc_per_qpc);
+    if (!std::isfinite(tsc_per_qpc) || tsc_per_qpc <= 0.0 || qpc <= qpc0)
+        return tsc0;
+    const double delta = static_cast<double>(qpc - qpc0) * tsc_per_qpc;
+    if (!std::isfinite(delta) || delta < 0.0 || delta >= 18446744073709551616.0)
+        return tsc0;
+    return tsc0 + static_cast<uint64_t>(delta);
 }

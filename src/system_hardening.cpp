@@ -232,30 +232,36 @@ static std::atomic<bool> s_mmcss_registered{false};
 static constexpr int AVRT_PRIORITY_HIGH_VAL = 2;
 
 static void RegisterPresentThreadMMCSS() {
-    if (s_mmcss_registered.load(std::memory_order_relaxed)) return;
+    if (s_mmcss_registered.exchange(true, std::memory_order_acq_rel)) return;
 
     HMODULE avrt = GetModuleHandleA("avrt.dll");
     if (!avrt) avrt = LoadLibraryA("avrt.dll");
-    if (!avrt) return;
+    if (!avrt) {
+        s_mmcss_registered.store(false, std::memory_order_release);
+        return;
+    }
 
     auto fnSet = reinterpret_cast<AvSetMmMaxThreadCharacteristicsA_fn>(
         GetProcAddress(avrt, "AvSetMmMaxThreadCharacteristicsA"));
     auto fnPri = reinterpret_cast<AvSetMmThreadPriority_fn>(
         GetProcAddress(avrt, "AvSetMmThreadPriority"));
-    if (!fnSet || !fnPri) return;
+    if (!fnSet || !fnPri) {
+        s_mmcss_registered.store(false, std::memory_order_release);
+        return;
+    }
 
     DWORD task_index = 0;
     HANDLE h = fnSet("Games", "Window Manager", &task_index);
     if (!h) {
         LOG_WARN("Hardening: AvSetMmMaxThreadCharacteristicsA failed err=%lu",
                  GetLastError());
+        s_mmcss_registered.store(false, std::memory_order_release);
         return;
     }
 
     fnPri(h, AVRT_PRIORITY_HIGH_VAL);
     s_mmcss_handle = h;
     s_mmcss_thread_id = GetCurrentThreadId();
-    s_mmcss_registered.store(true, std::memory_order_relaxed);
     LOG_INFO("Hardening: Present thread %lu registered as MMCSS 'Games' (HIGH)",
              s_mmcss_thread_id);
 }
@@ -263,16 +269,27 @@ static void RegisterPresentThreadMMCSS() {
 static void UnregisterPresentThreadMMCSS() {
     if (!s_mmcss_handle) return;
 
+    const DWORD current_tid = GetCurrentThreadId();
+    if (current_tid != s_mmcss_thread_id) {
+        // Microsoft Learn requires AvRevertMmThreadCharacteristics on the registering thread.
+        LOG_WARN("Hardening: skipping cross-thread MMCSS revert (owner=%lu, current=%lu)",
+                 s_mmcss_thread_id, current_tid);
+        return;
+    }
+
     HMODULE avrt = GetModuleHandleA("avrt.dll");
     if (!avrt) return;
 
     auto fnRevert = reinterpret_cast<AvRevertMmThreadCharacteristics_fn>(
         GetProcAddress(avrt, "AvRevertMmThreadCharacteristics"));
-    if (fnRevert)
-        fnRevert(s_mmcss_handle);
+    if (fnRevert && !fnRevert(s_mmcss_handle)) {
+        LOG_WARN("Hardening: AvRevertMmThreadCharacteristics failed err=%lu",
+                 GetLastError());
+    }
 
     s_mmcss_handle = nullptr;
-    s_mmcss_registered.store(false, std::memory_order_relaxed);
+    s_mmcss_thread_id = 0;
+    s_mmcss_registered.store(false, std::memory_order_release);
 }
 
 // ══════════════════════════════════════════════════════════════
