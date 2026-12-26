@@ -638,7 +638,7 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         if (hwnd && hwnd != s_focus_lock_hwnd) {
             if (FocusLock_IsActive()) FocusLock_Remove();
             FocusLock_Install(hwnd);
-            s_focus_lock_hwnd = hwnd;
+            s_focus_lock_hwnd = FocusLock_IsActive() ? hwnd : nullptr;
         }
     }
 
