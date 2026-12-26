@@ -2,12 +2,21 @@
 // using real Win32 windows and stubbed MinHook / lifecycle boundaries.
 #include <Windows.h>
 #include <atomic>
+#include <chrono>
+static std::atomic<bool> s_stopping{false};
+static std::atomic<int> s_mutations{0};
+static HANDLE s_inside_exchange, s_release_exchange;
 static std::atomic<bool> s_interpose_install{false};
 static LONG_PTR InstallOverRetiredOverlay(HWND hwnd, int index, LONG_PTR value);
 static bool s_interpose_remove = false;
 static WNDPROC s_outer_prev = nullptr;
 static LRESULT CALLBACK OuterSubclass(HWND, UINT, WPARAM, LPARAM);
 static LONG_PTR TestSetWindowLongPtr(HWND hwnd, int index, LONG_PTR value) {
+    ++s_mutations;
+    if (s_inside_exchange) {
+        SetEvent(s_inside_exchange);
+        if (WaitForSingleObject(s_release_exchange, 2000) != WAIT_OBJECT_0) return 0;
+    }
     if (s_interpose_install.exchange(false)) return InstallOverRetiredOverlay(hwnd, index, value);
     if (s_interpose_remove) {
         s_interpose_remove = false;
@@ -90,7 +99,7 @@ RuntimeCallbackGuard::RuntimeCallbackGuard() noexcept {
     }
 }
 RuntimeCallbackGuard::~RuntimeCallbackGuard() {}
-bool RuntimeLifecycle_IsStopping() noexcept { return false; }
+bool RuntimeLifecycle_IsStopping() noexcept { return s_stopping.load(); }
 HookInstallGuard::HookInstallGuard() noexcept { admitted_ = s_allow_install; }
 HookInstallGuard::~HookInstallGuard() {}
 HookBatch::HookBatch(HookBatchSite site) noexcept : site_(site), admitted_(s_allow_batch), owner_(true), applied_(false) {}
@@ -363,6 +372,93 @@ static LONG_PTR InstallOverRetiredOverlay(HWND hwnd, int index, LONG_PTR value) 
     return prev;
 }
 
+static void WaitForOwnerIdle() {
+    const auto deadline = GetTickCount64() + 2000;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
+            if (!s_op.token && !s_executing) return;
+        }
+        CHECK(GetTickCount64() < deadline);
+        std::this_thread::yield();
+    }
+}
+
+enum class CancelAt { Never, BeforePump, DuringExchange };
+
+static void TestDeferredOwner(CancelAt cancel) {
+    ResetSlotsForTest();
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE allow_pump = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE pumped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(ready && allow_pump && pumped);
+    if (cancel == CancelAt::DuringExchange) {
+        s_inside_exchange = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        s_release_exchange = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(s_inside_exchange && s_release_exchange);
+    }
+    std::thread owner([=] {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = WndProcA;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"ReLimiterFocusLockDeferred";
+        CHECK(RegisterClassW(&wc));
+        s_hwnd_a = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        CHECK(s_hwnd_a && SetEvent(ready));
+        CHECK(WaitForSingleObject(allow_pump, 2000) == WAIT_OBJECT_0);
+        MSG msg{};
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+        CHECK(SetEvent(pumped));
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        CHECK(DestroyWindow(s_hwnd_a));
+        CHECK(UnregisterClassW(wc.lpszClassName, wc.hInstance));
+    });
+    CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+    const DWORD tid = GetWindowThreadProcessId(s_hwnd_a, nullptr);
+    s_mutations.store(0);
+    const auto start = std::chrono::steady_clock::now();
+    FocusLock_Install(s_hwnd_a);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(20));
+    CHECK(FocusLock_IsPending() && !FocusLock_IsActive() && !s_mutations.load());
+    if (cancel == CancelAt::BeforePump) {
+        FocusLock_Remove();
+        CHECK(!FocusLock_IsPending() && !FocusLock_IsActive() && !s_op.hook);
+    }
+    CHECK(SetEvent(allow_pump));
+    if (cancel == CancelAt::DuringExchange) {
+        CHECK(WaitForSingleObject(s_inside_exchange, 2000) == WAIT_OBJECT_0);
+        CHECK(FocusLock_IsPending() && !FocusLock_IsActive());
+        FocusLock_Remove();
+        CHECK(!FocusLock_IsPending() && !FocusLock_IsActive());
+        CHECK(SetEvent(s_release_exchange));
+    }
+    CHECK(WaitForSingleObject(pumped, 2000) == WAIT_OBJECT_0);
+    WaitForOwnerIdle();
+    CHECK(!FocusLock_IsPending() && FocusLock_IsActive() == (cancel == CancelAt::Never));
+    CHECK(SendMessageW(s_hwnd_a, WM_KILLFOCUS, 0, 0) == (cancel == CancelAt::Never ? 0 : 17));
+    CHECK(SendMessageW(s_hwnd_a, kTestMsg, 0, 0) == 0xA11 && s_win_a_calls == 1);
+    if (cancel == CancelAt::BeforePump) {
+        CHECK(!s_mutations.load());
+        CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(WndProcA));
+    } else {
+        if (cancel == CancelAt::DuringExchange) {
+            CHECK(s_mutations == 1);
+            FocusLock_Install(s_hwnd_a);
+            WaitForOwnerIdle();
+            CHECK(FocusLock_IsActive() && s_mutations == 1);
+        }
+        CHECK(s_wndproc_slots[s_active_slot.load()].orig.load() == WndProcA);
+        FocusLock_Remove();
+        WaitForOwnerIdle();
+        CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(WndProcA));
+    }
+    CHECK(PostThreadMessageW(tid, WM_QUIT, 0, 0));
+    owner.join();
+    for (HANDLE event : {ready, allow_pump, pumped, s_inside_exchange, s_release_exchange})
+        if (event) CloseHandle(event);
+    s_inside_exchange = s_release_exchange = nullptr;
+}
+
 static void TestRetiredOverlayDuringInstall() {
     ResetSlotsForTest();
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -406,6 +502,7 @@ static void TestRetiredOverlayDuringInstall() {
     CHECK(s_exchange_tid == tid && FocusLock_IsActive());
     CHECK(s_wndproc_slots[s_active_slot.load()].orig.load() == WndProcA);
     FocusLock_Remove();
+    WaitForOwnerIdle();
     CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(WndProcA));
     CHECK(PostThreadMessageW(tid, WM_QUIT, 0, 0));
     owner.join();
@@ -431,31 +528,78 @@ static void TestCrossThreadRetargetRace() {
     s_hwnd_b = CreateWindowExW(0, wcB.lpszClassName, L"B", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, inst, nullptr);
     CHECK(s_hwnd_a && s_hwnd_b);
 
-    // Deliberately withhold the pump for two operations. A late install must
-    // not activate, and a timed-out removal must leave an inert predecessor.
+    // Shutdown must cancel an undelivered install, then bound any attempt to
+    // restore an active subclass on an owner that is no longer pumping.
     std::thread blocked_install([] { FocusLock_Install(s_hwnd_a); });
     blocked_install.join();
+    CHECK(FocusLock_IsPending() && !FocusLock_IsActive());
+    s_stopping.store(true);
+    FocusLock_Remove();
+    CHECK(!FocusLock_IsPending() && !s_op.hook);
     MSG pending{};
     PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
     CHECK(!FocusLock_IsActive() && Hook_GetForegroundWindow() == s_hwnd_b);
     CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(WndProcA));
-    FocusLock_Install(s_hwnd_a);
+    s_stopping.store(false);
+
+    // The dispatch hook can disappear if its sender exits before the pump.
+    std::thread transient_sender([] { FocusLock_Install(s_hwnd_a); });
+    transient_sender.join();
+    CHECK(FocusLock_IsPending());
+    const int creates = s_hook_creates.load();
+    FocusLock_RefreshPending();
+    CHECK(!FocusLock_IsPending() && s_hook_creates.load() == creates);
     CHECK(FocusLock_IsActive());
     const auto thunk = GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC);
+    s_stopping.store(true);
     std::thread blocked_remove([] { FocusLock_Remove(); });
     blocked_remove.join();
+    CHECK(!s_op.token && !s_op.hook);
+    s_stopping.store(false);
     PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
     CHECK(!FocusLock_IsActive() && Hook_GetForegroundWindow() == s_hwnd_b);
     CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == thunk);
     CHECK(SendMessageW(s_hwnd_a, WM_KILLFOCUS, 0, 0) == 17);
+
+    // Retarget immediately without pumping the old window's restore. Keep
+    // the presenting thread alive while its thread-scoped hook is queued.
+    FocusLock_Install(s_hwnd_a);
+    HANDLE queued = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(queued);
+    std::thread retarget([queued] {
+        const auto start = std::chrono::steady_clock::now();
+        FocusLock_Remove();
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(20));
+        CHECK(!FocusLock_IsActive() && !FocusLock_IsPending());
+        FocusLock_Install(s_hwnd_b);
+        CHECK(FocusLock_IsPending());
+        CHECK(SetEvent(queued));
+        WaitForOwnerIdle();
+    });
+    CHECK(WaitForSingleObject(queued, 2000) == WAIT_OBJECT_0);
+    FocusLock_RefreshPending();
+    CHECK(FocusLock_IsPending() && !FocusLock_IsActive());
+    const auto deadline = GetTickCount64() + 2000;
+    while (FocusLock_IsPending()) {
+        CHECK(GetTickCount64() < deadline);
+        PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
+    }
+    retarget.join();
+    CloseHandle(queued);
+    CHECK(FocusLock_IsActive() && s_hwnd.load() == s_hwnd_b);
+    CHECK(GetWindowLongPtrW(s_hwnd_a, GWLP_WNDPROC) == thunk);
+    CHECK(SendMessageW(s_hwnd_a, WM_KILLFOCUS, 0, 0) == 17);
+    FocusLock_Remove();
 
     std::atomic<bool> done{false};
     std::thread installer([&] {
         for (int i = 0; i < 2000; ++i) {
             const HWND hwnd = i % 2 == 0 ? s_hwnd_a : s_hwnd_b;
             FocusLock_Install(hwnd);
+            WaitForOwnerIdle();
             CHECK(FocusLock_IsActive());
             FocusLock_Remove();
+            WaitForOwnerIdle();
             CHECK(GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
                   reinterpret_cast<LONG_PTR>(hwnd == s_hwnd_a ? WndProcA : WndProcB));
         }
@@ -483,6 +627,9 @@ int main() {
     TestOverlayProbe(ProbeBehavior::Swallow);
     TestOverlayProbe(ProbeBehavior::DiscardResult);
     TestRetargetAndOuterSubclassPreservation();
+    TestDeferredOwner(CancelAt::Never);
+    TestDeferredOwner(CancelAt::BeforePump);
+    TestDeferredOwner(CancelAt::DuringExchange);
     TestRetiredOverlayDuringInstall();
     TestCrossThreadRetargetRace();
     std::puts("focus_lock: all tests passed");

@@ -254,18 +254,27 @@ static size_t InstallOnOwner(HWND hwnd) {
     return index;
 }
 
-// A timed-out sender can return while the hook is running. Keep the request
-// in module storage and reserve it until the owner finishes or admission fails.
-// The mutex protects only this record and activation, never a Win32 dispatch.
+// One owner may mutate the slot table at a time. Keep the latest request
+// separate so a retarget can supersede even a restore already in progress.
+// The mutex protects handoff and activation, never message dispatch.
 struct OwnerOp {
     HWND hwnd = nullptr;
     WPARAM token = 0;
     size_t remove_slot = kNoSlot;
-    bool executing = false;
-    bool cancelled = false;
+    HHOOK hook = nullptr;
+    HANDLE sender = nullptr;
+    bool deferred = false;
 };
 static OwnerOp s_op;
 static WPARAM s_next_op = 0;
+static bool s_executing = false;
+static bool s_activate_on_completion = false;
+
+static OwnerOp ReserveLocked(HWND hwnd, size_t remove_slot = kNoSlot) {
+    if (!++s_next_op) ++s_next_op;
+    s_op = {hwnd, s_next_op, remove_slot};
+    return s_op;
+}
 
 static DWORD WindowOwner(HWND hwnd) {
     DWORD pid = 0;
@@ -273,29 +282,56 @@ static DWORD WindowOwner(HWND hwnd) {
     return pid == GetCurrentProcessId() ? tid : 0;
 }
 
+// Called with s_focus_lock_mutex held. A zero token means no pending work.
+static HHOOK CancelPendingLocked() {
+    s_activate_on_completion = false;
+    const HHOOK hook = s_op.hook;
+    if (s_op.sender) CloseHandle(s_op.sender);
+    s_op = {};
+    return hook;
+}
+
+static void RunOnWindowOwnerThread(const OwnerOp& request);
+
 static void ExecuteOnOwner(HWND hwnd, WPARAM token) {
     if (WindowOwner(hwnd) != GetCurrentThreadId()) return;
-    size_t remove_slot;
+    OwnerOp request;
     {
         std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
-        if (!token || s_op.token != token || s_op.hwnd != hwnd || s_op.executing || s_op.cancelled) return;
-        s_op.executing = true;
-        remove_slot = s_op.remove_slot;
+        if (!token || s_op.token != token || s_op.hwnd != hwnd || s_executing) return;
+        request = s_op;
+        s_op = {};
+        s_executing = true;
+        s_activate_on_completion = request.remove_slot == kNoSlot;
     }
+    if (request.hook) UnhookWindowsHookEx(request.hook);
+    if (request.sender) CloseHandle(request.sender);
 
     size_t installed = kNoSlot;
-    if (remove_slot != kNoSlot)
-        RestoreOnOwner(hwnd, remove_slot);
+    if (request.remove_slot != kNoSlot)
+        RestoreOnOwner(hwnd, request.remove_slot);
     else if (!RuntimeLifecycle_IsStopping())
         installed = InstallOnOwner(hwnd);
 
-    std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
-    if (installed != kNoSlot && !s_op.cancelled && !RuntimeLifecycle_IsStopping()) {
-        s_hwnd.store(hwnd);
-        s_active_slot.store(installed);
-        s_installed.store(true);
+    OwnerOp next;
+    bool refused = false;
+    {
+        std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
+        if (s_activate_on_completion && !RuntimeLifecycle_IsStopping()) {
+            if (installed != kNoSlot) {
+                s_hwnd.store(hwnd);
+                s_active_slot.store(installed);
+                s_installed.store(true);
+            } else {
+                refused = true;
+            }
+        }
+        s_activate_on_completion = false;
+        s_executing = false;
+        if (s_op.deferred) next = s_op;
     }
-    s_op = {};
+    if (refused) LOG_WARN("FocusLock: owner declined subclass for HWND %p", hwnd);
+    if (next.token) RunOnWindowOwnerThread(next);
 }
 
 static LRESULT CALLBACK OwnerDispatchHook(int code, WPARAM wp, LPARAM lp) {
@@ -311,62 +347,110 @@ static LRESULT CALLBACK OwnerDispatchHook(int code, WPARAM wp, LPARAM lp) {
 
 static void RunOnWindowOwnerThread(const OwnerOp& request) {
     const DWORD owner = WindowOwner(request.hwnd);
-    if (owner == GetCurrentThreadId()) {
-        ExecuteOnOwner(request.hwnd, request.token);
-    } else if (owner && OwnerOpMessage()) {
-        if (HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, OwnerDispatchHook, nullptr, owner)) {
-            DWORD_PTR result = 0;
-            SendMessageTimeoutW(request.hwnd, OwnerOpMessage(), request.token, 0,
-                                SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &result);
-            UnhookWindowsHookEx(hook);
-        }
-    }
+    const bool local = owner == GetCurrentThreadId();
+    const UINT message = local ? 0 : OwnerOpMessage();
+    bool hooked = false;
     {
         std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
-        if (s_op.token != request.token) return; // completed
-        if (s_op.executing) s_op.cancelled = true;
-        else s_op = {};
+        if (s_op.token != request.token) return;
+        if (request.remove_slot == kNoSlot && RuntimeLifecycle_IsStopping()) {
+            s_op = {};
+            return;
+        }
+        if (s_executing) {
+            s_op.deferred = true;
+            return;
+        }
+        if (owner && message)
+            s_op.hook = SetWindowsHookExW(WH_CALLWNDPROC, OwnerDispatchHook, nullptr, owner);
+        hooked = s_op.hook != nullptr;
+        if (hooked && request.remove_slot == kNoSlot)
+            s_op.sender = OpenThread(SYNCHRONIZE, FALSE, GetCurrentThreadId());
+        if (!local && !hooked) s_op = {};
     }
-    LOG_WARN("FocusLock: owner dispatch failed or timed out for HWND %p", request.hwnd);
+    if (local) {
+        ExecuteOnOwner(request.hwnd, request.token);
+        return;
+    }
+    if (!hooked) {
+        LOG_WARN("FocusLock: owner hook unavailable for HWND %p", request.hwnd);
+        return;
+    }
+    // A window thread may be waiting for this very Present to return.
+    if (request.remove_slot != kNoSlot && RuntimeLifecycle_IsStopping()) {
+        DWORD_PTR result = 0;
+        SendMessageTimeoutW(request.hwnd, message, request.token, 0,
+                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &result);
+    } else if (SendNotifyMessageW(request.hwnd, message, request.token, 0)) {
+        return; // The owner takes and unhooks the request upon delivery.
+    }
+    HHOOK hook;
+    {
+        std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
+        if (s_op.token != request.token) return;
+        hook = CancelPendingLocked();
+    }
+    if (hook) UnhookWindowsHookEx(hook);
+    LOG_WARN("FocusLock: owner notification failed for HWND %p", request.hwnd);
+}
+
+void FocusLock_RefreshPending() {
+    // Windows drops a thread hook when its installer exits. A replacement
+    // render thread can resume the same request without enabling hooks again.
+    OwnerOp request;
+    HHOOK old_hook;
+    {
+        std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
+        if (!s_op.sender || WaitForSingleObject(s_op.sender, 0) != WAIT_OBJECT_0) return;
+        const HWND hwnd = s_op.hwnd;
+        old_hook = CancelPendingLocked();
+        request = ReserveLocked(hwnd);
+    }
+    if (old_hook) UnhookWindowsHookEx(old_hook);
+    RunOnWindowOwnerThread(request);
 }
 
 void FocusLock_Install(HWND hwnd) {
     if (RuntimeLifecycle_IsStopping() || !hwnd || !IsWindow(hwnd) || !WindowOwner(hwnd)) return;
     OwnerOp request;
+    HHOOK old_hook;
     {
         std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
-        if (s_installed.load() || s_op.token) return;
-        if (!++s_next_op) ++s_next_op;
-        request = s_op = {hwnd, s_next_op};
+        if (s_installed.load()) return;
+        old_hook = CancelPendingLocked();
+        request = ReserveLocked(hwnd);
     }
-    const bool ready = PrepareUserHooks();
-    {
+    if (old_hook) UnhookWindowsHookEx(old_hook);
+    if (!PrepareUserHooks()) {
         std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
-        if (!ready || s_op.cancelled || RuntimeLifecycle_IsStopping()) {
-            s_op = {};
-            return;
-        }
+        if (s_op.token == request.token) s_op = {};
+        return;
     }
     RunOnWindowOwnerThread(request);
 }
 
 void FocusLock_Remove() {
     OwnerOp request;
+    HHOOK old_hook;
     {
         std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
-        if (s_op.token && s_op.remove_slot == kNoSlot) s_op.cancelled = true;
-        s_installed.exchange(false);
+        old_hook = CancelPendingLocked();
+        s_installed.store(false);
         const size_t index = s_active_slot.exchange(kNoSlot);
         const HWND hwnd = s_hwnd.exchange(nullptr);
-        if (!hwnd || index == kNoSlot) return;
-        if (!++s_next_op) ++s_next_op;
-        request = s_op = {hwnd, s_next_op, index};
+        if (hwnd && index != kNoSlot) request = ReserveLocked(hwnd, index);
     }
-    RunOnWindowOwnerThread(request);
+    if (old_hook) UnhookWindowsHookEx(old_hook);
+    if (request.token) RunOnWindowOwnerThread(request);
 }
 
 bool FocusLock_IsActive() {
     return s_installed.load();
+}
+
+bool FocusLock_IsPending() {
+    std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
+    return s_activate_on_completion || (s_op.token && s_op.remove_slot == kNoSlot);
 }
 
 HWND FocusLock_RealGetForegroundWindow() {

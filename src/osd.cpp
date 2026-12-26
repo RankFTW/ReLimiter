@@ -637,11 +637,18 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
     static bool s_focus_lock_was_active = false;
     if (g_config.focus_lock) {
         HWND hwnd = SwapMgr_GetHWND();
-        if (hwnd != s_focus_lock_hwnd || (s_focus_lock_was_active && !FocusLock_IsActive())) {
-            if (FocusLock_IsActive()) FocusLock_Remove();
+        const bool active = FocusLock_IsActive();
+        const bool requested = active || FocusLock_IsPending();
+        if (hwnd != s_focus_lock_hwnd || (s_focus_lock_was_active && !requested)) {
+            // Activation can finish between the two status reads.
+            FocusLock_Remove();
             if (hwnd) FocusLock_Install(hwnd);
             s_focus_lock_hwnd = hwnd;
             s_focus_lock_was_active = FocusLock_IsActive();
+        } else if (active) {
+            s_focus_lock_was_active = true;
+        } else if (requested) {
+            FocusLock_RefreshPending();
         }
     }
 
@@ -1403,6 +1410,9 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
         if (FocusLock_IsActive()) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.2f, 0.9f, 0.2f, 1.0f), "(Active)");
+        } else if (FocusLock_IsPending()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(Pending)");
         }
         HelpTip("Prevent the game from detecting focus loss when you alt-tab. "
                 "Audio and game logic continue running in the background. "

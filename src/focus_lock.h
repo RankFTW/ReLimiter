@@ -9,6 +9,8 @@
 void FocusLock_Install(HWND hwnd);
 void FocusLock_Remove();
 bool FocusLock_IsActive();
+bool FocusLock_IsPending();
+void FocusLock_RefreshPending();
 
 // Returns the REAL foreground window (bypasses our hook).
 // Used by the scheduler for background FPS cap detection.
