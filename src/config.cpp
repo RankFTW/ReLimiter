@@ -398,18 +398,7 @@ static void DropRemovedPresetKeys(const char* local_path) {
 
 bool Config_IsFirstLaunch() { return s_first_launch; }
 
-void LoadConfig(HMODULE hModule) {
-    {
-        std::lock_guard<std::mutex> lock(s_save_mutex);
-        // A failed/unfinished shutdown owns these snapshots and may still log.
-        // Only a clean lifecycle may reopen synchronous initialization I/O.
-        if (s_config_writer || s_save_busy || !s_pending_save.Empty() ||
-            !s_failed_save.Empty()) {
-            LOG_ERROR("Config: initialization rejected while writer state is retained");
-            return;
-        }
-        s_save_stopping = false;
-    }
+static void ReadConfigFile(HMODULE hModule) {
     // Build INI path next to the DLL
     const DWORD module_len = GetModuleFileNameA(hModule, s_ini_path, MAX_PATH);
     if (module_len == 0 || module_len >= MAX_PATH) {
@@ -592,14 +581,37 @@ void LoadConfig(HMODULE hModule) {
     // DLSS Info Hooks
 #ifdef _WIN64
     g_config.dlss_info_hooks         = ReadINIBool(S, "dlss_info_hooks", true, P);
-#else
-    g_config.dlss_info_hooks         = false;  // NGX/DLSS doesn't exist on 32-bit
 #endif
     // The stall report (hang_report.h), off by default; read once at initialisation.
     g_config.hang_report             = ReadINIBool(S, "hang_report", false, P);
     g_config.hang_report_dump        = ReadINIBool(S, "hang_report_dump", true, P);
     g_config.hang_report_test_after_s = ReadINIInt(S, "hang_report_test_after_s", 0, P);
+}
 
+void LoadConfig(HMODULE hModule) {
+    {
+        std::lock_guard<std::mutex> lock(s_save_mutex);
+        // A failed/unfinished shutdown owns these snapshots and may still log.
+        // Only a clean lifecycle may reopen synchronous initialization I/O.
+        if (s_config_writer || s_save_busy || !s_pending_save.Empty() ||
+            !s_failed_save.Empty()) {
+            LOG_ERROR("Config: initialization rejected while writer state is retained");
+            return;
+        }
+        s_save_stopping = false;
+    }
+    ReadConfigFile(hModule);
+    const char* S = "FrameLimiter";
+    const char* P = s_ini_path;
+    if (!*P) {
+        // A retained module may still contain the previous launch's settings.
+        g_config = {};
+        s_shared_presets_path[0] = '\0';
+        s_first_launch = true;
+    }
+#ifndef _WIN64
+    g_config.dlss_info_hooks = false; // NGX/DLSS doesn't exist on 32-bit
+#endif
     LOG_INFO("Config: values read, calling ApplyConfig...");
     ValidateConfig();
 
@@ -610,14 +622,8 @@ void LoadConfig(HMODULE hModule) {
     // Force Streamline Compatibility on — proactive hooks break FG in multiple games.
     // Users who previously had this off will get it forced on automatically.
     // Power users can set streamline_compat = force_false in INI to override.
-    if (g_config.streamline_compat) {
-        // Already true (default or INI said true) — keep it
-    } else {
-        // INI said false — but we force true unless they explicitly said "force_false"
-        std::string raw = ReadINIString(S, "streamline_compat", "true", P);
-        if (raw != "force_false")
-            g_config.streamline_compat = true;
-    }
+    if (!g_config.streamline_compat)
+        g_config.streamline_compat = !*P || ReadINIString(S, "streamline_compat", "true", P) != "force_false";
 
     // Auto-enable Streamline Compatibility for known problematic games.
     // These games need proactive hooks (compat poll GetState fails with error 20).
@@ -639,6 +645,7 @@ void LoadConfig(HMODULE hModule) {
 
     ApplyConfig();
     LOG_INFO("Config: ApplyConfig done");
+    if (!*P) return;
 
     // Load user OSD presets
     OSDPreset_LoadAll();

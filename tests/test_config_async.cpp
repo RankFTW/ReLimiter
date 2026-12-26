@@ -74,7 +74,13 @@ std::vector<std::string> info_lines; // every Info line the production code logg
 constexpr const char* local_path = "C:\\config-test\\ReLimiter.ini";
 constexpr const char* shared_path = "C:\\config-test\\Local\\RHI\\ReLimiter_Presets\\presets.ini";
 
+DWORD module_length = MAXDWORD;
 DWORD WINAPI ModulePath(HMODULE, LPSTR out, DWORD size) {
+    if (module_length != MAXDWORD) {
+        memset(out, 'x', size);
+        if (module_length < size) out[module_length] = '\0';
+        return module_length;
+    }
     return static_cast<DWORD>(snprintf(out, size, "%s", "C:\\config-test\\ReLimiter.addon64"));
 }
 // The INI exists once a test put keys on the fake disk (first launch otherwise).
@@ -410,6 +416,32 @@ bool SameLoaded(const Loaded& a, const Loaded& b) {
         a.user_fg_off == b.user_fg_off && a.preference == b.preference && a.raw_mode == b.raw_mode &&
         a.mode == b.mode && a.unified == b.unified && a.sleep_bypass == b.sleep_bypass &&
         SamePipeline(a.pipeline, b.pipeline) && SameObserved(a.observed, b.observed);
+}
+
+void TestMissingConfigPath() {
+    Reset();
+    const auto defaults = Capture();
+    const bool dlss_hooks = g_config.dlss_info_hooks;
+    ReleaseStart();
+    CHECK(Config_Shutdown(5000));
+    const unsigned initial_reads = reads, initial_creates = creates;
+    writes.clear();
+    for (DWORD length : {0ul, static_cast<DWORD>(MAX_PATH), static_cast<DWORD>(MAX_PATH - 1)}) {
+        module_length = length;
+        g_config.target_fps = 75;
+        g_config.streamline_compat = false;
+        g_user_target_fps.store(75);
+        PacingPipelineConfig stale{};
+        stale.test_mode = PacingTestMode::ReflexOnly;
+        PacingPipeline_SetConfig(stale);
+        LoadConfig(nullptr);
+        CHECK(!*s_ini_path && !*s_shared_presets_path && !s_config_writer);
+        CHECK(g_config.streamline_compat && g_config.dlss_info_hooks == dlss_hooks && SameLoaded(defaults, Capture()));
+        RequestSaveConfig();
+        CHECK(Config_Shutdown(5000));
+        CHECK(reads == initial_reads && creates == initial_creates && writes.empty());
+    }
+    module_length = MAXDWORD;
 }
 
 // How many Warn lines of the last launch contain the text.
@@ -3228,6 +3260,7 @@ void TestNonFiniteValuesAndBomStrip() {
 int main() {
     using namespace config_test;
     caller_thread = GetCurrentThreadId();
+    TestMissingConfigPath();
     TestPacingPipelineDefaults();
     TestQueueDefaultsMigration();
     TestDeveloperSettingsReset();
