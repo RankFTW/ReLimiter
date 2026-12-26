@@ -7,6 +7,7 @@
 #include "feedback_device_identity.h"
 #include "swapchain_manager.h"
 #include "runtime_lifecycle.h"
+#include "loadlib_hooks.h"
 #include "gpu_queue_probe.h"
 #include "fg_present_order.h"
 #include "gpu_hold_order.h"
@@ -42,6 +43,8 @@ std::atomic<bool> awaiting_chain_proof{false};
 std::atomic<const char*> rejection{"none"};
 // The retained binding's epoch and DXGI interval (0..4), published together before tracking starts.
 std::atomic<uint64_t> source_key{0}, maintenance_deferrals{0}, callback_contentions{0};
+std::atomic<uint64_t> proxy_check_epoch{0}, proxy_device_checked_epoch{0};
+std::atomic<bool> proxy_device_valid{false};
 // The source owns one pinned cycle until its scope returns. Publish that exact
 // transaction, not a reusable done flag; only locked full-cycle validation may
 // consume it. Cleanup cannot clear/reuse the slot until the source drops its pin.
@@ -102,7 +105,9 @@ struct Route {
     bool draining = false;
     int multiplier = 0;
     UINT sync_interval = 0;
-    IDXGISwapChain* proxy = nullptr;
+    // Identity only. Retaining Streamline's outer proxy would keep ReShade's
+    // swapchain alive past teardown and delay DLSS-G cleanup until process exit.
+    uintptr_t proxy = 0;
     ID3D12CommandQueue* source = nullptr;
     ID3D12CommandQueue* worker = nullptr;
     ID3D12Fence* forward = nullptr;
@@ -738,7 +743,7 @@ const char* SourceSignalRejection(const StreamlineInputScope& scope, ID3D12Comma
         if (!route.cycle.outer_done) return "previous_cycle_incomplete";
         if (route.late_count == LateCycles) return "worker_cycles_behind";
     }
-    if (route.proxy != reinterpret_cast<IDXGISwapChain*>(scope.proxy)) return "proxy_changed";
+    if (route.proxy != scope.proxy) return "proxy_changed";
     if (route.source != queue) return "source_queue_changed";
     if (route.forward != fence) return "forward_fence_changed";
     if (scope.input.source <= route.previous_frame || scope.input.source <= route.cycle.input.source) return "source_frame_not_newer";
@@ -863,11 +868,14 @@ void CompleteCycles(const InputContext& context) noexcept {
     }
 }
 // `separate_route`: the worker does not present, so a compute queue is accepted for it.
-bool CheckDevices(bool separate_route) noexcept {
+// `proxy_valid`: result of VerifyProxyDevice captured synchronously on the presenting thread inside
+// ~StreamlineInputScope while the outer proxy swapchain was provably alive.
+bool CheckDevices(bool separate_route, bool proxy_valid) noexcept {
+    if (!proxy_valid) return false;
     auto* expected = SwapMgr_AcquirePresentingDevice();
     if (!expected) return false;
     bool valid = true;
-    IUnknown* devices[5]{};
+    IUnknown* devices[4]{};
     __try {
         const auto worker_type = route.worker->GetDesc().Type;
         valid = route.source->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -876,13 +884,27 @@ bool CheckDevices(bool separate_route) noexcept {
             SUCCEEDED(route.source->GetDevice(IID_PPV_ARGS(&devices[0]))) &&
             SUCCEEDED(route.worker->GetDevice(IID_PPV_ARGS(&devices[1]))) &&
             SUCCEEDED(route.forward->GetDevice(IID_PPV_ARGS(&devices[2]))) &&
-            SUCCEEDED(route.back->GetDevice(IID_PPV_ARGS(&devices[3]))) &&
-            SUCCEEDED(route.proxy->GetDevice(IID_PPV_ARGS(&devices[4])));
+            SUCCEEDED(route.back->GetDevice(IID_PPV_ARGS(&devices[3])));
     } __except (EXCEPTION_EXECUTE_HANDLER) { valid = false; }
     for (auto* device : devices) {
         valid = valid && device && FeedbackDeviceIdentity_IsSame(device, expected);
         if (!Release(device)) valid = false;
     }
+    if (!Release(expected)) valid = false;
+    return valid;
+}
+// Verifies the outer proxy swapchain belongs to the presenting device without retaining the proxy across frames.
+bool VerifyProxyDevice(uintptr_t proxy_addr) noexcept {
+    auto* expected = SwapMgr_AcquirePresentingDevice();
+    if (!expected) return false;
+    IUnknown* proxy_device = nullptr;
+    bool valid = false;
+    __try {
+        auto* sc = reinterpret_cast<IDXGISwapChain*>(proxy_addr);
+        valid = sc && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&proxy_device))) && proxy_device;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { valid = false; }
+    if (valid) valid = FeedbackDeviceIdentity_IsSame(proxy_device, expected);
+    if (!Release(proxy_device)) valid = false;
     if (!Release(expected)) valid = false;
     return valid;
 }
@@ -1134,6 +1156,13 @@ StreamlineInputScope::~StreamlineInputScope() {
         // worker edges remain independently required by CompleteCycles under mutex.
         if (!failure && successful_source_fences != 3) failure = "source_fences_incomplete";
         const bool valid = !failure;
+        if (valid && proxy && input.binding != 0 &&
+            proxy_check_epoch.load(std::memory_order_acquire) == input.binding &&
+            proxy_device_checked_epoch.load(std::memory_order_acquire) != input.binding) {
+            const bool proxy_ok = VerifyProxyDevice(proxy);
+            proxy_device_valid.store(proxy_ok, std::memory_order_relaxed);
+            proxy_device_checked_epoch.store(input.binding, std::memory_order_release);
+        }
         if (valid) completed_source_transaction.store(input.transaction, std::memory_order_release);
         else Reject(nullptr, failure);
         // Finish only our own successfully begun measurement. An exact-hash
@@ -1175,8 +1204,11 @@ StreamlineFenceCall StreamlineHandoff_BeforeFence(ID3D12CommandQueue* queue, ID3
                 route.cycle.input = scope->input;
                 route.first_forward = value; route.draining = true;
                 late_most.store(0, std::memory_order_relaxed);
-                if (!Retain(reinterpret_cast<IDXGISwapChain*>(scope->proxy), &route.proxy) ||
-                    !Retain(queue, &route.source) || !Retain(fence, &route.forward)) { Reject(scope, "source_retain_failed"); return {}; }
+                if (!Retain(queue, &route.source) || !Retain(fence, &route.forward)) { Reject(scope, "source_retain_failed"); return {}; }
+                route.proxy = scope->proxy;
+                proxy_device_checked_epoch.store(0, std::memory_order_release);
+                proxy_device_valid.store(false, std::memory_order_relaxed);
+                proxy_check_epoch.store(route.epoch, std::memory_order_release);
                 chain.source_queue.store(queue, std::memory_order_release);
                 chain.forward_fence.store(fence, std::memory_order_relaxed);
                 source_key.store((route.epoch << 3) | route.sync_interval, std::memory_order_release);
@@ -1257,7 +1289,7 @@ StreamlineFenceCall StreamlineHandoff_BeforeFence(ID3D12CommandQueue* queue, ID3
     const bool gate = role == 1 && StreamlineHandoff_IsCurrent(call.epoch);
     lock.Unlock();
     // The hook's recursion guard masks our timestamp/Wait/retirement submissions.
-    // Source/proxy/fences remain retained until this outer scope drops its pin.
+    // The pin keeps queues and fences alive. The caller owns the proxy during Present.
     if (gate) scope->handoff = GpuPresent_BeginFgInput(reinterpret_cast<uint64_t>(queue), scope->input);
     return call;
 }
@@ -1344,6 +1376,10 @@ void StreamlineHandoff_Boundary(const StreamlineBoundaryEvidence& evidence) noex
             evidence.stage == StreamlineBoundaryStage::CreateSwapchain ? "swapchain_created" :
             evidence.stage == StreamlineBoundaryStage::InitSwapchain ? "swapchain_initialized" : "swapchain_destroyed";
         StreamlineHandoff_Invalidate(reason, evidence.stage == StreamlineBoundaryStage::DestroyQueue ? evidence.queue : evidence.swapchain);
+        if (evidence.stage == StreamlineBoundaryStage::DestroySwapchain ||
+            evidence.stage == StreamlineBoundaryStage::DestroyQueue) {
+            LoadLibraryHooks_RequestInstall();
+        }
         return;
     }
     RecordSeparatePresent(evidence);
@@ -1421,6 +1457,9 @@ void StreamlineHandoff_Service(bool final) noexcept {
         const auto old = route;
         const auto* reason = rejection.load(std::memory_order_acquire);
         route = {}; source_key.store(0, std::memory_order_release); tracking.store(false, std::memory_order_release);
+        proxy_check_epoch.store(0, std::memory_order_release);
+        proxy_device_checked_epoch.store(0, std::memory_order_release);
+        proxy_device_valid.store(false, std::memory_order_relaxed);
         completed_source_transaction.store(0, std::memory_order_relaxed);
         forward_filter.store(nullptr, std::memory_order_release); back_filter.store(nullptr, std::memory_order_release);
         lock.Unlock();
@@ -1429,19 +1468,21 @@ void StreamlineHandoff_Service(bool final) noexcept {
         // queue is reported by ReShade (GpuPresent_OnQueueDestroy). No
         // plugin-owned fence is destroyed or signalled here.
         if (old.source) GpuPresent_OnFgBindingRetired(reinterpret_cast<uint64_t>(old.source));
-        const bool released = Release(old.proxy) & Release(old.source) & Release(old.worker) & Release(old.forward) & Release(old.back);
+        const bool released = Release(old.source) & Release(old.worker) & Release(old.forward) & Release(old.back);
         if (!separate.published)
             LOG_INFO("Streamline GPU: binding retired epoch=%llu last_reason=%s retained_refs_released=%d", old.epoch, reason, released);
         return;
     }
     // One completed cycle establishes all retained interfaces and the presenter kind for this binding;
     // a later cycle may already be in flight when the installer checks their devices.
-    if (route.successes && !route.device_checked) {
+    if (route.successes && !route.device_checked &&
+        proxy_device_checked_epoch.load(std::memory_order_acquire) == route.epoch) {
         const auto checked_epoch = route.epoch;
         const bool separate_route = route.separate;
+        const bool proxy_ok = proxy_device_valid.load(std::memory_order_relaxed);
         pins.fetch_add(1, std::memory_order_acq_rel);
         lock.Unlock();
-        const bool valid = CheckDevices(separate_route); // retained interfaces, installer worker only
+        const bool valid = CheckDevices(separate_route, proxy_ok); // retained interfaces, installer worker only
         Lock publish("device_publish", nullptr); // retained pins survive a deferred device-check publication
         if (publish.held && route.epoch == checked_epoch && checked_epoch == epoch.load(std::memory_order_acquire)) {
             if (!valid) Reject(nullptr, "device_validation_failed");
