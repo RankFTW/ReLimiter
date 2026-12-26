@@ -12,6 +12,8 @@ static DWORD WINAPI TestModuleName(HMODULE, LPWSTR, DWORD);
 #undef CaptureStackBackTrace
 #include "../src/streamline_proxy_probe.cpp"
 #include "../src/streamline_factory_probe.cpp"
+static unsigned install_requests = 0;
+void LoadLibraryHooks_RequestInstall() noexcept { ++install_requests; }
 void StreamlineBase_NoteProxyPresent(uint64_t) noexcept {} // streamline_base_present.cpp is not part of this test
 #include <cstdio>
 #include <cstdlib>
@@ -130,7 +132,7 @@ struct DescThunk {
 };
 IUnknown* SwapMgr_AcquirePresentingDevice() noexcept { AddRef(As<IUnknown>(&device)); return As<IUnknown>(&device); }
 bool FeedbackDeviceIdentity_IsSame(IUnknown* lhs, IUnknown* rhs) noexcept {
-    if (hold_device_publication) {
+    if (hold_device_publication && !StreamlineInputScope::Current()) {
         hold_device_publication = false;
         AcquireSRWLockExclusive(&h::mutex); // fixture forces maintenance publication to defer
     }
@@ -1123,7 +1125,21 @@ int main() {
     Warm(); CHECK(begins == 0); // four proven round trips + retained-device check
     order.clear(); Cycle(); CHECK(begins == 1 && finishes == 1 && invalid_finishes == 0);
     CHECK(order.size() >= 3 && order[0] == 'G' && order[1] == 'S' && order[2] == 'S'); // owned GPU work before host input Signal
-    CHECK(h::route.successes == 4 && a.refs == 2 && b.refs == 2 && forward_fence.refs == 2 && back_fence.refs == 2);
+    CHECK(h::route.successes == 4 && proxy.refs == 1 && a.refs == 2 && b.refs == 2 && forward_fence.refs == 2 && back_fence.refs == 2);
+    // DestroySwapchain must never see a retained outer proxy ref, and must wake the installer worker promptly.
+    {
+        const auto req_before = install_requests;
+        StreamlineHandoff_Boundary({StreamlineBoundaryStage::DestroySwapchain, reinterpret_cast<uint64_t>(&proxy), 0});
+        CHECK(proxy.refs == 1 && install_requests == req_before + 1);
+    }
+    Reset();
+    // DestroyQueue must also wake the installer worker promptly so retired queue/fence refs drain without a 250 ms wait.
+    Warm();
+    {
+        const auto req_before = install_requests;
+        StreamlineHandoff_Boundary({StreamlineBoundaryStage::DestroyQueue, 0, reinterpret_cast<uint64_t>(&a)});
+        CHECK(proxy.refs == 1 && install_requests == req_before + 1);
+    }
     Reset();
     TestDeviceCheckDuringNextCycle();
     TestWorkerEvidenceUnderContention();
