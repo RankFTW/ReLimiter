@@ -53,7 +53,12 @@ finally {
 
 if ([string]::IsNullOrWhiteSpace($TargetSid)) { $TargetSid = $currentSid }
 $accountSid = [Security.Principal.SecurityIdentifier]::new($TargetSid)
-$accountName = $accountSid.Translate([Security.Principal.NTAccount]).Value
+$accountName = try {
+    $accountSid.Translate([Security.Principal.NTAccount]).Value
+}
+catch [Security.Principal.IdentityNotMappedException] {
+    $accountSid.Value
+}
 $group = Get-LocalGroup -SID $groupSid
 
 function Test-DirectMembership {

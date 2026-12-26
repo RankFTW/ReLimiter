@@ -42,6 +42,7 @@ set(ADDON_SOURCES
     src/scheduler_cadence.h
     src/osd_cadence_policy.h
     src/oled_care_policy.h
+    src/blackout_focus_policy.h
     src/osd_position_policy.h
     src/capture_lifecycle.h
     src/shutdown_admission.h

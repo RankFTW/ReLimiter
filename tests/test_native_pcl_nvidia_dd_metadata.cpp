@@ -459,6 +459,116 @@ void TestPrepareAndOptionalSystemTdhParity()
         }
     }
 }
+
+struct SyntheticProp {
+    const wchar_t* name;
+    uint16_t in_type;
+    uint16_t length;
+    uint16_t count;
+    ULONG flags;
+};
+
+std::vector<uint8_t> BuildSyntheticTei(const std::vector<SyntheticProp>& props)
+{
+    const size_t array_offset = offsetof(TRACE_EVENT_INFO, EventPropertyInfoArray);
+    size_t size = array_offset + props.size() * sizeof(EVENT_PROPERTY_INFO);
+    std::vector<size_t> name_offsets(props.size(), 0);
+    for (size_t i = 0; i < props.size(); ++i) {
+        if (props[i].name != nullptr) {
+            name_offsets[i] = size;
+            size += (std::wcslen(props[i].name) + 1) * sizeof(wchar_t);
+        }
+    }
+    std::vector<uint8_t> buf(size, 0);
+    auto* tei = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
+    tei->TopLevelPropertyCount = static_cast<ULONG>(props.size());
+    tei->PropertyCount = static_cast<ULONG>(props.size());
+    for (size_t i = 0; i < props.size(); ++i) {
+        EVENT_PROPERTY_INFO& p = tei->EventPropertyInfoArray[i];
+        p.Flags = static_cast<PROPERTY_FLAGS>(props[i].flags);
+        p.NameOffset = static_cast<ULONG>(name_offsets[i]);
+        p.nonStructType.InType = props[i].in_type;
+        p.length = props[i].length;
+        p.count = props[i].count;
+        if (props[i].name != nullptr) {
+            const size_t bytes = (std::wcslen(props[i].name) + 1) * sizeof(wchar_t);
+            std::memcpy(buf.data() + name_offsets[i], props[i].name, bytes);
+        }
+    }
+    return buf;
+}
+
+void TestValidateFlipRequestTeiEdgeCases()
+{
+    const std::vector<SyntheticProp> canonical = {
+        {L"presentId", TDH_INTYPE_UINT64, 8, 1, 0},
+        {L"token", TDH_INTYPE_UINT32, 4, 1, 0},
+        {L"delay", TDH_INTYPE_UINT32, 4, 1, 0},
+        {L"ts", TDH_INTYPE_UINT64, 8, 1, 0},
+        {L"head", TDH_INTYPE_UINT32, 4, 1, 0},
+        {L"vidPnSourceId", TDH_INTYPE_UINT32, 4, 1, 0},
+        {L"gpu", TDH_INTYPE_UINT32, 4, 1, 0},
+        {L"alloc", TDH_INTYPE_UINT64, 8, 1, 0},
+    };
+    {
+        uint16_t min_bytes = 0;
+        Check(!NativePclEtw_ValidateFlipRequestTei(
+                  nullptr, sizeof(TRACE_EVENT_INFO), EVENT_HEADER_FLAG_64_BIT_HEADER, &min_bytes),
+              "null TEI is rejected");
+        auto buf = BuildSyntheticTei(canonical);
+        Check(!NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  sizeof(TRACE_EVENT_INFO) - 1, EVENT_HEADER_FLAG_64_BIT_HEADER, &min_bytes),
+              "undersized TEI buffer is rejected");
+        Check(NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  buf.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, &min_bytes) &&
+                  min_bytes == kNativePclNvidiaDdFlipRequestPayloadBytes,
+              "canonical TEI validates to 44 bytes");
+    }
+    {
+        auto var_props = canonical;
+        var_props.insert(var_props.begin(), {L"prefix", TDH_INTYPE_UNICODESTRING, 0, 1, 0});
+        auto buf = BuildSyntheticTei(var_props);
+        uint16_t min_bytes = 0;
+        Check(!NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  buf.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, &min_bytes),
+              "variable-length field before required fields is rejected");
+    }
+    {
+        auto big_props = canonical;
+        big_props.insert(big_props.begin(), {L"pad", TDH_INTYPE_UINT8, 1024, 65, 0});
+        auto buf = BuildSyntheticTei(big_props);
+        uint16_t min_bytes = 0;
+        Check(!NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  buf.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, &min_bytes),
+              "required offset exceeding UINT16_MAX is rejected");
+    }
+    {
+        auto ptr_props = canonical;
+        ptr_props.back() = {L"alloc", TDH_INTYPE_POINTER, 0, 1, 0};
+        auto buf = BuildSyntheticTei(ptr_props);
+        uint16_t min_bytes = 0;
+        Check(!NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  buf.size(), 0, &min_bytes),
+              "pointer alloc with header_flags==0 is rejected");
+        min_bytes = 0;
+        Check(NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  buf.size(), EVENT_HEADER_FLAG_64_BIT_HEADER, &min_bytes) &&
+                  min_bytes == kNativePclNvidiaDdFlipRequestPayloadBytes,
+              "pointer alloc with 64-bit header flag validates to 44 bytes");
+        min_bytes = 0;
+        Check(NativePclEtw_ValidateFlipRequestTei(
+                  reinterpret_cast<const TRACE_EVENT_INFO*>(buf.data()),
+                  buf.size(), EVENT_HEADER_FLAG_32_BIT_HEADER, &min_bytes) &&
+                  min_bytes == kNativePclNvidiaDdFlipRequestPayloadBytes - 4,
+              "pointer alloc with 32-bit header flag validates to 40 bytes");
+    }
+}
 } // namespace
 
 int main()
@@ -468,6 +578,7 @@ int main()
     TestRuntimeDecodeGuardRejectsInvalidSchemasAndTruncatedPayloads();
     TestEndToEndNvTraceConsumerFlipDelay();
     TestPrepareAndOptionalSystemTdhParity();
+    TestValidateFlipRequestTeiEdgeCases();
     if (g_failures != 0) {
         std::cerr << g_failures << " native PCL NVIDIA-DD metadata checks failed\n";
         return EXIT_FAILURE;

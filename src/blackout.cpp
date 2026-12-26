@@ -1,4 +1,5 @@
 #include "blackout.h"
+#include "blackout_focus_policy.h"
 #include "oled_care_policy.h"
 #include "swapchain_manager.h"
 #include "logger.h"
@@ -336,7 +337,7 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
     }
 
     uint32_t serviced_epoch = s_work_epoch.load(std::memory_order_relaxed) - 1;
-    bool was_focused = true;
+    BlackoutFocusPolicy focus_policy;
     OLEDCarePolicy oled_policy(GetTickCount64());
     OLEDInputPoller oled_input;
     HMONITOR oled_game_monitor = nullptr;
@@ -355,37 +356,25 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
             continue;
         }
         serviced_epoch = epoch;
-        // Check for show/hide requests
-        if (s_request_show.exchange(false, std::memory_order_relaxed)) {
-            s_user_enabled.store(true, std::memory_order_relaxed);
-            DestroyBlackoutWindows();  // clean up any stale windows
-            CreateBlackoutWindows();
-            s_active.store(s_blackout_count > 0, std::memory_order_relaxed);
-        }
-
-        if (s_request_hide.exchange(false, std::memory_order_relaxed)) {
-            s_user_enabled.store(false, std::memory_order_relaxed);
-            DestroyBlackoutWindows();
-            s_active.store(false, std::memory_order_relaxed);
-        }
-
-        // Auto-hide on focus loss, auto-show on focus regain
-        if (s_user_enabled.load(std::memory_order_relaxed)) {
+        // Check show/hide requests and focus-tracking transitions.
+        const bool request_show = s_request_show.exchange(false, std::memory_order_relaxed);
+        const bool request_hide = s_request_hide.exchange(false, std::memory_order_relaxed);
+        bool focused = false;
+        if (request_show || focus_policy.user_enabled) {
             HWND fg = GetForegroundWindow();
             DWORD fg_pid = 0;
             if (fg) GetWindowThreadProcessId(fg, &fg_pid);
-            bool focused = (fg_pid == GetCurrentProcessId());
-
-            if (!focused && was_focused && s_blackout_count > 0) {
-                // Lost focus — hide blackout so user can see other monitors
-                DestroyBlackoutWindows();
-                s_active.store(false, std::memory_order_relaxed);
-            } else if (focused && !was_focused && s_blackout_count == 0) {
-                // Regained focus — restore blackout
-                CreateBlackoutWindows();
-                s_active.store(s_blackout_count > 0, std::memory_order_relaxed);
-            }
-            was_focused = focused;
+            focused = (fg_pid == GetCurrentProcessId());
+        }
+        const auto step = focus_policy.Step(
+            request_show, request_hide, focused, s_blackout_count > 0);
+        s_user_enabled.store(focus_policy.user_enabled, std::memory_order_relaxed);
+        if (step.destroy_windows) DestroyBlackoutWindows();
+        if (step.create_windows) {
+            CreateBlackoutWindows();
+            s_active.store(s_blackout_count > 0, std::memory_order_relaxed);
+        } else if (step.active_known) {
+            s_active.store(step.active, std::memory_order_relaxed);
         }
 
         // OLED intent is independent of ordinary blackout/focus. No render or
