@@ -405,13 +405,18 @@ void TestPrepareAndOptionalSystemTdhParity()
         NativePclEtw_CanonicalNvidiaDdFlipRequestDescriptor();
 
     Check(state.source == source, "Init stores active metadata source in decode state");
+    if (source == NativePclNvidiaDdMetadataSource::Unavailable) {
+        Check(!has_system && state.cache_count == 0 && prepared.metadata_.empty(),
+              "unusable TDH metadata leaves both caches empty");
+        return;
+    }
     Check(state.cache_count == 1 && state.cache[0].ready &&
-              state.cache[0].min_payload_bytes == kNativePclNvidiaDdFlipRequestPayloadBytes,
-          "Init caches canonical FlipRequest descriptor with 44-byte minimum payload");
-
-    if (!has_system) {
-        Check(source == NativePclNvidiaDdMetadataSource::EmbeddedFallback,
-              "without system manifest Init activates EmbeddedFallback");
+              DescriptorEquals(state.cache[0].descriptor, canonical),
+          "Init caches the ready canonical descriptor");
+    const auto minimum = state.cache[0].min_payload_bytes;
+    if (source == NativePclNvidiaDdMetadataSource::EmbeddedFallback) {
+        Check(!has_system && minimum == kNativePclNvidiaDdFlipRequestPayloadBytes,
+              "embedded fallback requires the canonical 44-byte payload");
         Check(prepared.metadata_.size() == 1,
               "Init seeded canonical FlipRequest metadata");
 
@@ -430,8 +435,8 @@ void TestPrepareAndOptionalSystemTdhParity()
         return;
     }
 
-    Check(source == NativePclNvidiaDdMetadataSource::SystemTdh,
-          "with system manifest Init keeps SystemTdh");
+    Check(has_system && source == NativePclNvidiaDdMetadataSource::SystemTdh &&
+              (minimum == 40 || minimum == 44), "system layout uses a supported payload width");
     Check(prepared.metadata_.empty(),
           "SystemTdh path leaves EventMetadata unseeded");
 
@@ -440,6 +445,7 @@ void TestPrepareAndOptionalSystemTdhParity()
     EVENT_RECORD probe{};
     probe.EventHeader.ProviderId = NvidiaDisplayDriver_Events::GUID;
     probe.EventHeader.EventDescriptor = canonical;
+    probe.EventHeader.Flags = KernelProbeEventHeaderFlags();
     ULONG sys_size = 0;
     Check(TdhGetEventInformation(&probe, 0, nullptr, nullptr, &sys_size) ==
               ERROR_INSUFFICIENT_BUFFER,
@@ -471,6 +477,14 @@ void TestPrepareAndOptionalSystemTdhParity()
                       std::wcscmp(emb_name, sys_name) == 0,
                   "property name matches system TDH");
             Check(emb.Flags == sys.Flags, "property flags match system TDH");
+            if (emb_name && std::wcscmp(emb_name, L"alloc") == 0 && IsPointerInType(sys.nonStructType.InType)) {
+                const bool wide = (probe.EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) != 0;
+                Check(sys.count == 1 && minimum == (wide ? 44 : 40),
+                      "system pointer allocation follows the kernel header width");
+                continue;
+            }
+            if (emb_name && std::wcscmp(emb_name, L"alloc") == 0)
+                Check(minimum == 44, "fixed allocation uses the full payload");
             Check(emb.nonStructType.InType == sys.nonStructType.InType,
                   "property InType matches system TDH");
             Check(emb.nonStructType.OutType == sys.nonStructType.OutType,
