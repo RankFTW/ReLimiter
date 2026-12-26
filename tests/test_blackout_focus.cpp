@@ -58,6 +58,23 @@ void TestUnfocusedWithStaleWindowsStillDestroys() {
     CHECK(r.active_known && !r.active);
 }
 
+void TestCancelDeferredShow() {
+    BlackoutFocusPolicy policy;
+    BlackoutRequest request;
+    request.Toggle();
+    CHECK(!policy.Update(request.Enabled(), false, false).create_windows && policy.user_enabled);
+    request.Toggle();
+    const auto cancel = policy.Update(request.Enabled(), false, false);
+    CHECK(cancel.destroy_windows && !policy.user_enabled);
+    CHECK(!policy.Update(request.Enabled(), true, false).create_windows);
+    CHECK(request.Set(true));
+    CHECK(policy.Update(request.Enabled(), true, false).create_windows);
+    CHECK(policy.Update(request.Enabled(), false, true).destroy_windows);
+    CHECK(request.Set(false));
+    CHECK(policy.Update(request.Enabled(), true, false).destroy_windows && !policy.user_enabled);
+    CHECK(!policy.Update(request.Enabled(), true, false).create_windows);
+}
+
 void TestHideWinsAndPreventsRegain() {
     BlackoutFocusPolicy policy;
     auto r = policy.Step(true, true, true, true);
@@ -78,6 +95,7 @@ int main() {
     TestShowWhileFocusedLoseAndRegain();
     TestUnfocusedWithStaleWindowsStillDestroys();
     TestHideWinsAndPreventsRegain();
+    TestCancelDeferredShow();
     std::puts("blackout_focus: all tests passed");
     return 0;
 }

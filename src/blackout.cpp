@@ -1,5 +1,6 @@
 #include "blackout.h"
 #include "blackout_focus_policy.h"
+#include "focus_lock.h"
 #include "oled_care_policy.h"
 #include "swapchain_manager.h"
 #include "logger.h"
@@ -12,10 +13,8 @@
 
 // ── State ──
 static std::atomic<bool> s_active{false};
-static std::atomic<bool> s_request_show{false};
-static std::atomic<bool> s_request_hide{false};
 static std::atomic<bool> s_thread_running{false};
-static std::atomic<bool> s_user_enabled{false};  // user wants blackout on (persists across alt-tab)
+static BlackoutRequest s_request;
 static HANDLE s_thread = nullptr;
 static HANDLE s_stop_event = nullptr; // Retained with the thread on a failed join.
 static std::atomic<bool> s_hotkeys_bound{false};
@@ -349,7 +348,7 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
         if (!s_thread_running.load(std::memory_order_relaxed)) break;
         const bool keys = s_hotkeys_bound.load(std::memory_order_relaxed);
         if (keys) Hotkeys_Poll();
-        if (serviced_epoch == epoch && !s_user_enabled.load(std::memory_order_relaxed) &&
+        if (serviced_epoch == epoch && !s_request.Enabled() &&
             !oled_policy.WantsWindows() && oled_policy.IdleMinutes() == 0) {
             if (keys) WaitForNextTick(tick_timer);
             else WaitOnAddress(&s_work_epoch, &epoch, sizeof(epoch), INFINITE);
@@ -357,18 +356,15 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
         }
         serviced_epoch = epoch;
         // Check show/hide requests and focus-tracking transitions.
-        const bool request_show = s_request_show.exchange(false, std::memory_order_relaxed);
-        const bool request_hide = s_request_hide.exchange(false, std::memory_order_relaxed);
+        const bool enabled = s_request.Enabled();
         bool focused = false;
-        if (request_show || focus_policy.user_enabled) {
-            HWND fg = GetForegroundWindow();
+        if (enabled) {
+            HWND fg = FocusLock_RealGetForegroundWindow();
             DWORD fg_pid = 0;
             if (fg) GetWindowThreadProcessId(fg, &fg_pid);
             focused = (fg_pid == GetCurrentProcessId());
         }
-        const auto step = focus_policy.Step(
-            request_show, request_hide, focused, s_blackout_count > 0);
-        s_user_enabled.store(focus_policy.user_enabled, std::memory_order_relaxed);
+        const auto step = focus_policy.Update(enabled, focused, s_blackout_count > 0);
         if (step.destroy_windows) DestroyBlackoutWindows();
         if (step.create_windows) {
             CreateBlackoutWindows();
@@ -442,7 +438,7 @@ static DWORD WINAPI BlackoutThread(LPVOID) {
     DestroyOLEDWindows();
     DestroyBlackoutWindows();
     s_active.store(false, std::memory_order_relaxed);
-    s_user_enabled.store(false, std::memory_order_relaxed);
+    s_request.Set(false);
 
     if (s_class_registered) {
         UnregisterClassW(BLACKOUT_CLASS, nullptr);
@@ -466,9 +462,7 @@ void Blackout_Init() {
     if (s_thread) return;
     s_active.store(false, std::memory_order_relaxed);
     s_oled_active.store(false, std::memory_order_relaxed);
-    s_user_enabled.store(false, std::memory_order_relaxed);
-    s_request_show.store(false, std::memory_order_relaxed);
-    s_request_hide.store(false, std::memory_order_relaxed);
+    s_request.Set(false);
     s_oled_command.store(OLEDCareCommand::None, std::memory_order_relaxed);
     s_oled_layout_dirty = false;
     s_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -508,26 +502,19 @@ bool Blackout_Shutdown() {
     Hotkeys_SetServiceThreadPolling(false);
     s_active.store(false, std::memory_order_relaxed);
     s_oled_active.store(false, std::memory_order_relaxed);
-    s_user_enabled.store(false, std::memory_order_relaxed);
-    s_request_show.store(false, std::memory_order_relaxed);
-    s_request_hide.store(false, std::memory_order_relaxed);
+    s_request.Set(false);
     s_oled_command.store(OLEDCareCommand::None, std::memory_order_relaxed);
     LOG_INFO("Blackout: shutdown");
     return true;
 }
 
 void Blackout_Toggle() {
-    if (s_active.load(std::memory_order_relaxed))
-        s_request_hide.store(true, std::memory_order_relaxed);
-    else
-        s_request_show.store(true, std::memory_order_relaxed);
+    s_request.Toggle();
     NotifyService();
 }
 
 void Blackout_SetActive(bool active) {
-    if (active == s_active.load(std::memory_order_relaxed)) return;
-    (active ? s_request_show : s_request_hide).store(true, std::memory_order_relaxed);
-    NotifyService();
+    if (s_request.Set(active)) NotifyService();
 }
 
 bool Blackout_IsActive() {
