@@ -605,6 +605,9 @@ void LoadConfig(HMODULE hModule) {
     const char* P = s_ini_path;
     if (!*P) {
         // A retained module may still contain the previous launch's settings.
+        std::lock_guard<std::mutex> io_lock(s_ini_mutex);
+        s_user_presets.clear();
+        s_default_preset = {};
         g_config = {};
         s_shared_presets_path[0] = '\0';
         s_first_launch = true;

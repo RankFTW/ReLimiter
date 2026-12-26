@@ -428,6 +428,9 @@ void TestMissingConfigPath() {
     writes.clear();
     for (DWORD length : {0ul, static_cast<DWORD>(MAX_PATH), static_cast<DWORD>(MAX_PATH - 1)}) {
         module_length = length;
+        OSDPreset_GetSlot(0).occupied = true;
+        s_default_preset.occupied = true;
+        CHECK(OSDPreset_GetCount() > 0 && OSDPreset_HasDefault());
         g_config.target_fps = 75;
         g_config.streamline_compat = false;
         g_user_target_fps.store(75);
@@ -436,6 +439,8 @@ void TestMissingConfigPath() {
         PacingPipeline_SetConfig(stale);
         LoadConfig(nullptr);
         CHECK(!*s_ini_path && !*s_shared_presets_path && !s_config_writer);
+        CHECK(OSDPreset_GetCount() == 0 && !OSDPreset_GetSlot(0).occupied);
+        CHECK(!OSDPreset_HasDefault() && !OSDPreset_GetDefault().occupied);
         CHECK(g_config.streamline_compat && g_config.dlss_info_hooks == dlss_hooks && SameLoaded(defaults, Capture()));
         RequestSaveConfig();
         CHECK(Config_Shutdown(5000));
