@@ -1,5 +1,6 @@
 #include "fg_input_observer.h"
 #include <Windows.h>
+#include <dxgi.h>
 #include "osd.h"
 #include "hw_monitor.h"
 #include "ngx_hooks.h"
@@ -209,7 +210,13 @@ static void on_destroy_device(reshade::api::device* device) {
     }
 }
 // The descriptor and init events run synchronously on the creating thread.
-static thread_local BorderlessTransition s_borderless;
+static BorderlessTransitionTracker s_borderless;
+static thread_local BorderlessTransitionTracker::Pending s_pending_borderless;
+
+static bool IsDxgiApi(reshade::api::device_api api) {
+    using reshade::api::device_api;
+    return api == device_api::d3d10 || api == device_api::d3d11 || api == device_api::d3d12;
+}
 
 static void on_init_swapchain(reshade::api::swapchain* sc, bool resize) {
     RuntimeCallbackGuard callback;
@@ -226,8 +233,8 @@ static void on_init_swapchain(reshade::api::swapchain* sc, bool resize) {
     try {
     SwapMgr_OnInitSwapchain(sc, resize);
     const bool dxgi = api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12;
-    void* window = !resize && sc && s_borderless.requested_window ? sc->get_hwnd() : nullptr;
-    if (s_borderless.OnInit(resize, dxgi ? sc : nullptr, window))
+    void* window = sc && s_pending_borderless.window ? sc->get_hwnd() : nullptr;
+    if (s_borderless.OnInit(&s_pending_borderless, resize, IsDxgiApi(api) ? sc : nullptr, window))
         BackgroundTasks_Start(ApplyBorderlessTask, window);
     if (api == reshade::api::device_api::d3d12) {
         StreamlineDiscovery_RecordBoundary({StreamlineBoundaryStage::InitSwapchain,
@@ -252,6 +259,7 @@ static void on_init_swapchain(reshade::api::swapchain* sc, bool resize) {
 static void on_destroy_swapchain(reshade::api::swapchain* sc, bool resize) {
     RuntimeCallbackGuard callback;
     if (callback.IsStopping()) return;
+    s_borderless.OnDestroy(sc, resize);
     const bool destroy_has_device = sc && sc->get_device();
     LifecycleTrail trail(TrailKind::DestroySwapchainEnter, TrailKind::DestroySwapchainLeave,
         destroy_has_device ? TrailApiOf(sc->get_device()->get_api()) : 0, sc ? sc->get_native() : 0, resize ? 1 : 0);
@@ -316,7 +324,8 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
     }
 
     const bool was_fullscreen = desc.fullscreen_state;
-    if (g_config.fake_fullscreen && desc.fullscreen_state) {
+    const bool blocked = g_config.fake_fullscreen && was_fullscreen;
+    if (blocked) {
         desc.fullscreen_state = false;
         modified = true;
         LOG_INFO("Fake fullscreen: blocked exclusive fullscreen at swapchain creation");
@@ -339,21 +348,30 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
         if (FlipModel_TryUpgradeD3D12(desc.present_mode))
             modified = true;
     }
-    s_borderless.requested_window = was_fullscreen && !desc.fullscreen_state ? hwnd : nullptr;
+    s_pending_borderless.OnCreate(was_fullscreen && !desc.fullscreen_state ? hwnd : nullptr,
+                                  api == reshade::api::device_api::d3d9, blocked);
     return modified;
 }
 
 static bool on_set_fullscreen_state(reshade::api::swapchain* sc, bool fullscreen, void*) {
     RuntimeCallbackGuard callback;
     if (callback.IsStopping()) return false;
-    if (s_borderless.ConsumeResizeNotification(sc)) return false;
-    if (g_config.fake_fullscreen && fullscreen) {
+    const auto* device = sc ? sc->get_device() : nullptr;
+    if (!device) return false;
+    if (s_borderless.OnFullscreen(IsDxgiApi(device->get_api()) ? sc : nullptr,
+                                  fullscreen, g_config.fake_fullscreen, [sc] {
+        // Query the native chain, bypassing ReShade's spoofed fullscreen result.
+        // No pending notification can survive an earlier add-on consuming it.
+        auto* native = reinterpret_cast<IDXGISwapChain*>(sc->get_native());
+        BOOL exclusive = FALSE;
+        return native && native->GetFullscreenState(&exclusive, nullptr) == S_OK && !exclusive;
+    })) {
         LOG_INFO("Fake fullscreen: blocked SetFullscreenState(TRUE)");
 
         // Apply borderless window resize — same as swapchain creation path.
         // Games that create the swapchain windowed then call SetFullscreenState
         // (e.g., RE Engine) need this to fill the monitor.
-        HWND target = SwapMgr_GetHWND();
+        HWND target = static_cast<HWND>(sc->get_hwnd());
         if (target)
             BackgroundTasks_Start(ApplyBorderlessTask, target);
 

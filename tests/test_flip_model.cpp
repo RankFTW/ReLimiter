@@ -48,18 +48,48 @@ bool Upgrade(Desc* d, uint32_t samples = 1, bool is_srgb = false) {
 }
 
 void TestBorderlessTransition() {
-    int window, other, chain;
-    BorderlessTransition pending;
-    pending.requested_window = &window;
-    CHECK(!pending.OnInit(true, &chain, &window));
-    CHECK(pending.ConsumeResizeNotification(&chain));
-    CHECK(!pending.ConsumeResizeNotification(&chain)); // later explicit request
-    CHECK(!pending.OnInit(false, &chain, &window)); // no stale resize request
-    pending.requested_window = &window;
-    CHECK(!pending.OnInit(false, &chain, &other));
-    pending.requested_window = &window;
-    CHECK(pending.OnInit(false, &chain, &window));
-    CHECK(!pending.OnInit(false, &chain, &window));
+    int window, other, chain, second;
+    BorderlessTransitionTracker tracker;
+    BorderlessTransitionTracker::Pending pending;
+    const auto exclusive = [] { return false; };
+    const auto windowed = [] { return true; };
+
+    // D3D9 Reset consumes a fake fullscreen request exactly once.
+    pending.OnCreate(&window, true, true);
+    CHECK(tracker.OnInit(&pending, true, nullptr, &window));
+    CHECK(!tracker.OnInit(&pending, true, nullptr, &window));
+
+    // DXGI flip-only conversion only changes the window at creation.
+    pending.OnCreate(&window, false, false);
+    CHECK(!tracker.OnInit(&pending, true, &chain, &window));
+    CHECK(!tracker.OnInit(&pending, false, &chain, &window));
+    pending.OnCreate(&window, false, false);
+    CHECK(!tracker.OnInit(&pending, false, &chain, &other));
+    CHECK(!tracker.OnInit(&pending, false, &chain, &window));
+    pending.OnCreate(&window, false, false);
+    CHECK(tracker.OnInit(&pending, false, &chain, &window));
+    CHECK(!tracker.OnFullscreen(&chain, true, false, windowed));
+
+    // Turning on fake fullscreen during real exclusive mode must not claim a resize.
+    pending.OnCreate(&window, false, true);
+    CHECK(!tracker.OnInit(&pending, true, &chain, &window));
+    CHECK(!tracker.OnFullscreen(&chain, true, true, exclusive));
+
+    // A skipped notification cannot suppress the next explicit transition.
+    CHECK(!tracker.OnInit(&pending, true, &chain, &window));
+    CHECK(tracker.OnFullscreen(&chain, true, true, windowed));
+    tracker.OnDestroy(&chain, true);
+    CHECK(!tracker.OnInit(&pending, true, &chain, &window));
+    CHECK(tracker.OnFullscreen(&chain, true, true, exclusive)); // spoofed, refill monitor
+    CHECK(!tracker.OnFullscreen(&second, true, true, exclusive));
+    CHECK(!tracker.OnFullscreen(&chain, false, true, windowed));
+    CHECK(!tracker.OnFullscreen(&chain, true, true, exclusive));
+
+    pending.OnCreate(&window, false, true);
+    CHECK(tracker.OnInit(&pending, false, &chain, &window));
+    CHECK(tracker.OnFullscreen(&chain, true, true, exclusive));
+    tracker.OnDestroy(&chain, false);
+    CHECK(!tracker.OnFullscreen(&chain, true, true, exclusive));
 }
 
 void TestOffLeavesEverySwapEffect() {

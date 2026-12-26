@@ -1,25 +1,70 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
-// ReShade dispatches create_swapchain for ResizeBuffers too. Only init_swapchain
-// identifies a successful creation. DXGI then reports the current fullscreen
-// state through the same event used for explicit SetFullscreenState requests.
-struct BorderlessTransition {
-    void* requested_window = nullptr;
-    const void* resize_notification = nullptr;
+// Creation intent follows the creating thread. A later fullscreen request or
+// resize may arrive on another thread, so blocked DXGI identities are shared.
+class BorderlessTransitionTracker {
+public:
+    struct Pending {
+        void* window = nullptr;
+        bool allow_resize = false;
+        bool fake = false;
 
-    bool OnInit(bool resize, const void* dxgi_chain, void* window) noexcept {
-        resize_notification = resize ? dxgi_chain : nullptr;
-        const bool apply = !resize && window && window == requested_window;
-        requested_window = nullptr;
-        return apply;
+        void OnCreate(void* target, bool d3d9, bool blocked) noexcept {
+            window = target;
+            allow_resize = d3d9 && blocked; // D3D9 enters fullscreen via Reset.
+            fake = blocked;
+        }
+    };
+
+    bool OnInit(Pending* pending, bool resize, const void* dxgi_chain, void* window) noexcept {
+        const Pending request = *pending;
+        *pending = {};
+        if (!resize) Forget(dxgi_chain);
+        if (!window || window != request.window || (resize && !request.allow_resize)) return false;
+        if (dxgi_chain && request.fake) Remember(dxgi_chain);
+        return true;
     }
 
-    bool ConsumeResizeNotification(const void* chain) noexcept {
-        if (!chain || chain != resize_notification) return false;
-        resize_notification = nullptr;
+    void OnDestroy(const void* chain, bool resize) noexcept {
+        if (!resize) Forget(chain);
+    }
+
+    template<class IsWindowed>
+    bool OnFullscreen(const void* dxgi_chain, bool fullscreen, bool fake, IsWindowed is_windowed) noexcept {
+        if (!fullscreen || !fake) {
+            Forget(dxgi_chain);
+            return false;
+        }
+        if (!dxgi_chain) return true;
+        for (auto& slot : blocked_)
+            if (slot.load() == dxgi_chain) return true;
+        // ReShade reports the current state after ResizeBuffers too. A real
+        // exclusive chain must remain under DXGI's control.
+        if (!is_windowed()) return false;
+        Remember(dxgi_chain);
         return true;
+    }
+
+private:
+    // If full, unknown chains still use the native windowed check.
+    std::atomic<const void*> blocked_[16]{};
+
+    void Remember(const void* chain) noexcept {
+        for (auto& slot : blocked_) {
+            const void* empty = nullptr;
+            if (slot.compare_exchange_strong(empty, chain) || empty == chain) return;
+        }
+    }
+
+    void Forget(const void* chain) noexcept {
+        if (!chain) return;
+        for (auto& slot : blocked_) {
+            const void* expected = chain;
+            slot.compare_exchange_strong(expected, nullptr);
+        }
     }
 };
 
