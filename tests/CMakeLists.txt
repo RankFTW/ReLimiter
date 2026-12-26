@@ -1054,6 +1054,7 @@ target_compile_definitions(test_hotkey_edge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
 add_executable(test_flip_model test_flip_model.cpp
     ${CMAKE_SOURCE_DIR}/src/flip_model.cpp)
 target_compile_definitions(test_flip_model PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(test_flip_model PRIVATE dxgi)
 add_executable(test_swapchain_selection_policy test_swapchain_selection_policy.cpp)
 add_executable(test_pacing_sleep
     test_pacing_sleep.cpp

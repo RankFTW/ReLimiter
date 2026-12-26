@@ -14,7 +14,8 @@
 //
 // Returns true if the descriptor was modified (caller should apply changes).
 bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
-                           uint32_t& buffer_count, bool& fullscreen_state);
+                           uint32_t& buffer_count, bool& fullscreen_state,
+                           uint32_t samples = 1, bool is_srgb = false);
 
 // D3D12: upgrade a FLIP_SEQUENTIAL swapchain descriptor to FLIP_DISCARD.
 // Changes the swap effect only; flags, buffer count and fullscreen state are left
@@ -28,6 +29,10 @@ bool FlipModel_WasApplied();
 // Returns true if the game's swapchain was already using FLIP_DISCARD natively
 // (no swap effect upgrade was needed). Useful for status display.
 bool FlipModel_IsNativeFlip();
+
+// Probe whether the DXGI factory supports ALLOW_TEARING without a swapchain.
+// Safe to call once during initialization, outside swapchain creation locks.
+void FlipModel_ProbeTearingSupport();
 
 // Check if the DXGI factory supports ALLOW_TEARING.
 // Must be called with a valid IDXGISwapChain* after swapchain creation.

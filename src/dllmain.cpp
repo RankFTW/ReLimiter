@@ -268,6 +268,20 @@ static void on_destroy_swapchain(reshade::api::swapchain* sc, bool resize) {
     }
 }
 
+static bool IsSrgbFormat(reshade::api::format fmt) noexcept {
+    switch (fmt) {
+        case reshade::api::format::r8g8b8_unorm_srgb:
+        case reshade::api::format::b8g8r8_unorm_srgb:
+        case reshade::api::format::r8g8b8a8_unorm_srgb:
+        case reshade::api::format::r8g8b8x8_unorm_srgb:
+        case reshade::api::format::b8g8r8a8_unorm_srgb:
+        case reshade::api::format::b8g8r8x8_unorm_srgb:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // ── Fake Fullscreen: intercept exclusive fullscreen → borderless window ──
 // ── Flip Model Override: upgrade bitblt / FLIP_SEQUENTIAL → FLIP_DISCARD (DX11, D3D12) ──
 // ── DX9 VSync Override: modify sync_interval at swapchain creation/reset ──
@@ -312,9 +326,18 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
 
     // Flip model override. D3D12 is always flip model; only its swap effect changes.
     if (api == reshade::api::device_api::d3d11) {
+        const bool was_fullscreen = desc.fullscreen_state;
+        const uint32_t samples = desc.back_buffer.texture.samples;
+        const bool is_srgb = IsSrgbFormat(desc.back_buffer.texture.format);
         if (FlipModel_TryUpgrade(desc.present_mode, desc.present_flags,
-                                  desc.back_buffer_count, desc.fullscreen_state)) {
+                                  desc.back_buffer_count, desc.fullscreen_state,
+                                  samples, is_srgb)) {
             modified = true;
+            if (!g_config.fake_fullscreen && was_fullscreen && !desc.fullscreen_state) {
+                HWND target = static_cast<HWND>(hwnd);
+                if (target)
+                    BackgroundTasks_Start(ApplyBorderlessTask, target);
+            }
         }
     } else if (api == reshade::api::device_api::d3d12) {
         if (FlipModel_TryUpgradeD3D12(desc.present_mode))
@@ -698,6 +721,8 @@ static bool DoInit(HMODULE hModule, HMODULE reshade_module) {
         InitDisplayState();
         LOG_INFO("Display: ceiling=%.1fHz, floor=%.1fHz",
                  g_ceiling_hz.load(), g_floor_hz.load());
+
+        FlipModel_ProbeTearingSupport();
 
         StartDisplayPollThread();
         s_display_poll_started = true;

@@ -1412,6 +1412,114 @@ bool CallOutermostCatching(IDXGISwapChain* self) {
         return true;
     }
 }
+UINT s_p1_last_interval = 99;
+UINT s_p1_last_flags = 99;
+unsigned s_p1_calls = 0;
+bool s_p1_reject_tearing = false;
+
+HRESULT STDMETHODCALLTYPE RecordPresent1(IDXGISwapChain1*, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS*) {
+    ++s_p1_calls;
+    s_p1_last_interval = sync;
+    s_p1_last_flags = flags;
+    if (s_p1_reject_tearing && (flags & DXGI_PRESENT_ALLOW_TEARING))
+        return DXGI_ERROR_INVALID_CALL;
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE NoInterfaceQI(void*, REFIID, void**) {
+    return E_NOINTERFACE;
+}
+
+void TestPresent1AndShortVtable() {
+    static void* storage[1 + kVtSlots];
+    for (size_t i = 0; i < kVtSlots; ++i) storage[1 + i] = reinterpret_cast<void*>(&VtSlot);
+    storage[1 + 12] = reinterpret_cast<void*>(&RaisingGetDesc);
+    struct Obj { void** vptr; };
+    static Obj object;
+    object.vptr = storage + 1;
+    auto* self = reinterpret_cast<IDXGISwapChain1*>(&object);
+
+    const auto saved_p1 = s_present1_targets[0].original.exchange(RecordPresent1);
+    const int saved_mode = s_vsync_mode.load();
+    const UINT saved_game_si = s_game_sync_interval.load();
+    s_native_handle_override = reinterpret_cast<uint64_t>(&object);
+
+    // mode 0: pass-through, records game sync interval.
+    s_vsync_mode.store(0);
+    s_p1_calls = 0;
+    s_p1_reject_tearing = false;
+    Check(s_present1_thunks[0](self, 2, 0, nullptr) == S_OK &&
+          s_p1_calls == 1 && s_p1_last_interval == 2 && s_p1_last_flags == 0 &&
+          s_game_sync_interval.load() == 2,
+          "Present1 mode 0 preserves interval/flags and records s_game_sync_interval");
+
+    // mode 1 without dirty/scroll rects: forces interval 0 and adds ALLOW_TEARING.
+    s_vsync_mode.store(1);
+    s_p1_calls = 0;
+    DXGI_PRESENT_PARAMETERS empty_params{};
+    Check(s_present1_thunks[0](self, 1, 0, &empty_params) == S_OK &&
+          s_p1_calls == 1 && s_p1_last_interval == 0 &&
+          (s_p1_last_flags & DXGI_PRESENT_ALLOW_TEARING) != 0 &&
+          s_game_sync_interval.load() == 1,
+          "Present1 mode 1 forces interval 0 and adds ALLOW_TEARING when no dirty/scroll rects");
+
+    // mode 1 with dirty rect: forces interval 0, skips ALLOW_TEARING.
+    s_p1_calls = 0;
+    RECT dirty{0, 0, 10, 10};
+    DXGI_PRESENT_PARAMETERS dirty_params{1, &dirty, nullptr, nullptr};
+    Check(s_present1_thunks[0](self, 1, 0, &dirty_params) == S_OK &&
+          s_p1_calls == 1 && s_p1_last_interval == 0 &&
+          (s_p1_last_flags & DXGI_PRESENT_ALLOW_TEARING) == 0,
+          "Present1 mode 1 skips ALLOW_TEARING when DirtyRectsCount > 0");
+
+    // mode 1 with scroll rect: forces interval 0, skips ALLOW_TEARING.
+    s_p1_calls = 0;
+    RECT scroll{0, 0, 10, 10};
+    DXGI_PRESENT_PARAMETERS scroll_params{0, nullptr, &scroll, nullptr};
+    Check(s_present1_thunks[0](self, 1, 0, &scroll_params) == S_OK &&
+          s_p1_calls == 1 && s_p1_last_interval == 0 &&
+          (s_p1_last_flags & DXGI_PRESENT_ALLOW_TEARING) == 0,
+          "Present1 mode 1 skips ALLOW_TEARING when pScrollRect != nullptr");
+
+    // mode 1 retry: DXGI_ERROR_INVALID_CALL on ALLOW_TEARING retries without tearing.
+    s_p1_calls = 0;
+    s_p1_reject_tearing = true;
+    Check(s_present1_thunks[0](self, 1, 0, nullptr) == S_OK &&
+          s_p1_calls == 2 && s_p1_last_interval == 0 &&
+          (s_p1_last_flags & DXGI_PRESENT_ALLOW_TEARING) == 0,
+          "Present1 mode 1 retries without ALLOW_TEARING after DXGI_ERROR_INVALID_CALL");
+    s_p1_reject_tearing = false;
+
+    // mode 2: forces interval 1 and strips ALLOW_TEARING.
+    s_vsync_mode.store(2);
+    s_p1_calls = 0;
+    Check(s_present1_thunks[0](self, 0, DXGI_PRESENT_ALLOW_TEARING, nullptr) == S_OK &&
+          s_p1_calls == 1 && s_p1_last_interval == 1 &&
+          (s_p1_last_flags & DXGI_PRESENT_ALLOW_TEARING) == 0 &&
+          s_game_sync_interval.load() == 0,
+          "Present1 mode 2 forces interval 1 and strips ALLOW_TEARING");
+
+    s_native_handle_override = 0;
+    s_game_sync_interval.store(saved_game_si);
+    s_vsync_mode.store(saved_mode);
+    s_present1_targets[0].original = saved_p1;
+
+    // 18-slot IDXGISwapChain-only proxy placed directly before a guard page:
+    // VSync_InstallDXGIHooksImpl must query IDXGISwapChain1 before touching slot 22.
+    void** const short_vt = VtableBeforeGuardPage(18);
+    short_vt[0] = reinterpret_cast<void*>(&NoInterfaceQI);
+    short_vt[8] = reinterpret_cast<void*>(&VtPresentAlt);
+    Obj short_sc{short_vt};
+    const uint64_t prev_obj = s_diag_installed_object.exchange(0);
+    const uint64_t prev_p1 = s_diag_installed_present1.exchange(0);
+    VSync_InstallDXGIHooksImpl(&short_sc);
+    Check(s_diag_installed_object.load() == reinterpret_cast<uint64_t>(&short_sc) &&
+          s_diag_installed_present1.load() == 0,
+          "18-slot IDXGISwapChain-only proxy never reads vtable[22] before QueryInterface");
+    s_diag_installed_object.store(prev_obj);
+    s_diag_installed_present1.store(prev_p1);
+}
+
 void TestDedupSehUnwind() {
     static void* storage[1 + kVtSlots];
     for (size_t i = 0; i < kVtSlots; ++i) storage[1 + i] = reinterpret_cast<void*>(&VtSlot);
@@ -1729,6 +1837,7 @@ int main() {
       TestDecodeJumpPerArchitecture();
       TestTeardownLeavesDxgiHooksEnabled();
       TestDedupSehUnwind();
+      TestPresent1AndShortVtable();
     Hooks_BeginShutdown();
     static std::atomic<TestFunction> original{nullptr};
     Check(InstallHook(reinterpret_cast<void*>(&Target<6>),

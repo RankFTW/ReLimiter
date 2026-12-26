@@ -40,11 +40,38 @@ static const char* SwapEffectName(uint32_t se) {
     }
 }
 
-void FlipModel_CheckTearingSupport(void* native_swapchain) {
-    if (s_tearing_checked.load(std::memory_order_relaxed)) return;
-    s_tearing_checked.store(true, std::memory_order_relaxed);
+void FlipModel_ProbeTearingSupport() {
+    if (s_tearing_checked.load(std::memory_order_acquire)) return;
 
+    __try {
+        IDXGIFactory5* factory5 = nullptr;
+        const HRESULT create_hr = CreateDXGIFactory1(
+            __uuidof(IDXGIFactory5), reinterpret_cast<void**>(&factory5));
+        if (FAILED(create_hr) || !factory5) return;
+
+        BOOL allow_tearing = FALSE;
+        const HRESULT hr = factory5->CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            &allow_tearing, sizeof(allow_tearing));
+        factory5->Release();
+
+        const bool supported = SUCCEEDED(hr) && allow_tearing;
+        s_tearing_supported.store(supported, std::memory_order_release);
+        s_tearing_checked.store(true, std::memory_order_release);
+        if (supported) {
+            LOG_INFO("FlipModel: DXGI factory supports ALLOW_TEARING");
+        } else {
+            LOG_INFO("FlipModel: DXGI factory does NOT support ALLOW_TEARING (hr=0x%08X, val=%d)",
+                     hr, allow_tearing);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LOG_WARN("FlipModel: exception probing tearing support");
+    }
+}
+
+void FlipModel_CheckTearingSupport(void* native_swapchain) {
     if (!native_swapchain) return;
+    if (s_tearing_checked.load(std::memory_order_acquire)) return;
 
     __try {
         auto* sc = static_cast<IDXGISwapChain*>(native_swapchain);
@@ -71,8 +98,10 @@ void FlipModel_CheckTearingSupport(void* native_swapchain) {
                                             &allow_tearing, sizeof(allow_tearing));
         factory5->Release();
 
-        if (SUCCEEDED(hr) && allow_tearing) {
-            s_tearing_supported.store(true, std::memory_order_relaxed);
+        const bool supported = SUCCEEDED(hr) && allow_tearing;
+        s_tearing_supported.store(supported, std::memory_order_release);
+        s_tearing_checked.store(true, std::memory_order_release);
+        if (supported) {
             LOG_INFO("FlipModel: DXGI factory supports ALLOW_TEARING");
         } else {
             LOG_INFO("FlipModel: DXGI factory does NOT support ALLOW_TEARING (hr=0x%08X, val=%d)",
@@ -84,10 +113,20 @@ void FlipModel_CheckTearingSupport(void* native_swapchain) {
 }
 
 bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
-                           uint32_t& buffer_count, bool& fullscreen_state) {
+                           uint32_t& buffer_count, bool& fullscreen_state,
+                           uint32_t samples, bool is_srgb) {
     s_applied.store(false, std::memory_order_relaxed);
 
     if (!g_config.flip_model_override) return false;
+
+    if (samples > 1 || is_srgb) {
+        LOG_INFO("FlipModel: skipping upgrade for incompatible backbuffer (samples=%u, srgb=%d)",
+                 samples, is_srgb ? 1 : 0);
+        return false;
+    }
+
+    const bool tearing_ok = !s_tearing_checked.load(std::memory_order_acquire) ||
+                            s_tearing_supported.load(std::memory_order_acquire);
 
     if (!IsUpgradableSwapEffect(swap_effect)) {
         LOG_INFO("FlipModel: swapchain already uses %s (buffers=%u, flags=0x%X), no override needed",
@@ -98,6 +137,10 @@ bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
         // Some games create flip model swapchains without this flag, which prevents
         // DXGI_PRESENT_ALLOW_TEARING from working in Present() calls.
         if (!(flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
+            if (!tearing_ok) {
+                LOG_INFO("FlipModel: DXGI factory lacks ALLOW_TEARING; leaving native flip model swapchain unchanged");
+                return false;
+            }
             flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
             LOG_INFO("FlipModel: added ALLOW_TEARING flag to existing flip model swapchain (flags: 0x%X)",
                      flags);
@@ -126,10 +169,11 @@ bool FlipModel_TryUpgrade(uint32_t& swap_effect, uint32_t& flags,
     if (buffer_count < 2)
         buffer_count = 2;
 
-    // Add ALLOW_TEARING flag for VRR support.
-    // This flag is required on the swapchain for DXGI_PRESENT_ALLOW_TEARING
-    // to work in Present() calls. Without it, VRR won't engage.
-    flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    // Add ALLOW_TEARING flag for VRR support when the DXGI factory supports it.
+    if (tearing_ok)
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    else
+        LOG_INFO("FlipModel: DXGI factory lacks ALLOW_TEARING; upgrading to FLIP_DISCARD without tearing flag");
 
     // Flip model is incompatible with exclusive fullscreen.
     // Force windowed mode — the game can still be borderless fullscreen.

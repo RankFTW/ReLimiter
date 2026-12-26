@@ -1013,6 +1013,40 @@ static PFN_Present1 LoadPresent1Original(PresentEntryKind kind, size_t slot) noe
     return reinterpret_cast<PFN_Present1>(ForwardOf(slot, true));
 }
 
+static void ApplyDxgiVSyncOverride(int mode, UINT game_interval, UINT game_flags,
+                                   bool allow_tearing_ok, bool is_present1,
+                                   UINT* out_interval, UINT* out_flags) noexcept {
+    UINT override_interval = game_interval;
+    UINT override_flags = game_flags;
+
+    if (mode == 1) {
+        override_interval = 0;
+        if (allow_tearing_ok) {
+            // Add ALLOW_TEARING if the swapchain supports it
+            override_flags |= DXGI_PRESENT_ALLOW_TEARING;
+            static std::atomic<bool> s_off_logged{false};
+            if (!s_off_logged.load(std::memory_order_relaxed) && !s_off_logged.exchange(true, std::memory_order_relaxed)) {
+                LOG_INFO("VSync: first %s with mode=off (interval=0, ALLOW_TEARING added, "
+                         "game_interval=%u, game_flags=0x%X)",
+                         is_present1 ? "present1" : "present", game_interval, game_flags);
+            }
+        } else {
+            static std::atomic<bool> s_off_skip_logged{false};
+            if (!s_off_skip_logged.load(std::memory_order_relaxed) && !s_off_skip_logged.exchange(true, std::memory_order_relaxed)) {
+                LOG_INFO("VSync: %s with mode=off skipped ALLOW_TEARING (dirty/scroll rects present)",
+                         is_present1 ? "present1" : "present");
+            }
+        }
+    } else if (mode == 2) {
+        override_interval = 1;
+        // Strip ALLOW_TEARING - incompatible with sync_interval > 0
+        override_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+    }
+
+    *out_interval = override_interval;
+    *out_flags = override_flags;
+}
+
 __declspec(noinline) static HRESULT PresentBody(
     PFN_Present original, bool vtable, size_t Slot, void* caller, IDXGISwapChain* self, uint64_t identity,
     UINT SyncInterval, UINT Flags, bool count_selected_entry) {
@@ -1033,21 +1067,7 @@ __declspec(noinline) static HRESULT PresentBody(
     UINT override_interval = SyncInterval;
     UINT override_flags = Flags;
     const int mode = s_vsync_mode.load(std::memory_order_acquire);
-
-    if (mode == 1) {
-        override_interval = 0;
-        // Add ALLOW_TEARING if the swapchain supports it
-        override_flags |= DXGI_PRESENT_ALLOW_TEARING;
-        static std::atomic<bool> s_off_logged{false};
-        if (!s_off_logged.load(std::memory_order_relaxed) && !s_off_logged.exchange(true, std::memory_order_relaxed)) {
-            LOG_INFO("VSync: first present with mode=off (interval=0, ALLOW_TEARING added, "
-                     "game_interval=%u, game_flags=0x%X)", SyncInterval, Flags);
-        }
-    } else if (mode == 2) {
-        override_interval = 1;
-        // Strip ALLOW_TEARING — incompatible with sync_interval > 0
-        override_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-    }
+    ApplyDxgiVSyncOverride(mode, SyncInterval, Flags, true, false, &override_interval, &override_flags);
 
     PresentTimelineCall timeline_call{};
     const bool capture_call = FrameTimeline_BeginPresentCall(
@@ -1111,18 +1131,19 @@ __declspec(noinline) static HRESULT PresentBody(
                          desc.SwapEffect, desc.Flags, desc.BufferCount, desc.Windowed);
             }
         }
+        const UINT retry_flags = Flags & ~DXGI_PRESENT_ALLOW_TEARING;
         capture_retry_attempt = capture_call && PreparePresentAttempt(
-            timeline_call, 1, 0, Flags, &retry_attempt);
+            timeline_call, 1, 0, retry_flags, &retry_attempt);
         // The retry is the final attempt: its P/E and span replace the first.
-        pacing_attempt = {0, Flags, capture_retry_attempt ? &retry_attempt : nullptr};
+        pacing_attempt = {0, retry_flags, capture_retry_attempt ? &retry_attempt : nullptr};
         if (capture_retry_attempt) {
             retry_attempt.p_qpc = pacing_attempt.p_qpc = CapturePresentQpc();
-            hr = InvokePresent(original, self, 0, Flags);
+            hr = InvokePresent(original, self, 0, retry_flags);
             retry_attempt.e_qpc = pacing_attempt.e_qpc = CapturePresentQpc();
         }
         else {
             if (pacing_attempt.Requested()) pacing_attempt.p_qpc = CapturePresentQpc();
-            hr = InvokePresent(original, self, 0, Flags);
+            hr = InvokePresent(original, self, 0, retry_flags);
             if (pacing_attempt.Requested()) pacing_attempt.e_qpc = CapturePresentQpc();
         }
     }
@@ -1296,6 +1317,16 @@ __declspec(noinline) static HRESULT Present1Body(
     NoteFirstPresentCall(true, vtable, Slot, reinterpret_cast<uint64_t>(self), native_handle, true, PresentFlags, caller);
     if (count_selected_entry) s_selected_vtable_entries.fetch_add(1, std::memory_order_relaxed);
 
+    s_game_sync_interval.store(SyncInterval, std::memory_order_relaxed);
+
+    UINT override_interval = SyncInterval;
+    UINT override_flags = PresentFlags;
+    const int mode = s_vsync_mode.load(std::memory_order_acquire);
+    const bool allow_tearing_ok = !PresentParameters ||
+        (PresentParameters->DirtyRectsCount == 0 && PresentParameters->pScrollRect == nullptr);
+    ApplyDxgiVSyncOverride(mode, SyncInterval, PresentFlags, allow_tearing_ok, true,
+                           &override_interval, &override_flags);
+
     PresentTimelineCall timeline_call{};
     const bool capture_call = FrameTimeline_BeginPresentCall(
         identity,
@@ -1303,10 +1334,10 @@ __declspec(noinline) static HRESULT Present1Body(
         &timeline_call, GpuPresent_RequiresReadiness());
     PresentTimelineSpan attempt{};
     const bool capture_attempt = capture_call && PreparePresentAttempt(
-        timeline_call, 0, SyncInterval, PresentFlags, &attempt);
+        timeline_call, 0, override_interval, override_flags, &attempt);
 
     PacingTelemetry_ResetGpuOutputAttribution();
-    NativeGateCall native_gate(GetNativeCallContext(identity), PresentFlags);
+    NativeGateCall native_gate(GetNativeCallContext(identity), override_flags);
     const bool early_readiness=GpuPresent_GetConfig().mode!=ReadyPresentMode::Off &&
         native_gate.trace.status==NativeGateStatus::Native;
     if(!early_readiness)NativeGate_Execute(&native_gate, identity);
@@ -1321,26 +1352,62 @@ __declspec(noinline) static HRESULT Present1Body(
         attempt.native_gate=native_gate.trace;
     }
     // fg_present_ahead: as in PresentBody.
-    if (!(PresentFlags & DXGI_PRESENT_TEST)) FgPresentOrder_BeforeNativePresent();
+    if (!(override_flags & DXGI_PRESENT_TEST)) FgPresentOrder_BeforeNativePresent();
     // A timeline span or telemetry consumer needs the native call's bracket.
-    PacingPresentAttempt pacing_attempt{SyncInterval, PresentFlags,
+    PacingPresentAttempt pacing_attempt{override_interval, override_flags,
         capture_attempt ? &attempt : nullptr};
     HRESULT result;
     if (capture_attempt) {
         attempt.p_qpc = pacing_attempt.p_qpc = CapturePresentQpc();
         result = InvokePresent1(
-            original, self, SyncInterval, PresentFlags, PresentParameters);
+            original, self, override_interval, override_flags, PresentParameters);
         attempt.e_qpc = pacing_attempt.e_qpc = CapturePresentQpc();
     }
     else {
         if (pacing_attempt.Requested()) pacing_attempt.p_qpc = CapturePresentQpc();
         result = InvokePresent1(
-            original, self, SyncInterval, PresentFlags, PresentParameters);
+            original, self, override_interval, override_flags, PresentParameters);
         if (pacing_attempt.Requested()) pacing_attempt.e_qpc = CapturePresentQpc();
     }
+
+    PresentTimelineSpan retry_attempt{};
+    bool capture_retry_attempt = false;
+    bool retried = false;
+
+    // If ALLOW_TEARING failed (swapchain doesn't support it), retry without
+    if (result == DXGI_ERROR_INVALID_CALL && mode == 1 &&
+        (override_flags & DXGI_PRESENT_ALLOW_TEARING)) {
+        retried = true;
+        static std::atomic<bool> s_tearing_fail_logged1{false};
+        if (!s_tearing_fail_logged1.load(std::memory_order_relaxed) && !s_tearing_fail_logged1.exchange(true, std::memory_order_relaxed)) {
+            LOG_WARN("VSync: Present1 DXGI_PRESENT_ALLOW_TEARING rejected (swapchain missing flag?), "
+                     "falling back to SyncInterval=0 without tearing");
+            DXGI_SWAP_CHAIN_DESC desc = {};
+            if (SUCCEEDED(ReadRejectedPresentDesc(self, &desc))) {
+                LOG_WARN("VSync: swapchain SwapEffect=%d, Flags=0x%X, BufferCount=%u, Windowed=%d",
+                         desc.SwapEffect, desc.Flags, desc.BufferCount, desc.Windowed);
+            }
+        }
+        const UINT retry_flags = PresentFlags & ~DXGI_PRESENT_ALLOW_TEARING;
+        capture_retry_attempt = capture_call && PreparePresentAttempt(
+            timeline_call, 1, 0, retry_flags, &retry_attempt);
+        pacing_attempt = {0, retry_flags, capture_retry_attempt ? &retry_attempt : nullptr};
+        if (capture_retry_attempt) {
+            retry_attempt.p_qpc = pacing_attempt.p_qpc = CapturePresentQpc();
+            result = InvokePresent1(
+                original, self, 0, retry_flags, PresentParameters);
+            retry_attempt.e_qpc = pacing_attempt.e_qpc = CapturePresentQpc();
+        }
+        else {
+            if (pacing_attempt.Requested()) pacing_attempt.p_qpc = CapturePresentQpc();
+            result = InvokePresent1(
+                original, self, 0, retry_flags, PresentParameters);
+            if (pacing_attempt.Requested()) pacing_attempt.e_qpc = CapturePresentQpc();
+        }
+    }
     pacing_attempt.result = result;
-    native_gate.Complete(result == S_OK, false);
-    readiness.Complete(result == S_OK, false);
+    native_gate.Complete(result == S_OK, retried);
+    readiness.Complete(result == S_OK, retried);
     PushPacingPresent(reinterpret_cast<uint64_t>(self), pacing_attempt, native_gate.trace, replaced);
     // fg_present_order: as in PresentBody.
     if (!(PresentFlags & DXGI_PRESENT_TEST)) FgPresentOrder_AfterNativePresent(result == S_OK);
@@ -2187,8 +2254,18 @@ static void VSync_InstallDXGIHooksImpl(void* native_swapchain) {
     // (ResolveNativeTargets), never on what another module's vtable or hook names in their slots.
     void** const vtable = *reinterpret_cast<void***>(sc);
     const uintptr_t live_present = reinterpret_cast<uintptr_t>(vtable[8]);
+    // Query IDXGISwapChain1 before touching slot 22: an 18-slot IDXGISwapChain-only proxy
+    // has no Present1 slot and faulting here would abort installing Present as well.
+    IDXGISwapChain1* sc1 = nullptr;
+    const bool has_sc1 = SUCCEEDED(sc->QueryInterface(
+            __uuidof(IDXGISwapChain1),
+            reinterpret_cast<void**>(&sc1))) && sc1;
+    const bool same_sc1 = has_sc1 && (static_cast<void*>(sc1) == static_cast<void*>(sc));
+    const uintptr_t live_present1 = same_sc1
+        ? reinterpret_cast<uintptr_t>(vtable[22])
+        : (has_sc1 ? reinterpret_cast<uintptr_t>((*reinterpret_cast<void***>(sc1))[22]) : 0);
     const NativeTargets targets = ResolveNativeTargets(reinterpret_cast<uintptr_t>(sc), live_present,
-                                                       reinterpret_cast<uintptr_t>(vtable[22]));
+                                                       same_sc1 ? live_present1 : 0);
     const bool carried = targets.carried;
     void* const present_addr = carried ? nullptr : targets.present;
     if (!carried) NoteNotImplementation(0, reinterpret_cast<uint64_t>(sc), live_present, present_addr);
@@ -2196,22 +2273,17 @@ static void VSync_InstallDXGIHooksImpl(void* native_swapchain) {
     s_diag_installed_object.store(reinterpret_cast<uint64_t>(sc), std::memory_order_relaxed);
     s_diag_installed_present.store(reinterpret_cast<uint64_t>(targets.present), std::memory_order_relaxed);
 
-    IDXGISwapChain1* sc1 = nullptr;
     void* present1_addr = nullptr;
     bool want_present1 = false;
-    if (SUCCEEDED(sc->QueryInterface(
-            __uuidof(IDXGISwapChain1),
-            reinterpret_cast<void**>(&sc1))) && sc1) {
+    if (has_sc1) {
         // The copy covers the interface pointer of `sc` itself; another interface pointer has its own vtable.
-        const bool same = static_cast<void*>(sc1) == static_cast<void*>(sc);
-        want_present1 = !(carried && same);
-        if (want_present1 && !same) {
-            const uintptr_t live_present1 = reinterpret_cast<uintptr_t>((*reinterpret_cast<void***>(sc1))[22]);
+        want_present1 = !(carried && same_sc1);
+        if (want_present1 && !same_sc1) {
             present1_addr = ResolveNativeTargets(reinterpret_cast<uintptr_t>(sc1), 0, live_present1).present1;
             NoteNotImplementation(1, reinterpret_cast<uint64_t>(sc1), live_present1, present1_addr);
         } else {
             present1_addr = targets.present1;
-            if (want_present1) NoteNotImplementation(1, reinterpret_cast<uint64_t>(sc), reinterpret_cast<uintptr_t>(vtable[22]), present1_addr);
+            if (want_present1) NoteNotImplementation(1, reinterpret_cast<uint64_t>(sc), live_present1, present1_addr);
         }
         s_diag_installed_present1.store(reinterpret_cast<uint64_t>(present1_addr), std::memory_order_relaxed);
         sc1->Release();
