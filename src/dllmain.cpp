@@ -268,6 +268,20 @@ static void on_destroy_swapchain(reshade::api::swapchain* sc, bool resize) {
     }
 }
 
+static bool IsSrgbFormat(reshade::api::format fmt) noexcept {
+    switch (fmt) {
+        case reshade::api::format::r8g8b8_unorm_srgb:
+        case reshade::api::format::b8g8r8_unorm_srgb:
+        case reshade::api::format::r8g8b8a8_unorm_srgb:
+        case reshade::api::format::r8g8b8x8_unorm_srgb:
+        case reshade::api::format::b8g8r8a8_unorm_srgb:
+        case reshade::api::format::b8g8r8x8_unorm_srgb:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // ── Fake Fullscreen: intercept exclusive fullscreen → borderless window ──
 // ── Flip Model Override: upgrade bitblt / FLIP_SEQUENTIAL → FLIP_DISCARD (DX11, D3D12) ──
 // ── DX9 VSync Override: modify sync_interval at swapchain creation/reset ──
@@ -312,9 +326,22 @@ static bool on_create_swapchain(reshade::api::device_api api, reshade::api::swap
 
     // Flip model override. D3D12 is always flip model; only its swap effect changes.
     if (api == reshade::api::device_api::d3d11) {
+        const bool was_fullscreen = desc.fullscreen_state;
+        const uint32_t samples = desc.back_buffer.texture.samples;
+        const bool is_srgb = IsSrgbFormat(desc.back_buffer.texture.format);
+        // ReShade dispatches create_swapchain before its native DXGI call. Its
+        // factory hook wraps the returned factory without loading add-ons.
+        if (g_config.flip_model_override && samples <= 1 && !is_srgb)
+            FlipModel_ProbeTearingSupport();
         if (FlipModel_TryUpgrade(desc.present_mode, desc.present_flags,
-                                  desc.back_buffer_count, desc.fullscreen_state)) {
+                                  desc.back_buffer_count, desc.fullscreen_state,
+                                  samples, is_srgb)) {
             modified = true;
+            if (!g_config.fake_fullscreen && was_fullscreen && !desc.fullscreen_state) {
+                HWND target = static_cast<HWND>(hwnd);
+                if (target)
+                    BackgroundTasks_Start(ApplyBorderlessTask, target);
+            }
         }
     } else if (api == reshade::api::device_api::d3d12) {
         if (FlipModel_TryUpgradeD3D12(desc.present_mode))
@@ -467,7 +494,8 @@ static void on_present_impl(reshade::api::command_queue* queue,
                                        sc->get_native(), false, SwapMgr_GetHWND());
 
                 // Check factory tearing support for flip model override
-                FlipModel_CheckTearingSupport(native);
+                if (api == ActiveAPI::DX11 && g_config.flip_model_override)
+                    FlipModel_CheckTearingSupport(native);
             }
         }
     }

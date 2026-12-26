@@ -1,20 +1,29 @@
 // Production flip_model.cpp tests (C++17, Windows): which DX11 and D3D12 swap effects the Flip
 // Model Override replaces with FLIP_DISCARD, the buffer count, tearing flag and fullscreen state it
-// writes back, and its Active/Native status. They do not create a swapchain, check the factory's
-// tearing support, or prove that a game runs with the upgraded descriptor; that needs a live game.
+// writes back, and its Active/Native status. Fake DXGI interfaces exercise the tearing cache.
 #include "flip_model.h"
 #include "config.h"
 #include "logger.h"
 
 #include <Windows.h>
 #include <dxgi.h>
+#include <dxgi1_5.h>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <process.h>
 
 Config g_config;
 void Log_Write(LogLevel, const char*, ...) {}
+
+static unsigned create_calls = 0;
+extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID iid, void** out) {
+    ++create_calls;
+    *out = nullptr;
+    return iid == __uuidof(IDXGIFactory5) ? E_NOINTERFACE : E_FAIL;
+}
 
 namespace {
 
@@ -34,8 +43,8 @@ struct Desc {
     bool fullscreen;
 };
 
-bool Upgrade(Desc* d) {
-    return FlipModel_TryUpgrade(d->swap_effect, d->flags, d->buffers, d->fullscreen);
+bool Upgrade(Desc* d, uint32_t samples = 1, bool is_srgb = false) {
+    return FlipModel_TryUpgrade(d->swap_effect, d->flags, d->buffers, d->fullscreen, samples, is_srgb);
 }
 
 void TestOffLeavesEverySwapEffect() {
@@ -120,14 +129,161 @@ void TestD3D12() {
     CHECK(FlipModel_IsNativeFlip());
 }
 
+void TestIncompatibleBackbuffersSkipped() {
+    g_config.flip_model_override = true;
+    Desc msaa{DXGI_SWAP_EFFECT_DISCARD, 0x2, 1, true};
+    CHECK(!Upgrade(&msaa, 4, false));
+    CHECK(msaa.swap_effect == DXGI_SWAP_EFFECT_DISCARD && msaa.flags == 0x2 && msaa.buffers == 1 && msaa.fullscreen);
+    CHECK(!FlipModel_WasApplied());
+
+    Desc srgb{DXGI_SWAP_EFFECT_SEQUENTIAL, 0x0, 2, true};
+    CHECK(!Upgrade(&srgb, 1, true));
+    CHECK(srgb.swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL && srgb.flags == 0x0 && srgb.buffers == 2 && srgb.fullscreen);
+    CHECK(!FlipModel_WasApplied());
+}
+
+static unsigned releases = 0;
+static ULONG STDMETHODCALLTYPE ReleaseFake(void*) { ++releases; return 1; }
+
+struct FakeFactory5 {
+    void** vptr;
+    BOOL allow_tearing;
+    unsigned calls = 0;
+    static HRESULT STDMETHODCALLTYPE CheckFeatureSupport(void* self, DXGI_FEATURE feature, void* data, UINT size) {
+        CHECK(feature == DXGI_FEATURE_PRESENT_ALLOW_TEARING && data && size == sizeof(BOOL));
+        auto* factory = static_cast<FakeFactory5*>(self);
+        ++factory->calls;
+        *static_cast<BOOL*>(data) = factory->allow_tearing;
+        return S_OK;
+    }
+};
+
+struct FakeAdapter {
+    void** vptr;
+    FakeFactory5* factory;
+    HRESULT result = E_FAIL;
+    unsigned calls = 0;
+    static HRESULT STDMETHODCALLTYPE GetParent(void* self, REFIID riid, void** out) {
+        if (riid == __uuidof(IDXGIFactory5) && out) {
+            auto* adapter = static_cast<FakeAdapter*>(self);
+            ++adapter->calls;
+            *out = SUCCEEDED(adapter->result) ? adapter->factory : nullptr;
+            return adapter->result;
+        }
+        return E_NOINTERFACE;
+    }
+};
+
+struct FakeDxgiDevice {
+    void** vptr;
+    FakeAdapter* adapter;
+    static HRESULT STDMETHODCALLTYPE GetAdapter(void* self, IDXGIAdapter** out) {
+        if (!out) return E_POINTER;
+        *out = reinterpret_cast<IDXGIAdapter*>(static_cast<FakeDxgiDevice*>(self)->adapter);
+        return S_OK;
+    }
+};
+
+struct FakeSwapChain {
+    void** vptr;
+    FakeDxgiDevice* device;
+    static HRESULT STDMETHODCALLTYPE GetDevice(void* self, REFIID riid, void** out) {
+        if (riid == __uuidof(IDXGIDevice) && out) {
+            *out = static_cast<FakeSwapChain*>(self)->device;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+};
+
+void TestTearing(bool supported, bool missing, bool probe) {
+    g_config.flip_model_override = false;
+    FlipModel_ProbeTearingSupport();
+    CHECK(create_calls == 0);
+    // Nullptr must not latch tearing support as checked.
+    FlipModel_CheckTearingSupport(nullptr);
+    g_config.flip_model_override = true;
+    Desc before_latch{DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, 2, true};
+    CHECK(Upgrade(&before_latch));
+    CHECK((before_latch.flags & kAllowTearing) != 0 && !before_latch.fullscreen);
+
+    // dxgi1_5.h: GetCreationFlags is slot 25, followed by two Factory4 methods.
+    void* factory_vt[29]{};
+    factory_vt[2] = reinterpret_cast<void*>(&ReleaseFake);
+    factory_vt[28] = reinterpret_cast<void*>(&FakeFactory5::CheckFeatureSupport);
+    FakeFactory5 factory{factory_vt, supported ? TRUE : FALSE};
+
+    // IDXGIAdapter inherits IDXGIObject: slot 6 is GetParent.
+    void* adapter_vt[12]{};
+    adapter_vt[2] = reinterpret_cast<void*>(&ReleaseFake);
+    adapter_vt[6] = reinterpret_cast<void*>(&FakeAdapter::GetParent);
+    FakeAdapter adapter{adapter_vt, &factory};
+
+    // IDXGIDevice inherits IDXGIObject: slot 7 is GetAdapter.
+    void* device_vt[12]{};
+    device_vt[2] = reinterpret_cast<void*>(&ReleaseFake);
+    device_vt[7] = reinterpret_cast<void*>(&FakeDxgiDevice::GetAdapter);
+    FakeDxgiDevice device{device_vt, &adapter};
+
+    // IDXGISwapChain inherits IDXGIDeviceSubObject: slot 7 is GetDevice.
+    void* sc_vt[18]{};
+    sc_vt[2] = reinterpret_cast<void*>(&ReleaseFake);
+    sc_vt[7] = reinterpret_cast<void*>(&FakeSwapChain::GetDevice);
+    FakeSwapChain sc{sc_vt, &device};
+
+    FlipModel_CheckTearingSupport(&sc); // transient GetParent failure
+    CHECK(adapter.calls == 1 && factory.calls == 0);
+    adapter.result = missing ? E_NOINTERFACE : S_OK;
+    if (probe) FlipModel_ProbeTearingSupport();
+    FlipModel_CheckTearingSupport(&sc);
+    FlipModel_CheckTearingSupport(&sc);
+    FlipModel_ProbeTearingSupport();
+    CHECK(create_calls == (probe ? 1u : 0u));
+    CHECK(adapter.calls == (probe ? 1u : 2u));
+    if (missing || probe)
+        CHECK(factory.calls == 0);
+    else
+        CHECK(factory.calls == 1);
+    CHECK(releases == 2 * adapter.calls + factory.calls);
+
+    // Native FLIP_DISCARD without ALLOW_TEARING stays untouched (fullscreen kept).
+    Desc native{DXGI_SWAP_EFFECT_FLIP_DISCARD, 0, 2, true};
+    if (supported) {
+        CHECK(Upgrade(&native));
+        CHECK(native.flags == kAllowTearing && !native.fullscreen && FlipModel_WasApplied());
+        return;
+    }
+    CHECK(!Upgrade(&native));
+    CHECK(native.flags == 0 && native.fullscreen && !FlipModel_WasApplied());
+
+    // DISCARD still upgrades to FLIP_DISCARD, without adding ALLOW_TEARING.
+    Desc upgraded{DXGI_SWAP_EFFECT_DISCARD, 0x2, 1, true};
+    CHECK(Upgrade(&upgraded));
+    CHECK(upgraded.swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD);
+    CHECK(upgraded.buffers == 2 && upgraded.flags == 0x2 && !upgraded.fullscreen);
+    CHECK(FlipModel_WasApplied());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Each definitive result lasts for the module lifetime. Isolate cases
+    // without adding a production reset path.
+    if (argc == 2) {
+        TestTearing(!std::strcmp(argv[1], "supported"), !std::strcmp(argv[1], "missing"),
+                    !std::strcmp(argv[1], "probe"));
+        return 0;
+    }
     TestOffLeavesEverySwapEffect();
     TestBitbltUpgrades();
     TestFlipSequentialUpgrades();  // before the FLIP_DISCARD case: native status is sticky
     TestFlipDiscardIsNative();
     TestD3D12();
+    TestIncompatibleBackbuffersSkipped();
+    TestTearing(false, false, false);
+    CHECK(_spawnl(_P_WAIT, argv[0], "flip_model", "supported", nullptr) == 0);
+    CHECK(_spawnl(_P_WAIT, argv[0], "flip_model", "missing", nullptr) == 0);
+    CHECK(_spawnl(_P_WAIT, argv[0], "flip_model", "probe", nullptr) == 0);
     std::puts("flip_model: all tests passed");
     return 0;
 }
