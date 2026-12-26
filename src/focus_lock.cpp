@@ -9,17 +9,23 @@
 #include <mutex>
 
 // Install/remove serialize writers. Window callbacks never take the writer lock.
-// Keep detached entries until a quiescent point, including on failed replacement.
+// Windows may already have dispatched a call that has not entered our proc.
+// Even a detached slot therefore belongs to its HWND for the module lifetime.
 struct WndProcSlot {
     std::atomic<HWND> hwnd{nullptr};
     std::atomic<WNDPROC> orig{nullptr};
     std::atomic<bool> in_chain{false};
 };
 
-static WndProcSlot s_wndproc_slots[32];
+static WndProcSlot s_wndproc_slots[64];
 static std::mutex s_focus_lock_mutex;
-static std::atomic<unsigned> s_readers{0};
 static std::atomic<HWND> s_hwnd{nullptr};
+static constexpr LRESULT kProbeMagic = 0x524C464C;
+
+static UINT ChainProbeMessage() {
+    static const UINT message = RegisterWindowMessageW(L"ReLimiter_FocusLock_Probe");
+    return message;
+}
 
 static WndProcSlot* FindSlot(HWND hwnd) noexcept {
     for (auto& slot : s_wndproc_slots)
@@ -27,7 +33,7 @@ static WndProcSlot* FindSlot(HWND hwnd) noexcept {
     return nullptr;
 }
 
-static HWND (WINAPI *s_orig_GetForegroundWindow)() = nullptr;
+static std::atomic<decltype(&GetForegroundWindow)> s_orig_GetForegroundWindow{nullptr};
 static HWND (WINAPI *s_orig_GetActiveWindow)() = nullptr;
 static HWND (WINAPI *s_orig_GetFocus)() = nullptr;
 static BOOL (WINAPI *s_orig_ClipCursor)(const RECT*) = nullptr;
@@ -37,7 +43,8 @@ static HWND WINAPI Hook_GetForegroundWindow() {
     const HWND hwnd = s_hwnd.load(std::memory_order_acquire);
     if (!callback.IsStopping() && hwnd)
         return hwnd;
-    return s_orig_GetForegroundWindow ? s_orig_GetForegroundWindow() : nullptr;
+    const auto original = s_orig_GetForegroundWindow.load(std::memory_order_acquire);
+    return original ? original() : nullptr;
 }
 
 static HWND WINAPI Hook_GetActiveWindow() {
@@ -61,8 +68,9 @@ static BOOL WINAPI Hook_ClipCursor(const RECT* lpRect) {
     // When focus lock is active and the real foreground window isn't ours,
     // release the cursor clip so the mouse can move to other monitors.
     const HWND hwnd = s_hwnd.load(std::memory_order_acquire);
-    if (!callback.IsStopping() && hwnd && s_orig_GetForegroundWindow) {
-        HWND real_fg = s_orig_GetForegroundWindow();
+    const auto foreground = s_orig_GetForegroundWindow.load(std::memory_order_acquire);
+    if (!callback.IsStopping() && hwnd && foreground) {
+        HWND real_fg = foreground();
         if (real_fg != hwnd) {
             // Window is actually unfocused — release clip
             return s_orig_ClipCursor ? s_orig_ClipCursor(nullptr) : FALSE;
@@ -72,13 +80,10 @@ static BOOL WINAPI Hook_ClipCursor(const RECT* lpRect) {
 }
 
 static LRESULT CALLBACK FocusLockWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    // Pin before lifecycle entry. Copy the proc before forwarding, including
-    // reentrant calls. Destruction needs the slot until forwarding completes.
-    s_readers.fetch_add(1);
     RuntimeCallbackGuard callback;
+    if (msg && msg == ChainProbeMessage()) return kProbeMagic;
     WndProcSlot* slot = FindSlot(hwnd);
     const WNDPROC original = slot ? slot->orig.load() : nullptr;
-    if (msg != WM_NCDESTROY) s_readers.fetch_sub(1);
     if (!callback.IsStopping() && hwnd == s_hwnd.load()) {
         if (msg == WM_ACTIVATEAPP && wParam == FALSE)
             return 0;
@@ -93,13 +98,25 @@ static LRESULT CALLBACK FocusLockWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     if (msg == WM_NCDESTROY) {
         if (slot) slot->in_chain.store(false);
         s_hwnd.compare_exchange_strong(hwnd, nullptr);
-        s_readers.fetch_sub(1);
     }
     return result;
 }
 
 void FocusLock_Install(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
+    // An overlay may have restored its predecessor, dropping us. Call out
+    // before taking either lock. A timeout cannot prove we were unlinked.
+    const UINT probe = ChainProbeMessage();
+    const auto* existing = FindSlot(hwnd);
+    LONG_PTR dropped_head = 0;
+    if (probe && existing && existing->in_chain.load()) {
+        const LONG_PTR head = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        DWORD_PTR reply = 0;
+        if (head && head != reinterpret_cast<LONG_PTR>(FocusLockWndProc) &&
+            SendMessageTimeoutW(hwnd, probe, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 20, &reply) &&
+            reply != kProbeMagic)
+            dropped_head = head;
+    }
     // The creates below need the install lock (the batch only takes it at its first enable), so the site holds it
     // as before. One batch: the four hooks are enabled by one MinHook freeze instead of four.
     HookInstallGuard install_lock;
@@ -111,6 +128,8 @@ void FocusLock_Install(HWND hwnd) {
     std::lock_guard<std::mutex> lock(s_focus_lock_mutex);
     if (s_hwnd.load() || !IsWindow(hwnd)) return;
     WndProcSlot* slot = FindSlot(hwnd);
+    if (dropped_head && slot == existing && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == dropped_head)
+        slot->in_chain.store(false);
     if (!slot || !slot->in_chain.load()) {
         const auto current = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
         if (!current || current == FocusLockWndProc) {
@@ -119,16 +138,6 @@ void FocusLock_Install(HWND hwnd) {
         }
         if (!slot) slot = FindSlot(nullptr);
         if (!slot) {
-            for (auto& candidate : s_wndproc_slots) {
-                // Sequential consistency pairs this check with callback entry.
-                // Check detachment first, then exclude pre-detach readers.
-                if (!candidate.in_chain.load() && !s_readers.load()) {
-                    slot = &candidate;
-                    break;
-                }
-            }
-        }
-        if (!slot || (slot->hwnd.load() && slot->orig.load() != current && s_readers.load())) {
             LOG_WARN("FocusLock: no safe WndProc slot for HWND %p", hwnd);
             return;
         }
@@ -150,9 +159,11 @@ void FocusLock_Install(HWND hwnd) {
     void* target_aw = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetActiveWindow");
     void* target_gf = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetFocus");
 
-    if (target_fg)
-        Hooks_CreateHook(target_fg, reinterpret_cast<void*>(Hook_GetForegroundWindow),
-                         reinterpret_cast<void**>(&s_orig_GetForegroundWindow));
+    void* foreground = nullptr;
+    if (target_fg && Hooks_CreateHook(target_fg, reinterpret_cast<void*>(Hook_GetForegroundWindow),
+                                      &foreground) == MH_OK && foreground)
+        s_orig_GetForegroundWindow.store(reinterpret_cast<decltype(&GetForegroundWindow)>(foreground),
+                                         std::memory_order_release);
     if (target_aw)
         Hooks_CreateHook(target_aw, reinterpret_cast<void*>(Hook_GetActiveWindow),
                          reinterpret_cast<void**>(&s_orig_GetActiveWindow));
@@ -195,9 +206,13 @@ void FocusLock_Remove() {
     // An outer subclass still calls us. Keep forwarding until destruction
     // or until we are again at the head and can restore our predecessor.
     if (slot && slot->in_chain.load() &&
-        GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(FocusLockWndProc) &&
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(slot->orig.load())))
-        slot->in_chain.store(false);
+        GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(FocusLockWndProc)) {
+        const auto prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(slot->orig.load()));
+        if (prev == reinterpret_cast<LONG_PTR>(FocusLockWndProc))
+            slot->in_chain.store(false);
+        else if (prev)
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev); // raced an outer subclass, restore its head
+    }
     LOG_INFO("FocusLock: removed");
 }
 
@@ -206,7 +221,6 @@ bool FocusLock_IsActive() {
 }
 
 HWND FocusLock_RealGetForegroundWindow() {
-    if (s_orig_GetForegroundWindow)
-        return s_orig_GetForegroundWindow();
-    return GetForegroundWindow();
+    const auto original = s_orig_GetForegroundWindow.load(std::memory_order_acquire);
+    return original ? original() : GetForegroundWindow();
 }

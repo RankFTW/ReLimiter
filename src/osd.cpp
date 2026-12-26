@@ -632,14 +632,16 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
 
     // Lazy install focus lock if enabled in config but not yet installed,
     // or re-install if the swapchain HWND has changed (DX11 launcher → game window).
-    // Remember failed attempts too. Retry only on a target change or toggle.
+    // Remember failures, but retry once if a previously active subclass vanished.
     static HWND s_focus_lock_hwnd = nullptr;
+    static bool s_focus_lock_was_active = false;
     if (g_config.focus_lock) {
         HWND hwnd = SwapMgr_GetHWND();
-        if (hwnd != s_focus_lock_hwnd) {
+        if (hwnd != s_focus_lock_hwnd || (s_focus_lock_was_active && !FocusLock_IsActive())) {
             if (FocusLock_IsActive()) FocusLock_Remove();
             if (hwnd) FocusLock_Install(hwnd);
             s_focus_lock_hwnd = hwnd;
+            s_focus_lock_was_active = FocusLock_IsActive();
         }
     }
 
@@ -1396,6 +1398,7 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
             } else {
                 FocusLock_Remove();
             }
+            s_focus_lock_was_active = FocusLock_IsActive();
         }
         if (FocusLock_IsActive()) {
             ImGui::SameLine();
