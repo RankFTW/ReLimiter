@@ -3075,6 +3075,125 @@ void TestDynamicMfgPassthroughPreservesObservedFgMode() {
     ReleaseStart();CHECK(OwnerShutdown());
 #endif
 }
+void TestNonFiniteValuesAndBomStrip() {
+    // Direct ValidateConfig checks for non-finite and out-of-range OSD floats.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float bad : {nan, inf, -inf}) {
+        g_config = {};
+        g_config.osd_opacity = bad;
+        g_config.osd_scale = bad;
+        g_config.osd_text_brightness = bad;
+        ValidateConfig();
+        CHECK(g_config.osd_opacity == 0.6f);
+        CHECK(g_config.osd_scale == 1.0f);
+        CHECK(g_config.osd_text_brightness == 1.0f);
+    }
+
+    // [FrameLimiter] INI parsing of nan/inf/-inf/0/-5/999.
+    for (const char* token : {"nan", "inf", "-inf"}) {
+        Reset(false, false, {{"config_version", "8"},
+                             {"osd_opacity", token},
+                             {"osd_scale", token},
+                             {"osd_text_brightness", token}});
+        CHECK(g_config.osd_opacity == 0.6f);
+        CHECK(g_config.osd_scale == 1.0f);
+        CHECK(g_config.osd_text_brightness == 1.0f);
+        ReleaseStart(); CHECK(OwnerShutdown());
+    }
+    Reset(false, false, {{"config_version", "8"},
+                         {"osd_opacity", "0"},
+                         {"osd_scale", "0"},
+                         {"osd_text_brightness", "0"}});
+    CHECK(g_config.osd_opacity == 0.0f && g_config.osd_scale == 0.5f && g_config.osd_text_brightness == 0.0f);
+    ReleaseStart(); CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"},
+                         {"osd_opacity", "-5"},
+                         {"osd_scale", "-5"},
+                         {"osd_text_brightness", "-5"}});
+    CHECK(g_config.osd_opacity == 0.0f && g_config.osd_scale == 0.5f && g_config.osd_text_brightness == 0.0f);
+    ReleaseStart(); CHECK(OwnerShutdown());
+
+    Reset(false, false, {{"config_version", "8"},
+                         {"osd_opacity", "999"},
+                         {"osd_scale", "999"},
+                         {"osd_text_brightness", "999"}});
+    CHECK(g_config.osd_opacity == 1.0f && g_config.osd_scale == 2.0f && g_config.osd_text_brightness == 1.0f);
+    ReleaseStart(); CHECK(OwnerShutdown());
+
+    // [OSD_Default_Preset] and [OSD_Preset_1] clamp finite and reset non-finite values.
+    const std::vector<std::pair<const char*, std::pair<float, float>>> cases = {
+        {"nan", {1.0f, 0.6f}},
+        {"inf", {1.0f, 0.6f}},
+        {"-inf", {1.0f, 0.6f}},
+        {"0", {0.5f, 0.0f}},
+        {"-5", {0.5f, 0.0f}},
+        {"999", {2.0f, 1.0f}},
+    };
+    for (const auto& c : cases) {
+        extra_seed = {
+            {shared_path, "OSD_Default_Preset", "name", "BadDef"},
+            {shared_path, "OSD_Default_Preset", "osd_x", c.first},
+            {shared_path, "OSD_Default_Preset", "osd_y", c.first},
+            {shared_path, "OSD_Default_Preset", "osd_scale", c.first},
+            {shared_path, "OSD_Default_Preset", "osd_opacity", c.first},
+            {shared_path, "OSD_Preset_1", "name", "BadSlot1"},
+            {shared_path, "OSD_Preset_1", "osd_x", c.first},
+            {shared_path, "OSD_Preset_1", "osd_y", c.first},
+            {shared_path, "OSD_Preset_1", "osd_scale", c.first},
+            {shared_path, "OSD_Preset_1", "osd_opacity", c.first},
+        };
+        Reset(false, false, {{"config_version", "8"}, {"shared_presets", "true"}});
+        CHECK(std::isfinite(OSDPreset_GetDefault().osd_x) && std::isfinite(OSDPreset_GetDefault().osd_y));
+        CHECK(g_config.osd_scale == c.second.first && g_config.osd_opacity == c.second.second);
+        const OSDPreset& slot1 = OSDPreset_GetSlot(0);
+        CHECK(std::isfinite(slot1.osd_x) && std::isfinite(slot1.osd_y));
+        CHECK(slot1.osd_scale == c.second.first && slot1.osd_opacity == c.second.second);
+        ReleaseStart(); CHECK(OwnerShutdown());
+    }
+
+    // Direct OSDPreset_ApplyToConfig defense-in-depth for non-finite fields.
+    OSDPreset direct{};
+    direct.occupied = true;
+    direct.osd_x = nan;
+    direct.osd_y = -inf;
+    direct.osd_scale = nan;
+    direct.osd_opacity = inf;
+    OSDPreset_ApplyToConfig(direct);
+    CHECK(std::isfinite(g_config.osd_x) && std::isfinite(g_config.osd_y));
+    CHECK(g_config.osd_scale == 1.0f && g_config.osd_opacity == 0.6f);
+
+    // Real temp-file test for StripUtf8BomIfPresent.
+    char temp_dir[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathA(MAX_PATH, temp_dir);
+    CHECK(temp_len > 0 && temp_len < MAX_PATH);
+    char temp_file[MAX_PATH] = {};
+    CHECK(GetTempFileNameA(temp_dir, "rlb", 0, temp_file) != 0);
+    const unsigned char content_with_bom[] = {
+        0xEF, 0xBB, 0xBF, '[', 'F', 'r', 'a', 'm', 'e', 'L', 'i', 'm', 'i', 't', 'e', 'r', ']', '\r', '\n'
+    };
+    {
+        std::FILE* wf = nullptr;
+        CHECK(fopen_s(&wf, temp_file, "wb") == 0 && wf);
+        CHECK(std::fwrite(content_with_bom, 1, sizeof(content_with_bom), wf) == sizeof(content_with_bom));
+        CHECK(std::fclose(wf) == 0);
+    }
+    CHECK(StripUtf8BomIfPresent(temp_file));
+    CHECK(!StripUtf8BomIfPresent(temp_file));  // already stripped -> no-op
+    {
+        std::FILE* rf = nullptr;
+        CHECK(fopen_s(&rf, temp_file, "rb") == 0 && rf);
+        unsigned char read_back[64] = {};
+        const size_t n = std::fread(read_back, 1, sizeof(read_back), rf);
+        std::fclose(rf);
+        CHECK(n == sizeof(content_with_bom) - 3);
+        CHECK(std::memcmp(read_back, content_with_bom + 3, n) == 0);
+    }
+    DeleteFileA(temp_file);
+    CHECK(!StripUtf8BomIfPresent(temp_file));  // missing file -> no-op
+}
+
 } // namespace config_test
 
 int main() {
@@ -3124,6 +3243,7 @@ int main() {
     TestStoppedEntryPointsDoNoIo();
     TestUiThemeValidationAndSave();
     TestDynamicMfgPassthroughPreservesObservedFgMode();
+    TestNonFiniteValuesAndBomStrip();
     TestImmutableCoalescingAndDestinations();
     TestBlockedIOTimeoutAndInFlightReplacement();
     TestFailedOnlyRetry(true, false);

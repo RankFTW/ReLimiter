@@ -256,26 +256,30 @@ static bool InitLocked(HMODULE hModule, LogLevel level, BreadcrumbVerdict* previ
         strncpy(exe_dir, exe_path, MAX_PATH - 1);
         char* slash = strrchr(exe_dir, '\\');
         if (slash) *(slash + 1) = '\0';
-        snprintf(path, sizeof(path), "%srelimiter_%s.log", exe_dir, s_process_name);
-        if (TryOpen(path)) goto opened;
+        const int path_len = snprintf(path, sizeof(path), "%srelimiter_%s.log", exe_dir, s_process_name);
+        if (path_len > 0 && static_cast<size_t>(path_len) < sizeof(path) && TryOpen(path)) goto opened;
     }
 
     // Try 2: next to the addon DLL
     {
         char dll_dir[MAX_PATH] = {};
-        GetModuleFileNameA(hModule, dll_dir, MAX_PATH);
-        char* slash = strrchr(dll_dir, '\\');
-        if (slash) *(slash + 1) = '\0';
-        snprintf(path, sizeof(path), "%srelimiter_%s.log", dll_dir, s_process_name);
-        if (TryOpen(path)) goto opened;
+        const DWORD dll_len = GetModuleFileNameA(hModule, dll_dir, MAX_PATH);
+        if (dll_len > 0 && dll_len < MAX_PATH) {
+            char* slash = strrchr(dll_dir, '\\');
+            if (slash) *(slash + 1) = '\0';
+            const int path_len = snprintf(path, sizeof(path), "%srelimiter_%s.log", dll_dir, s_process_name);
+            if (path_len > 0 && static_cast<size_t>(path_len) < sizeof(path) && TryOpen(path)) goto opened;
+        }
     }
 
     // Try 3: %TEMP%
     {
         char temp[MAX_PATH] = {};
-        GetTempPathA(MAX_PATH, temp);
-        snprintf(path, sizeof(path), "%srelimiter_%s.log", temp, s_process_name);
-        if (TryOpen(path)) goto opened;
+        const DWORD temp_len = GetTempPathA(MAX_PATH, temp);
+        if (temp_len > 0 && temp_len < MAX_PATH) {
+            const int path_len = snprintf(path, sizeof(path), "%srelimiter_%s.log", temp, s_process_name);
+            if (path_len > 0 && static_cast<size_t>(path_len) < sizeof(path) && TryOpen(path)) goto opened;
+        }
     }
 
     OutputDebugStringA("[relimiter] LOG INIT FAILED — could not open any log file\n");
@@ -286,11 +290,15 @@ opened:
     strncpy(s_log_path, path, MAX_PATH - 1);
     s_log_path[MAX_PATH - 1] = '\0';
     {
-        char header[512];
+        char header[1024];
         int n = snprintf(header, sizeof(header),
             "=== relimiter log [%s] (PID %lu) ===\r\nReLimiter %s (%s)\r\nLog: %s\r\n",
             exe_name, pid, RELIMITER_VERSION_STRING, sizeof(void*) == 8 ? "64-bit" : "32-bit", path);
-        if (n > 0) RawWrite(header, n);
+        if (n > 0) {
+            const int write_len = static_cast<size_t>(n) >= sizeof(header)
+                ? static_cast<int>(sizeof(header) - 1) : n;
+            RawWrite(header, write_len);
+        }
         RawFlush();
     }
     {
@@ -363,14 +371,16 @@ void Log_Write(LogLevel level, const char* fmt, ...) {
     int n = snprintf(line, sizeof(line), "[%10.3f] [%s] %s\r\n", ms, LevelTag(level), buf);
 
     if (n > 0) {
+        const int write_len = static_cast<size_t>(n) >= sizeof(line)
+            ? static_cast<int>(sizeof(line) - 1) : n;
         if (s_init_phase.load(std::memory_order_acquire)) {
             // During init: write directly for crash safety
             std::lock_guard<std::mutex> lock(s_mutex);
-            RawWrite(line, n);
+            RawWrite(line, write_len);
             RawFlush();
         } else {
             // After init: buffer for background flush
-            BufferedWrite(line, n);
+            BufferedWrite(line, write_len);
         }
     }
 

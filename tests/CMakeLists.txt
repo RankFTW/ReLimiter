@@ -1239,3 +1239,21 @@ add_test(NAME control_file COMMAND test_control_file)
 add_test(NAME external_pacing COMMAND test_external_pacing)
 add_test(NAME dxgi_display_source COMMAND test_dxgi_display_source)
 add_test(NAME pacing_sample_sources COMMAND test_pacing_sample_sources)
+
+add_executable(test_logger_bounds
+    test_logger_bounds.cpp
+    ${CMAKE_SOURCE_DIR}/src/logger.cpp
+    ${CMAKE_SOURCE_DIR}/src/startup_breadcrumb.cpp)
+set_target_properties(test_logger_bounds PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_include_directories(test_logger_bounds PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${RELIMITER_GENERATED_INCLUDE_DIR}
+    ${CMAKE_SOURCE_DIR}/deps/reshade/include)
+target_compile_definitions(test_logger_bounds PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    set_property(TARGET test_logger_bounds PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_logger_bounds PRIVATE /W4 /utf-8 /permissive-)
+endif()
+add_test(NAME logger_bounds COMMAND test_logger_bounds)
