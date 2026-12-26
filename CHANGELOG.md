@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.1.17
+
+### Fixes and stability
+
+- **Fixed DLSS Frame Generation crashes on game exit and fullscreen toggles.** Prevents `nvngx_dlssg.dll` crashes when closing DirectX 12 Frame Generation games and fullscreen toggle failures.
+- **VSync override now works on more DirectX games without breaking frame pacing.** Games using `Present1` now follow ReLimiter's VSync setting, and swapchains that do not support tearing fall back cleanly instead of retrying every frame.
+- **Safer DirectX 11 Flip Model Override.** Automatically skips incompatible MSAA and sRGB backbuffers, checks tearing support only when the option is enabled, and resizes upgraded fullscreen windows to borderless without breaking Fake Fullscreen or DirectX 9 fullscreen transitions.
+- **More reliable Keep Game Focused and Monitor Blackout.** Toggling Keep Game Focused no longer hitches or conflicts with third-party overlays, and Monitor Blackout now hides properly when you alt-tab (even with Keep Game Focused enabled) and won't pop up while the game is unfocused.
+- **Lower idle/failure overhead and safer timing.** Fixed-refresh VBlank tracking backs off cleanly when a monitor sleeps or disconnects, startup timer calibration is more accurate, and invalid display queries have been removed.
+- **Safer config, logging, and Native PCL handling.** Automatically handles UTF-8 BOMs from text editors in `relimiter.ini` and preset files, resets corrupt OSD values to safe defaults, guards long file paths and log lines, and fixes Native PCL retry/metadata edge cases and unmapped account SIDs in the permissions script.
+
+*(Co-authored with GS-ZeroHook)*
+
 ## 4.1.16
 
 ### Frame generation and OSD
