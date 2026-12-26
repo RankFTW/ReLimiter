@@ -225,14 +225,16 @@ using AvSetMmThreadPriority_fn = BOOL(WINAPI*)(HANDLE, int);
 using AvRevertMmThreadCharacteristics_fn = BOOL(WINAPI*)(HANDLE);
 
 static HANDLE s_mmcss_handle = nullptr;
-static DWORD  s_mmcss_thread_id = 0;
+static std::atomic<DWORD> s_mmcss_thread_id{0};
 static std::atomic<bool> s_mmcss_registered{false};
 
 // AVRT_PRIORITY_HIGH = 2
 static constexpr int AVRT_PRIORITY_HIGH_VAL = 2;
 
 static void RegisterPresentThreadMMCSS() {
+    // Latch the attempt even on failure. This path runs on every Present.
     if (s_mmcss_registered.load(std::memory_order_relaxed)) return;
+    if (s_mmcss_registered.exchange(true, std::memory_order_acq_rel)) return;
 
     HMODULE avrt = GetModuleHandleA("avrt.dll");
     if (!avrt) avrt = LoadLibraryA("avrt.dll");
@@ -254,25 +256,39 @@ static void RegisterPresentThreadMMCSS() {
 
     fnPri(h, AVRT_PRIORITY_HIGH_VAL);
     s_mmcss_handle = h;
-    s_mmcss_thread_id = GetCurrentThreadId();
-    s_mmcss_registered.store(true, std::memory_order_relaxed);
+    const DWORD owner = GetCurrentThreadId();
+    s_mmcss_thread_id.store(owner, std::memory_order_release);
     LOG_INFO("Hardening: Present thread %lu registered as MMCSS 'Games' (HIGH)",
-             s_mmcss_thread_id);
+             owner);
 }
 
 static void UnregisterPresentThreadMMCSS() {
-    if (!s_mmcss_handle) return;
+    const DWORD owner = s_mmcss_thread_id.load(std::memory_order_acquire);
+    if (!owner) return;
+
+    const DWORD current_tid = GetCurrentThreadId();
+    if (current_tid != owner) {
+        // Microsoft Learn requires AvRevertMmThreadCharacteristics on the registering thread.
+        LOG_WARN("Hardening: skipping cross-thread MMCSS revert (owner=%lu, current=%lu)",
+                 owner, current_tid);
+        return;
+    }
 
     HMODULE avrt = GetModuleHandleA("avrt.dll");
     if (!avrt) return;
 
     auto fnRevert = reinterpret_cast<AvRevertMmThreadCharacteristics_fn>(
         GetProcAddress(avrt, "AvRevertMmThreadCharacteristics"));
-    if (fnRevert)
-        fnRevert(s_mmcss_handle);
+    if (!fnRevert) return;
+    if (!fnRevert(s_mmcss_handle)) {
+        LOG_WARN("Hardening: AvRevertMmThreadCharacteristics failed err=%lu",
+                 GetLastError());
+        return;
+    }
 
     s_mmcss_handle = nullptr;
-    s_mmcss_registered.store(false, std::memory_order_relaxed);
+    s_mmcss_thread_id.store(0, std::memory_order_release);
+    s_mmcss_registered.store(false, std::memory_order_release);
 }
 
 // ══════════════════════════════════════════════════════════════

@@ -997,6 +997,24 @@ if(MSVC)
     target_compile_options(test_focus_lock PRIVATE /W4 /utf-8 /permissive-)
 endif()
 
+add_executable(test_vblank_and_tsc test_vblank_and_tsc.cpp)
+set_target_properties(test_vblank_and_tsc PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+)
+target_include_directories(test_vblank_and_tsc PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/deps/reshade/include
+)
+target_compile_definitions(test_vblank_and_tsc PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(test_vblank_and_tsc PRIVATE user32.lib gdi32.lib)
+if(MSVC)
+    set_property(TARGET test_vblank_and_tsc PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_vblank_and_tsc PRIVATE /W4 /utf-8 /permissive-)
+endif()
+
 add_executable(test_config_async test_config_async.cpp
     ${CMAKE_SOURCE_DIR}/src/pacing_resolver.cpp)
 add_executable(test_cross_thread_slot test_cross_thread_slot.cpp)
@@ -1259,3 +1277,4 @@ add_test(NAME external_pacing COMMAND test_external_pacing)
 add_test(NAME dxgi_display_source COMMAND test_dxgi_display_source)
 add_test(NAME pacing_sample_sources COMMAND test_pacing_sample_sources)
 add_test(NAME focus_lock COMMAND test_focus_lock)
+add_test(NAME vblank_and_tsc COMMAND test_vblank_and_tsc)
