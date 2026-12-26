@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 
+int Log_FormattedLength(int requested, size_t capacity) noexcept;
+
 // Standalone host stubs so LogLevel::Warn/Error forwarding via reshade::log::message
 // never dereferences a null ReShadeLogMessage function pointer.
 extern "C" __declspec(dllexport) bool ReShadeRegisterAddon(void*, uint32_t) { return false; }
@@ -26,20 +28,22 @@ void Check(bool cond, const char* expr, int line) {
 
 }  // namespace
 
-int main() {
+static void TestLogWrites() {
     Log_Init(nullptr, LogLevel::Info);
     const std::string log_path = Log_GetFilePath();
     CHECK(!log_path.empty());
 
     // Write oversized messages (4096 bytes) during init phase (direct RawWrite path).
-    std::string huge(4096, 'A');
-    Log_Write(LogLevel::Info, "%s", huge.c_str());
-    Log_Write(LogLevel::Warn, "%s", huge.c_str());
+    Log_Write(LogLevel::Info, "%s", std::string(4096, 'A').c_str());
+    Log_Write(LogLevel::Warn, "%s", std::string(4096, 'B').c_str());
 
     // End init phase so BufferedWrite path runs too.
     Log_EndInitPhase();
-    Log_Write(LogLevel::Info, "%s", huge.c_str());
-    Log_Write(LogLevel::Warn, "%s", huge.c_str());
+    Log_SetLevel(LogLevel::Warn); // lowering the level is rejected during synchronous init
+    CHECK(!Log_IsEnabled(LogLevel::Info));
+    Log_SetLevel(LogLevel::Info);
+    Log_Write(LogLevel::Info, "%s", std::string(4096, 'C').c_str());
+    Log_Write(LogLevel::Warn, "%s", std::string(4096, 'D').c_str());
 
     CHECK(Log_Shutdown());
     Breadcrumb_Mark(StartupStage::Closed);
@@ -55,9 +59,17 @@ int main() {
     }
     std::fclose(f);
 
-    CHECK(contents.find("=== relimiter log [") == 0);
-    CHECK(contents.find("ReLimiter ") != std::string::npos);
-    CHECK(contents.find("=== relimiter log closed ===") != std::string::npos);
+    CHECK(contents.find('\0') == std::string::npos);
+    size_t next = 0;
+    for (const char marker : {'A', 'B', 'C', 'D'}) {
+        const std::string payload(1023, marker);
+        const auto start = contents.find(payload);
+        CHECK(start != std::string::npos && start >= next);
+        CHECK(start == 0 || contents[start - 1] != marker);
+        CHECK(contents.compare(start + payload.size(), 2, "\r\n") == 0);
+        CHECK(contents.find(payload, start + 1) == std::string::npos);
+        next = start + payload.size() + 2;
+    }
 
     // Every line must stay within the 1200-byte logger buffer (never overread garbage).
     size_t pos = 0;
@@ -78,6 +90,18 @@ int main() {
         DeleteFileA((stem + ".prev.log").c_str());
     }
 
+}
+
+int main() {
+    CHECK(Log_FormattedLength(-1, 8) == 0);
+    CHECK(Log_FormattedLength(1, 0) == 0);
+    CHECK(Log_FormattedLength(6, 8) == 6);
+    CHECK(Log_FormattedLength(7, 8) == 7);
+    CHECK(Log_FormattedLength(8, 8) == 7);
+    CHECK(Log_FormattedLength(4096, 1024) == 1023);
+    CHECK(Log_FormattedLength(4096, 1200) == 1199);
+    TestLogWrites();
+    TestLogWrites();
     std::puts("logger_bounds: all tests passed");
     return 0;
 }

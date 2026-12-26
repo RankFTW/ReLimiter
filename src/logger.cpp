@@ -185,6 +185,12 @@ static double ElapsedMs() {
     return static_cast<double>(now.QuadPart - s_start_qpc.QuadPart) * s_qpc_freq_inv * 1000.0;
 }
 
+// snprintf returns the requested length, excluding the terminator, even on truncation.
+int Log_FormattedLength(int requested, size_t capacity) noexcept {
+    if (requested <= 0 || !capacity) return 0;
+    return static_cast<size_t>(requested) < capacity ? requested : static_cast<int>(capacity - 1);
+}
+
 static void RawWrite(const char* str, int len) {
     if (s_hfile == INVALID_HANDLE_VALUE) return;
     DWORD written = 0;
@@ -303,11 +309,7 @@ opened:
         int n = snprintf(header, sizeof(header),
             "=== relimiter log [%s] (PID %lu) ===\r\nReLimiter %s (%s)\r\nLog: %s\r\n",
             exe_name, pid, RELIMITER_VERSION_STRING, sizeof(void*) == 8 ? "64-bit" : "32-bit", path);
-        if (n > 0) {
-            const int write_len = static_cast<size_t>(n) >= sizeof(header)
-                ? static_cast<int>(sizeof(header) - 1) : n;
-            RawWrite(header, write_len);
-        }
+        if (n > 0) RawWrite(header, Log_FormattedLength(n, sizeof(header)));
         RawFlush();
     }
     {
@@ -379,9 +381,8 @@ void Log_Write(LogLevel level, const char* fmt, ...) {
     char line[1200];
     int n = snprintf(line, sizeof(line), "[%10.3f] [%s] %s\r\n", ms, LevelTag(level), buf);
 
-    if (n > 0) {
-        const int write_len = static_cast<size_t>(n) >= sizeof(line)
-            ? static_cast<int>(sizeof(line) - 1) : n;
+    const int write_len = Log_FormattedLength(n, sizeof(line));
+    if (write_len > 0) {
         if (s_init_phase.load(std::memory_order_acquire)) {
             // During init: write directly for crash safety
             std::lock_guard<std::mutex> lock(s_mutex);
