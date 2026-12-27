@@ -251,8 +251,8 @@ void ValidateConfig() {
     g_config.oled_care_idle_minutes = Clamp(g_config.oled_care_idle_minutes, 0, 120);
 
     // ── Window mode ──
-    static const char* window_modes[] = {"default", "borderless", "fullscreen"};
-    ValidateEnum(g_config.window_mode, window_modes, 3, "default");
+    static const char* window_modes[] = {"default", "borderless", "borderless_windowed", "fullscreen"};
+    ValidateEnum(g_config.window_mode, window_modes, 4, "default");
 
     // ── Background FPS ──
     if (g_config.background_fps != 0)
@@ -478,6 +478,7 @@ static void ReadConfigFile(HMODULE hModule) {
     g_config.ui_theme                = ReadINIInt(S, "ui_theme", kUiThemeReShade, P);  // clamped in ValidateConfig()
     g_config.osd_text_brightness     = static_cast<float>(ReadINIDouble(S, "osd_text_brightness", 1.0, P));
     g_config.window_mode             = ReadINIString(S, "window_mode", "default", P);
+    g_config.center_window           = ReadINIBool(S, "center_window", false, P);
     g_config.fake_fullscreen         = ReadINIBool(S, "fake_fullscreen", false, P);
     g_config.background_fps          = ReadINIInt(S, "background_fps", 30, P);
     g_config.fg_off_fps              = ReadINIInt(S, "fg_off_fps", 0, P);
@@ -676,6 +677,7 @@ static void WriteConfigSnapshot(const ConfigSaveSnapshot& snapshot) {
 
     // ── Screen ──
     WriteINIString(S, "window_mode", config.window_mode.c_str(), P);
+    WriteINIBool(S, "center_window", config.center_window, P);
     WriteINIBool(S, "fake_fullscreen", config.fake_fullscreen, P);
     WriteINIInt(S, "selected_monitor", config.selected_monitor, P);
     WriteINIBool(S, "focus_lock", config.focus_lock, P);

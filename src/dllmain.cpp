@@ -93,29 +93,155 @@ static void ReleaseRuntimeReference() noexcept {
     if (reference) FreeLibrary(reference);
 }
 
+static std::atomic<int> s_swapchain_bb_width{0};
+static std::atomic<int> s_swapchain_bb_height{0};
+
+void WindowMode_GetBackBufferSize(int* out_width, int* out_height) noexcept {
+    if (out_width) *out_width = s_swapchain_bb_width.load(std::memory_order_relaxed);
+    if (out_height) *out_height = s_swapchain_bb_height.load(std::memory_order_relaxed);
+}
+
+static void UpdateSwapchainBackBufferSize(reshade::api::swapchain* sc) noexcept {
+    if (!sc) return;
+    auto* device = sc->get_device();
+    if (!device || sc->get_back_buffer_count() == 0) return;
+    const auto bb = sc->get_back_buffer(0);
+    if (bb.handle == 0) return;
+    const auto desc = device->get_resource_desc(bb);
+    if (desc.texture.width > 0 && desc.texture.height > 0) {
+        s_swapchain_bb_width.store(static_cast<int>(desc.texture.width), std::memory_order_relaxed);
+        s_swapchain_bb_height.store(static_cast<int>(desc.texture.height), std::memory_order_relaxed);
+    }
+}
+
+static void ApplyWindowModeSync(HWND hwnd, WindowMode mode, bool center_window,
+                                const RECT* target_monitor_rc, bool center_only = false) {
+    if (RuntimeLifecycle_IsStopping() || !IsWindow(hwnd)) return;
+
+    RECT monitor_rc{};
+    if (target_monitor_rc) {
+        monitor_rc = *target_monitor_rc;
+    } else {
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfo(monitor, &info)) return;
+        monitor_rc = info.rcMonitor;
+    }
+
+    RECT wrc{};
+    RECT crc{};
+    GetWindowRect(hwnd, &wrc);
+    GetClientRect(hwnd, &crc);
+
+    const WindowBox mon_box{ monitor_rc.left, monitor_rc.top, monitor_rc.right, monitor_rc.bottom };
+    const WindowBox win_box{ wrc.left, wrc.top, wrc.right, wrc.bottom };
+
+    if (center_only && mode == WindowMode::Default) {
+        if (!center_window) return;
+        WindowPlacement placement{};
+        if (!ComputeCenterOnlyPlacement(mon_box, win_box, &placement)) return;
+        SetWindowPos(
+            hwnd,
+            nullptr,
+            placement.x,
+            placement.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        return;
+    }
+
+    // Prefer the swapchain's actual backbuffer size when available: games that
+    // launch in exclusive fullscreen (intercepted by Fake Fullscreen) create a
+    // full-monitor HWND even when rendering at a smaller resolution (e.g. 1440p on 4K).
+    int bb_w = 0, bb_h = 0;
+    WindowMode_GetBackBufferSize(&bb_w, &bb_h);
+    const int target_client_w = (bb_w > 0 && bb_h > 0) ? bb_w : (crc.right - crc.left);
+    const int target_client_h = (bb_w > 0 && bb_h > 0) ? bb_h : (crc.bottom - crc.top);
+
+    const WindowPlacement placement = ComputeWindowPlacement(
+        mode, center_window, mon_box, win_box,
+        target_client_w, target_client_h);
+
+    const uint32_t style = static_cast<uint32_t>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const uint32_t ex_style = static_cast<uint32_t>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+
+    if (mode == WindowMode::Default) {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(RestoreDefaultStyle(style)));
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    } else {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(StripBorderlessStyle(style)));
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(StripBorderlessExStyle(ex_style)));
+        HWND insert_after = (mode == WindowMode::Fullscreen) ? HWND_TOPMOST : HWND_NOTOPMOST;
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+void WindowMode_ApplyAsync(HWND hwnd, WindowMode mode, bool center_window,
+                           int delay_ms, const RECT* target_monitor_rc, bool center_only) {
+    if (!hwnd) return;
+    struct WindowModeTaskData {
+        HWND hwnd;
+        WindowMode mode;
+        bool center_window;
+        int delay_ms;
+        bool has_target_monitor;
+        RECT target_monitor_rc;
+        bool center_only;
+    };
+    auto* data = new (std::nothrow) WindowModeTaskData{
+        hwnd,
+        mode,
+        center_window,
+        delay_ms,
+        target_monitor_rc != nullptr,
+        target_monitor_rc ? *target_monitor_rc : RECT{},
+        center_only
+    };
+    if (!data) return;
+    if (!BackgroundTasks_Start(
+            [](LPVOID param) -> DWORD {
+                auto* d = static_cast<WindowModeTaskData*>(param);
+                if (d->delay_ms > 0) Sleep(static_cast<DWORD>(d->delay_ms));
+                ApplyWindowModeSync(
+                    d->hwnd,
+                    d->mode,
+                    d->center_window,
+                    d->has_target_monitor ? &d->target_monitor_rc : nullptr,
+                    d->center_only);
+                delete d;
+                return 0;
+            },
+            data)) {
+        delete data;
+    }
+}
+
 static DWORD WINAPI ApplyBorderlessTask(LPVOID context) {
     HWND hwnd = static_cast<HWND>(context);
     Sleep(100); // let swapchain creation/fullscreen transition finish
     if (RuntimeLifecycle_IsStopping() || !IsWindow(hwnd)) return 0;
 
-    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfo(monitor, &info)) return 0;
-    const RECT& area = info.rcMonitor;
-    const LONG style = GetWindowLong(hwnd, GWL_STYLE);
-    SetWindowLong(
-        hwnd,
-        GWL_STYLE,
-        style & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER));
-    SetWindowPos(
-        hwnd,
-        HWND_TOP,
-        area.left,
-        area.top,
-        area.right - area.left,
-        area.bottom - area.top,
-        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    const WindowMode cfg_mode = ParseWindowMode(g_config.window_mode.c_str());
+    const WindowMode mode = (cfg_mode == WindowMode::BorderlessWindowed)
+        ? WindowMode::BorderlessWindowed
+        : WindowMode::Borderless;
+    ApplyWindowModeSync(hwnd, mode, g_config.center_window, nullptr);
     return 0;
 }
 
@@ -232,10 +358,33 @@ static void on_init_swapchain(reshade::api::swapchain* sc, bool resize) {
         device ? TrailApiOf(api) : 0, sc ? sc->get_native() : 0, resize ? 1 : 0);
     try {
     SwapMgr_OnInitSwapchain(sc, resize);
+    UpdateSwapchainBackBufferSize(sc);
     const bool dxgi = api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12;
     void* window = sc && s_pending_borderless.window ? sc->get_hwnd() : nullptr;
-    if (s_borderless.OnInit(&s_pending_borderless, resize, IsDxgiApi(api) ? sc : nullptr, window))
+    const bool borderless_triggered =
+        s_borderless.OnInit(&s_pending_borderless, resize, IsDxgiApi(api) ? sc : nullptr, window);
+    if (borderless_triggered) {
         BackgroundTasks_Start(ApplyBorderlessTask, window);
+    } else if (sc && (g_config.window_mode != "default" || g_config.center_window)) {
+        HWND hwnd = static_cast<HWND>(sc->get_hwnd());
+        bool is_windowed = true;
+        if (IsDxgiApi(api)) {
+            auto* native = reinterpret_cast<IDXGISwapChain*>(sc->get_native());
+            BOOL exclusive = FALSE;
+            if (native && native->GetFullscreenState(&exclusive, nullptr) == S_OK && exclusive)
+                is_windowed = false;
+        }
+        if (hwnd && is_windowed) {
+            const WindowMode cfg_mode = ParseWindowMode(g_config.window_mode.c_str());
+            WindowMode_ApplyAsync(
+                hwnd,
+                cfg_mode,
+                g_config.center_window,
+                100,
+                nullptr,
+                cfg_mode == WindowMode::Default);
+        }
+    }
     if (api == reshade::api::device_api::d3d12) {
         StreamlineDiscovery_RecordBoundary({StreamlineBoundaryStage::InitSwapchain,
             sc->get_native(), 0, device->get_native(),
@@ -260,6 +409,10 @@ static void on_destroy_swapchain(reshade::api::swapchain* sc, bool resize) {
     RuntimeCallbackGuard callback;
     if (callback.IsStopping()) return;
     s_borderless.OnDestroy(sc, resize);
+    if (!resize) {
+        s_swapchain_bb_width.store(0, std::memory_order_relaxed);
+        s_swapchain_bb_height.store(0, std::memory_order_relaxed);
+    }
     const bool destroy_has_device = sc && sc->get_device();
     LifecycleTrail trail(TrailKind::DestroySwapchainEnter, TrailKind::DestroySwapchainLeave,
         destroy_has_device ? TrailApiOf(sc->get_device()->get_api()) : 0, sc ? sc->get_native() : 0, resize ? 1 : 0);
@@ -370,7 +523,8 @@ static bool on_set_fullscreen_state(reshade::api::swapchain* sc, bool fullscreen
 
         // Apply borderless window resize — same as swapchain creation path.
         // Games that create the swapchain windowed then call SetFullscreenState
-        // (e.g., RE Engine) need this to fill the monitor.
+        // (e.g., RE Engine) need this to fill the monitor (or match backbuffer in borderless_windowed).
+        UpdateSwapchainBackBufferSize(sc);
         HWND target = static_cast<HWND>(sc->get_hwnd());
         if (target)
             BackgroundTasks_Start(ApplyBorderlessTask, target);

@@ -384,7 +384,10 @@ Use the display dropdown to move the game to another monitor. The selection is s
 |------|--------------|
 | **Default** | Restores the game's normal window style. |
 | **Borderless** | Removes borders and fills the selected screen. |
+| **Borderless Windowed** | Removes borders while keeping the game's current resolution (useful for playing at a smaller resolution such as 1440p on a 4K display). |
 | **Fullscreen** | Uses a borderless, topmost window. |
+
+Enable **Center Window** to center the game window on its monitor automatically (including after in-game resolution changes).
 
 ### Fake Fullscreen
 
@@ -627,7 +630,8 @@ Keys removed by earlier versions are dropped the same way: `pacing_method`, `smo
 
 | Key | Default | Values / purpose |
 |-----|---------|------------------|
-| `window_mode` | default | `default`, `borderless`, `fullscreen` |
+| `window_mode` | default | `default`, `borderless`, `borderless_windowed`, `fullscreen` |
+| `center_window` | false | Center the game window on its monitor |
 | `fake_fullscreen` | false | Convert exclusive-fullscreen requests to borderless |
 | `selected_monitor` | 0 | 0 leaves display selection unchanged |
 | `focus_lock` | false | Keep the game from reacting to focus loss |

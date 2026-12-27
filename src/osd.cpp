@@ -154,15 +154,38 @@ static void RefreshMonitorList() {
 static void MoveWindowToMonitor(int idx) {
     HWND hwnd = SwapMgr_GetHWND();
     if (!hwnd || idx < 0 || idx >= s_monitor_count) return;
-    struct MoveData { HWND hwnd; RECT rc; };
-    auto* data = new (std::nothrow) MoveData{ hwnd, s_monitors[idx].rc };
+    const WindowMode mode = ParseWindowMode(g_config.window_mode.c_str());
+    const bool center = g_config.center_window;
+    struct MoveData { HWND hwnd; RECT rc; WindowMode mode; bool center; };
+    auto* data = new (std::nothrow) MoveData{ hwnd, s_monitors[idx].rc, mode, center };
     if (!data) return;
     if (!BackgroundTasks_Start([](LPVOID param) -> DWORD {
             auto* d = static_cast<MoveData*>(param);
             RECT& rc = d->rc;
+            int x = rc.left;
+            int y = rc.top;
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
-            SetWindowPos(d->hwnd, nullptr, rc.left, rc.top, w, h,
+            if (d->mode == WindowMode::BorderlessWindowed || d->center) {
+                RECT wrc{};
+                RECT crc{};
+                GetWindowRect(d->hwnd, &wrc);
+                GetClientRect(d->hwnd, &crc);
+                int bb_w = 0, bb_h = 0;
+                WindowMode_GetBackBufferSize(&bb_w, &bb_h);
+                const int target_w = (bb_w > 0 && bb_h > 0) ? bb_w : (crc.right - crc.left);
+                const int target_h = (bb_w > 0 && bb_h > 0) ? bb_h : (crc.bottom - crc.top);
+                const WindowBox mon_box{ rc.left, rc.top, rc.right, rc.bottom };
+                const WindowBox win_box{ wrc.left, wrc.top, wrc.right, wrc.bottom };
+                const WindowPlacement p = ComputeWindowPlacement(
+                    d->mode, d->center, mon_box, win_box,
+                    target_w, target_h);
+                x = d->center ? p.x : rc.left;
+                y = d->center ? p.y : rc.top;
+                w = p.width;
+                h = p.height;
+            }
+            SetWindowPos(d->hwnd, nullptr, x, y, w, h,
                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             Sleep(100);
             if (!RuntimeLifecycle_IsStopping()) {
@@ -1281,73 +1304,45 @@ static void DrawSettingsImpl(reshade::api::effect_runtime* runtime, bool editabl
 
         ImGui::Spacing();
 
-        // Window mode combo: Default / Borderless / Fullscreen
-        const char* mode_labels[] = {"Default", "Borderless", "Fullscreen"};
-        int current_mode = 0;
-        if (g_config.window_mode == "borderless") current_mode = 1;
-        else if (g_config.window_mode == "fullscreen") current_mode = 2;
+        // Window mode combo: Default / Borderless / Borderless Windowed / Fullscreen
+        const char* mode_labels[] = {"Default", "Borderless", "Borderless Windowed", "Fullscreen"};
+        const WindowMode parsed_mode = ParseWindowMode(g_config.window_mode.c_str());
+        int current_mode = static_cast<int>(parsed_mode);
 
         if (ImGui::BeginCombo("Window Mode", mode_labels[current_mode])) {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 4; i++) {
                 bool selected = (current_mode == i);
                 if (ImGui::Selectable(mode_labels[i], selected)) {
                     if (i != current_mode) {
+                        const WindowMode next_mode = static_cast<WindowMode>(i);
+                        g_config.window_mode = WindowModeToString(next_mode);
+                        config_dirty = true;
                         HWND hwnd = SwapMgr_GetHWND();
                         if (hwnd) {
-                            const char* mode_str[] = {"default", "borderless", "fullscreen"};
-                            g_config.window_mode = mode_str[i];
-                            config_dirty = true;
-
-                            struct WMData { HWND hwnd; int mode; };
-                            auto* data = new (std::nothrow) WMData{ hwnd, i };
-                            if (data && !BackgroundTasks_Start(
-                                    [](LPVOID param) -> DWORD {
-                                        auto* d = static_cast<WMData*>(param);
-                                        HMONITOR hmon = MonitorFromWindow(
-                                            d->hwnd, MONITOR_DEFAULTTONEAREST);
-                                        MONITORINFO mi = {};
-                                        mi.cbSize = sizeof(mi);
-                                        GetMonitorInfo(hmon, &mi);
-                                        RECT& rc = mi.rcMonitor;
-                                        int w = rc.right - rc.left;
-                                        int h = rc.bottom - rc.top;
-
-                                        if (d->mode == 0) {
-                                            LONG style = GetWindowLong(d->hwnd, GWL_STYLE);
-                                            style |= (WS_CAPTION | WS_THICKFRAME | WS_BORDER);
-                                            SetWindowLong(d->hwnd, GWL_STYLE, style);
-                                            SetWindowPos(d->hwnd, nullptr,
-                                                rc.left + 20, rc.top + 20,
-                                                w - 40, h - 40,
-                                                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                                        } else if (d->mode == 1) {
-                                            LONG style = GetWindowLong(d->hwnd, GWL_STYLE);
-                                            SetWindowLong(d->hwnd, GWL_STYLE,
-                                                style & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER));
-                                            SetWindowPos(d->hwnd, HWND_TOP,
-                                                rc.left, rc.top, w, h,
-                                                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                                        } else if (d->mode == 2) {
-                                            LONG style = GetWindowLong(d->hwnd, GWL_STYLE);
-                                            SetWindowLong(d->hwnd, GWL_STYLE,
-                                                style & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER));
-                                            SetWindowPos(d->hwnd, HWND_TOPMOST,
-                                                rc.left, rc.top, w, h,
-                                                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                                        }
-                                        delete d;
-                                        return 0;
-                                    },
-                                    data)) {
-                                delete data;
-                            }
+                            WindowMode_ApplyAsync(hwnd, next_mode, g_config.center_window);
                         }
                     }
                 }
             }
             ImGui::EndCombo();
         }
-        HelpTip("Default restores the game's normal window. Borderless removes borders and fills the screen. Fullscreen does the same but keeps the window topmost.");
+        HelpTip("Default restores the game's normal window. Borderless removes borders and fills the screen. "
+                "Borderless Windowed removes borders while keeping the game's resolution. "
+                "Fullscreen fills the screen and keeps the window topmost.");
+
+        ImGui::Spacing();
+        if (ImGui::Checkbox("Center Window", &g_config.center_window)) {
+            config_dirty = true;
+            HWND hwnd = SwapMgr_GetHWND();
+            if (hwnd) {
+                const WindowMode mode = ParseWindowMode(g_config.window_mode.c_str());
+                WindowMode_ApplyAsync(hwnd, mode, g_config.center_window, 0, nullptr,
+                                      mode == WindowMode::Default);
+            }
+        }
+        HelpTip("Center the game window on its monitor. Useful with Borderless Windowed "
+                "(for example, playing at 1440p centered on a 4K display). "
+                "Re-centers automatically when the game changes resolution.");
 
         ImGui::Spacing();
         if (ImGui::Checkbox("Fake Fullscreen", &g_config.fake_fullscreen)) config_dirty = true;

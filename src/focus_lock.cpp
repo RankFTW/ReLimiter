@@ -102,12 +102,17 @@ static LRESULT CALLBACK FocusLockWndProcSlot(HWND hwnd, UINT msg, WPARAM wParam,
     }
     if (!callback.IsStopping() && s_installed.load() && Index == s_active_slot.load(std::memory_order_acquire) &&
         hwnd == s_hwnd.load(std::memory_order_acquire)) {
-        if (msg == WM_ACTIVATEAPP && wParam == FALSE)
+        if ((msg == WM_ACTIVATEAPP && wParam == FALSE) ||
+            (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) ||
+            msg == WM_KILLFOCUS) {
+            // Release any active cursor clip when the user actually Alt-Tabs away;
+            // swallowing the focus-loss message otherwise leaves the game's clip active.
+            if (const auto original_clip = s_orig_ClipCursor.load(std::memory_order_acquire))
+                original_clip(nullptr);
+            else
+                ClipCursor(nullptr);
             return 0;
-        if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
-            return 0;
-        if (msg == WM_KILLFOCUS)
-            return 0;
+        }
     }
     const LRESULT result = CallWindowProcW(slot.orig.load(), hwnd, msg, wParam, lParam);
     if (msg == WM_NCDESTROY) {

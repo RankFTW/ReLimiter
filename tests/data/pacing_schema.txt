@@ -532,7 +532,7 @@ flip_ready 1 before
 flip_ready 2 by_release
 flip_ready 3 after
 
-# The 88 keys of the [FrameLimiter] section (retired keys are not listed: the build neither reads nor writes them).
+# The 89 keys of the [FrameLimiter] section (retired keys are not listed: the build neither reads nor writes them).
 config_key target_fps
 config_key background_fps
 config_key fg_off_fps
@@ -540,6 +540,7 @@ config_key vsync_mode
 config_key enforcement_marker
 config_key initial_wake_guard_us
 config_key window_mode
+config_key center_window
 config_key fake_fullscreen
 config_key selected_monitor
 config_key focus_lock
