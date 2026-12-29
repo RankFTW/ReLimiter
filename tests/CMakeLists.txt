@@ -1043,10 +1043,12 @@ target_include_directories(test_gpu_readiness PRIVATE ${CMAKE_SOURCE_DIR}/deps/r
 target_compile_definitions(test_gpu_readiness PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(RELIMITER_64BIT)
     target_sources(test_gpu_readiness PRIVATE ${CMAKE_SOURCE_DIR}/src/gpu_readiness_d3d12_queue.cpp
+        ${CMAKE_SOURCE_DIR}/src/feedback_device_identity.cpp
         ${CMAKE_SOURCE_DIR}/src/frame_plan.cpp)
     add_executable(test_gpu_readiness_warp test_gpu_readiness_warp.cpp
         ${CMAKE_SOURCE_DIR}/src/gpu_readiness.cpp
-        ${CMAKE_SOURCE_DIR}/src/gpu_readiness_d3d12_queue.cpp)
+        ${CMAKE_SOURCE_DIR}/src/gpu_readiness_d3d12_queue.cpp
+        ${CMAKE_SOURCE_DIR}/src/feedback_device_identity.cpp)
     set_target_properties(test_gpu_readiness_warp PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_include_directories(test_gpu_readiness_warp PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_compile_definitions(test_gpu_readiness_warp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

@@ -1,4 +1,5 @@
 #include "gpu_readiness_d3d12_queue.h"
+#include "feedback_device_identity.h"
 #include "gpu_queue_probe.h"
 #include "streamline_queue_hooks.h"
 #include <cstring>
@@ -299,14 +300,16 @@ bool GpuReadinessQueue_Release(GpuReadinessQueue* queue) noexcept {
 
 bool GpuReadinessQueue_MatchesDevice(ID3D12CommandQueue* queue, IUnknown* expected) noexcept {
     if(!queue || !expected)return false;
-    IUnknown* actual_identity=nullptr;IUnknown* expected_identity=nullptr;
-    bool matches=false;
+    IUnknown* actual_raw=nullptr;
+    bool got_actual=false;
     __try {
-        matches=SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&actual_identity))) && actual_identity &&
-            SUCCEEDED(expected->QueryInterface(IID_PPV_ARGS(&expected_identity))) && expected_identity &&
-            actual_identity==expected_identity;
-    } __except(EXCEPTION_EXECUTE_HANDLER) {matches=false;}
+        got_actual=SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&actual_raw))) && actual_raw;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {got_actual=false;}
+    IUnknown* actual_identity=got_actual ? DeviceIdentity_AcquireCanonicalOfNative(actual_raw) : nullptr;
+    IUnknown* expected_identity=DeviceIdentity_AcquireCanonicalOfNative(expected);
+    const bool matches=actual_identity && expected_identity && actual_identity==expected_identity;
+    const bool raw_released=Release(actual_raw);
     const bool actual_released=Release(actual_identity);
     const bool expected_released=Release(expected_identity);
-    return matches && actual_released && expected_released;
+    return matches && raw_released && actual_released && expected_released;
 }

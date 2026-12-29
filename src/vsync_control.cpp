@@ -732,8 +732,11 @@ static std::atomic<uint32_t> s_copy_changes{0}; // copies installed or adopted (
 static vtable_copy::FallbackCounter s_fallback;
 #ifdef _WIN64
 // The alias has its own generation-qualified coverage, independent of the lifetime inline one-shot.
-// Low six bits: misses since the last output, or kBaseSeen when B ran since the last finish.
+// Bits 0..5: misses since the last output, or kBaseSeen when B ran since the last finish.
+// Bit 6: latched once B's Present/Present1 detour actually ran in this binding's lifetime.
 static constexpr uint64_t kBaseSeen = 63;
+static constexpr uint64_t kBaseEverSeen = 1ull << 6;
+static constexpr uint64_t kBaseStateMask = kBaseEverSeen | kBaseSeen;
 static std::atomic<uint64_t> s_base_health{0}, s_base_retry{0};
 #endif
 // Publishes the fallback's selected identity (0: the selected object carries no copy): a new generation, the run
@@ -1174,10 +1177,10 @@ __declspec(noinline) static HRESULT PresentBody(
 
 #ifdef _WIN64
 static bool BeginBaseScope(const StreamlineBaseBinding& b, UINT flags, uint64_t* generation) noexcept {
-    const uint64_t epoch = b.revision << 6;
+    const uint64_t epoch = b.revision << 7;
     auto health = s_base_health.load(std::memory_order_relaxed);
-    while ((health & ~kBaseSeen) == epoch && (health & kBaseSeen) < vtable_copy::FallbackCounter::kScopes &&
-           !s_base_health.compare_exchange_weak(health, epoch | kBaseSeen, std::memory_order_relaxed)) {}
+    while ((health & ~kBaseStateMask) == epoch && (health & kBaseSeen) < vtable_copy::FallbackCounter::kScopes &&
+           !s_base_health.compare_exchange_weak(health, epoch | kBaseEverSeen | kBaseSeen, std::memory_order_relaxed)) {}
     if (flags & DXGI_PRESENT_TEST) return false;
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) && s_base_retry.load(std::memory_order_relaxed) == ((b.revision << 1) | 1))
         return false; // one output event, but each native body runs; this retry owns no TLS scope
@@ -1598,7 +1601,7 @@ static void PublishExpected(uintptr_t object, uintptr_t vptr) noexcept {
 // inside a module's image or is a foreign vtable seen before, or when the history is full: the inline patch alone
 // stays the Present entry then (logged). Every module that supplies a callable entry of slots 0 to 40 is pinned
 // before the copy is published, and so is the module of the class vtable (the detours read its slots 8 and 22).
-static bool InstallCopyLocked(VtableBinding& binding, uintptr_t vptr, const char* why) noexcept {
+static bool InstallCopyLocked(VtableBinding& binding, uintptr_t vptr, const char* why, bool output_alias = false) noexcept {
     // The binding keeps the identity of a copy it installed before (copy_vptr, and the vptr that copy replaced)
     // through a refused attempt; only a binding that never had one records the vptr it examined.
     if (binding.copy_vptr == 0) binding.replaced_vptr = vptr;
@@ -1676,8 +1679,8 @@ static bool InstallCopyLocked(VtableBinding& binding, uintptr_t vptr, const char
     const vtable_copy::Record* record = s_records.Get(index);
     if (!record) return false;
     // On Streamline's proxy (ReShade above Streamline) the FG route's proxy check must know the copy before any
-    // Present can show it.
-    StreamlineProxy_NoteVtableCopy(record->original_vptr, record->CopyVptr());
+    // Present can show it. An output alias sits below Streamline's proxy and is never the proxy class itself.
+    if (!output_alias) StreamlineProxy_NoteVtableCopy(record->original_vptr, record->CopyVptr());
     if (!CompareExchangeVptr(binding.object, vptr, record->CopyVptr())) {
         // Another thread or module wrote the vptr between the read and the exchange; the present event
         // judges the vptr it finds, no retry here.
@@ -1794,7 +1797,7 @@ static bool ReconcileLocked(uintptr_t object, uintptr_t vptr, bool selected, boo
             AdoptCopyLocked(*binding, own, why);
             installed = true;
         } else {
-            installed = InstallCopyLocked(*binding, vptr, output_alias ? why : selected ? "selected" : "present event, no copy yet");
+            installed = InstallCopyLocked(*binding, vptr, output_alias ? why : selected ? "selected" : "present event, no copy yet", output_alias);
         }
     } else {
         if (selected) binding->reinstalls = 0; // a selection is a new lifetime of the address
@@ -1809,7 +1812,7 @@ static bool ReconcileLocked(uintptr_t object, uintptr_t vptr, bool selected, boo
                     ++binding->reinstalls;
                     s_vptr_restored.fetch_add(1, std::memory_order_relaxed);
                     binding->left_alone = false;
-                    installed = InstallCopyLocked(*binding, vptr, selected ? "selected again" : "present event, original back");
+                    installed = InstallCopyLocked(*binding, vptr, selected ? "selected again" : "present event, original back", output_alias);
                 } else {
                     static std::atomic<bool> logged{false};
                     if (!logged.exchange(true, std::memory_order_relaxed))
@@ -1837,7 +1840,7 @@ static bool ReconcileLocked(uintptr_t object, uintptr_t vptr, bool selected, boo
             }
         } else if (!(binding->left_alone && !selected)) {
             // Never had our copy and the vptr changed: a first copy over what it has now.
-            installed = InstallCopyLocked(*binding, vptr, selected ? "selected, vptr changed" : "present event, vptr changed");
+            installed = InstallCopyLocked(*binding, vptr, selected ? "selected, vptr changed" : "present event, vptr changed", output_alias);
         }
     }
     if (output_alias) {
@@ -1871,11 +1874,76 @@ static bool RestoreVptrLocked(const VtableBinding& binding) noexcept {
 }
 
 #ifdef _WIN64
-// Protected by the vtable lock. slGetNativeInterface, queue discovery and Release run OUTSIDE it.
+// Protected by the vtable lock. QueryInterface, slGetNativeInterface, queue discovery and Release run OUTSIDE it.
+struct OutputAliasRefusal {
+    static constexpr uint8_t kMaxNeverSeenBases = 2;
+    static constexpr uint8_t kMaxInvalidBases = 2;
+    uint64_t alias = 0, proxy = 0;
+    uint64_t last_seen_refused = 0; // base that ran BeginBaseScope before missing 32 scopes
+    uint64_t never_seen_bases[kMaxNeverSeenBases]{};
+    uint8_t never_seen_count = 0;
+    uint8_t invalid_base_count = 0;
+    bool proxy_refused = false;
+    bool Contains(uint64_t b) const noexcept {
+        if (!b) return false;
+        if (b == last_seen_refused) return true;
+        for (uint8_t i = 0; i < never_seen_count && i < kMaxNeverSeenBases; ++i)
+            if (never_seen_bases[i] == b) return true;
+        return false;
+    }
+    void Fill(OutputAliasRefused* out) const noexcept {
+        if (!out) return;
+        *out = {};
+        if (last_seen_refused) out->bases[out->count++] = last_seen_refused;
+        for (uint8_t i = 0; i < never_seen_count && i < kMaxNeverSeenBases && out->count < 3; ++i)
+            if (never_seen_bases[i] && never_seen_bases[i] != last_seen_refused)
+                out->bases[out->count++] = never_seen_bases[i];
+    }
+};
 static uint64_t s_alias_ticket = 0, s_alias_selection = 0;
 static uint64_t s_probe_proxy = 0, s_next_probe_ms = 0; // includes an outstanding resolver before a base is known
 static std::atomic<uint64_t> s_alias_owner{0}; // resolving, pending, published or refused
-static StreamlineBaseBinding s_output_binding{}, s_refused_binding{}; // vtable lock; identities only
+static std::atomic<uint64_t> s_refused_proxy{0}; // lock-free fast reject once proxy_refused trips
+static StreamlineBaseBinding s_output_binding{}; // vtable lock; identities only
+static OutputAliasRefusal s_refused{}; // vtable lock; identities only
+
+static bool RecordOutputAliasMissLocked(const StreamlineBaseBinding& b, bool ever_seen, uint8_t* misses_out) noexcept {
+    if (s_refused.alias != b.alias || s_refused.proxy != b.proxy) {
+        s_refused = {};
+        s_refused.alias = b.alias;
+        s_refused.proxy = b.proxy;
+        s_refused_proxy.store(0, std::memory_order_release);
+    }
+    if (ever_seen) {
+        s_refused.last_seen_refused = b.base;
+        s_refused.never_seen_count = 0;
+        s_refused.invalid_base_count = 0;
+    } else {
+        if (!s_refused.Contains(b.base) && s_refused.never_seen_count < OutputAliasRefusal::kMaxNeverSeenBases)
+            s_refused.never_seen_bases[s_refused.never_seen_count++] = b.base;
+        if (s_refused.never_seen_count >= OutputAliasRefusal::kMaxNeverSeenBases) {
+            s_refused.proxy_refused = true;
+            s_refused_proxy.store(b.proxy, std::memory_order_release);
+        }
+    }
+    if (misses_out) *misses_out = s_refused.never_seen_count;
+    return s_refused.proxy_refused;
+}
+static bool RecordOutputAliasInvalidLocked(uint64_t alias, uint64_t proxy) noexcept {
+    if (s_refused.alias != alias || s_refused.proxy != proxy) {
+        s_refused = {};
+        s_refused.alias = alias;
+        s_refused.proxy = proxy;
+        s_refused_proxy.store(0, std::memory_order_release);
+    }
+    if (s_refused.invalid_base_count < OutputAliasRefusal::kMaxInvalidBases)
+        ++s_refused.invalid_base_count;
+    if (s_refused.invalid_base_count >= OutputAliasRefusal::kMaxInvalidBases) {
+        s_refused.proxy_refused = true;
+        s_refused_proxy.store(proxy, std::memory_order_release);
+    }
+    return s_refused.proxy_refused;
+}
 static void DropOutputBaseLocked() noexcept {
     const auto b = s_output_binding;
     if (!b.base) return;
@@ -1891,16 +1959,24 @@ static void DropOutputBaseLocked() noexcept {
     PublishFallbackIdentity(selected && selected->copy_vptr ? selected->object : 0);
 }
 
-uint64_t VSync_BeginOutputAlias(uint64_t alias, uint64_t proxy, uint64_t now_ms, uint64_t* refused_base) noexcept {
+uint64_t VSync_BeginOutputAlias(uint64_t alias, uint64_t proxy, uint64_t now_ms, OutputAliasRefused* refused) noexcept {
+    if (refused) *refused = {};
+    if (!alias || !proxy || s_refused_proxy.load(std::memory_order_relaxed) == proxy) return 0;
     VtableLock lock;
-    if (!alias || !proxy || alias != s_alias_selection || RuntimeLifecycle_IsStopping() || alias != SwapMgr_GetNativeHandle()) return 0;
+    if (alias != s_alias_selection || RuntimeLifecycle_IsStopping() || alias != SwapMgr_GetNativeHandle()) return 0;
+    if (s_refused.alias == alias && s_refused.proxy == proxy && s_refused.proxy_refused) return 0;
     if (proxy == s_probe_proxy &&
         (g_streamline_base_publication.load(std::memory_order_relaxed) || now_ms < s_next_probe_ms)) return 0;
     DropOutputBaseLocked(); // proxy replacement bypasses throttling, including while the old ticket is pending
     s_probe_proxy = proxy;
     s_next_probe_ms = now_ms + 1000;
-    if (s_refused_binding.alias != alias || s_refused_binding.proxy != proxy) s_refused_binding = {};
-    if (refused_base) *refused_base = s_refused_binding.base;
+    if (s_refused.alias != alias || s_refused.proxy != proxy) {
+        s_refused = {};
+        s_refused.alias = alias;
+        s_refused.proxy = proxy;
+        s_refused_proxy.store(0, std::memory_order_release);
+    }
+    s_refused.Fill(refused);
     s_alias_owner.store(alias, std::memory_order_relaxed);
     return ++s_alias_ticket;
 }
@@ -1914,22 +1990,58 @@ bool VSync_AbandonOutputAlias(uint64_t ticket) noexcept {
     return true;
 }
 
-bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& b) noexcept {
-    VtableLock lock;
-    if (!ticket || ticket != s_alias_ticket || s_alias_owner.load(std::memory_order_relaxed) != b.alias ||
-        s_output_binding.base) return false;
-    if (b.base && b.base != s_refused_binding.base) s_refused_binding = {};
-    uintptr_t vptr = 0;
-    if (b.base && b.alias && b.base != b.alias && b.base != b.proxy && b.base != s_refused_binding.base &&
-        !RuntimeLifecycle_IsStopping() && b.alias == SwapMgr_GetNativeHandle() &&
-        GuardedReadPointer(nullptr, static_cast<uintptr_t>(b.base), &vptr) &&
-        ReconcileLocked(static_cast<uintptr_t>(b.base), vptr, false, true)) {
-        s_output_binding = b;
-        s_output_binding.revision = ticket;
-        return true; // installed, NOT published; B is still an unselected self
+bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& b, bool invalid_base) noexcept {
+    bool bound = false;
+    bool tripped_invalid = false;
+    bool tripped_refused = false;
+    uint8_t refuse_misses = 0;
+    {
+        VtableLock lock;
+        if (!ticket || ticket != s_alias_ticket || !b.alias || !b.proxy ||
+            s_alias_owner.load(std::memory_order_relaxed) != b.alias ||
+            b.proxy != s_probe_proxy || s_output_binding.base) return false;
+        if (s_refused.alias == b.alias && s_refused.proxy == b.proxy &&
+            (s_refused.proxy_refused || s_refused.Contains(b.base))) {
+            ++s_alias_ticket;
+            return false;
+        }
+        const bool self_invalid = b.base && (b.base == b.alias || b.base == b.proxy);
+        if ((invalid_base || self_invalid) && !RuntimeLifecycle_IsStopping() && b.alias == SwapMgr_GetNativeHandle()) {
+            const bool was_refused = s_refused.alias == b.alias && s_refused.proxy == b.proxy && s_refused.proxy_refused;
+            tripped_invalid = RecordOutputAliasInvalidLocked(b.alias, b.proxy) && !was_refused;
+            ++s_alias_ticket;
+        } else if (b.base && !RuntimeLifecycle_IsStopping() && b.alias == SwapMgr_GetNativeHandle()) {
+            uintptr_t vptr = 0;
+            if (!GuardedReadPointer(nullptr, static_cast<uintptr_t>(b.base), &vptr)) {
+                const bool was_refused = s_refused.alias == b.alias && s_refused.proxy == b.proxy && s_refused.proxy_refused;
+                tripped_invalid = RecordOutputAliasInvalidLocked(b.alias, b.proxy) && !was_refused;
+                ++s_alias_ticket;
+            } else if (ReconcileLocked(static_cast<uintptr_t>(b.base), vptr, false, true)) {
+                s_output_binding = b;
+                s_output_binding.revision = ticket;
+                bound = true; // installed, NOT published; B is still an unselected self
+            } else {
+                const bool was_refused = s_refused.alias == b.alias && s_refused.proxy == b.proxy && s_refused.proxy_refused;
+                tripped_refused = RecordOutputAliasMissLocked(b, false, &refuse_misses) && !was_refused;
+                ++s_alias_ticket;
+            }
+        } else {
+            ++s_alias_ticket;
+        }
     }
-    ++s_alias_ticket;
-    return false;
+    if (tripped_invalid)
+        LOG_WARN("VSync: proxy 0x%llX returned %u invalid base swap chains for native 0x%llX; "
+                 "stopping output-alias probes until destroy or proxy replacement; no inline patch installed.",
+                 static_cast<unsigned long long>(b.proxy),
+                 static_cast<unsigned>(OutputAliasRefusal::kMaxInvalidBases),
+                 static_cast<unsigned long long>(b.alias));
+    if (tripped_refused)
+        LOG_WARN("VSync: proxy 0x%llX returned %u unbindable/never-seen base swap chains for native 0x%llX; "
+                 "stopping output-alias probes until destroy or proxy replacement; no inline patch installed.",
+                 static_cast<unsigned long long>(b.proxy),
+                 static_cast<unsigned>(refuse_misses),
+                 static_cast<unsigned long long>(b.alias));
+    return bound;
 }
 
 void VSync_ActivateOutputAlias(uint64_t ticket, uint64_t alias) noexcept {
@@ -1942,7 +2054,7 @@ void VSync_ActivateOutputAlias(uint64_t ticket, uint64_t alias) noexcept {
         alias != s_alias_selection || alias != SwapMgr_GetNativeHandle() || RuntimeLifecycle_IsStopping() ||
         g_streamline_base_publication.load(std::memory_order_relaxed)) return;
     PublishFallbackIdentity(0); // invalidate old finishers before exposing the carried N
-    s_base_health.store(ticket << 6, std::memory_order_relaxed);
+    s_base_health.store(ticket << 7, std::memory_order_relaxed);
     s_base_retry.store(ticket << 1, std::memory_order_relaxed);
     StreamlineBase_PublishLocked(s_output_binding);
 }
@@ -1952,7 +2064,8 @@ static bool UnbindOutputAliasLocked(uint64_t alias) noexcept {
     ++s_alias_ticket; // invalidate any resolver or late event still holding this owner's reservation
     s_alias_owner.store(0, std::memory_order_relaxed);
     s_probe_proxy = s_next_probe_ms = 0;
-    s_refused_binding = {};
+    s_refused = {};
+    s_refused_proxy.store(0, std::memory_order_release);
     DropOutputBaseLocked();
     return true;
 }
@@ -1966,12 +2079,13 @@ bool VSync_UnbindOutputAlias(uint64_t alias) noexcept {
 void VSync_OnNativeSelected(uint64_t native) {
     if (!native) return;
     uintptr_t vptr = 0;
-    if (!GuardedReadPointer(nullptr, static_cast<uintptr_t>(native), &vptr)) return;
+    const bool readable = GuardedReadPointer(nullptr, static_cast<uintptr_t>(native), &vptr);
     VtableLock lock;
 #ifdef _WIN64
-    if (native != s_alias_selection) UnbindOutputAliasLocked(s_alias_selection);
-    s_alias_selection = native;
+    UnbindOutputAliasLocked(s_alias_selection);
+    s_alias_selection = readable ? native : 0;
 #endif
+    if (!readable) return;
     ReconcileLocked(static_cast<uintptr_t>(native), vptr, true); // stopping is checked under this lock
 }
 
@@ -2025,10 +2139,13 @@ void VSync_RestoreVtables() {
         binding = VtableBinding{};
     }
 #ifdef _WIN64
+    ++s_alias_ticket;
     s_alias_selection = 0;
     s_probe_proxy = s_next_probe_ms = 0;
     s_alias_owner.store(0, std::memory_order_relaxed);
-    s_output_binding = s_refused_binding = {};
+    s_output_binding = {};
+    s_refused = {};
+    s_refused_proxy.store(0, std::memory_order_release);
     s_base_health.store(0, std::memory_order_relaxed);
     s_base_retry.store(0, std::memory_order_relaxed);
     StreamlineBase_PublishLocked({});
@@ -2214,22 +2331,38 @@ void VSync_NoteFinishedPresent(uint64_t native) {
 #ifdef _WIN64
     const auto b = StreamlineBase_Current();
     if (StreamlineBase_Carries(native, b)) {
-        const uint64_t epoch = b.revision << 6;
+        const uint64_t epoch = b.revision << 7;
         auto state = s_base_health.load(std::memory_order_relaxed);
-        while ((state & ~kBaseSeen) == epoch) {
-            const auto misses = state & kBaseSeen;
+        while ((state & ~kBaseStateMask) == epoch) {
+            const uint64_t ever = state & kBaseEverSeen;
+            const uint64_t misses = state & kBaseSeen;
             if (misses == vtable_copy::FallbackCounter::kScopes) break;
-            const auto next = misses == kBaseSeen ? 0 : misses + 1;
-            if (!s_base_health.compare_exchange_weak(state, epoch | next, std::memory_order_relaxed)) continue;
+            const uint64_t next = misses == kBaseSeen ? 0 : misses + 1;
+            if (!s_base_health.compare_exchange_weak(state, epoch | ever | next, std::memory_order_relaxed)) continue;
             if (next == vtable_copy::FallbackCounter::kScopes) {
-                VtableLock lock;
-                if (s_output_binding.revision == b.revision) {
-                    s_refused_binding = b;
-                    DropOutputBaseLocked();
-                    LOG_WARN("VSync: no base Present entry in %u finished scopes; returning Present to native 0x%llX. "
-                             "Base 0x%llX is refused until destroy or proxy/base replacement; no inline patch installed.",
-                             vtable_copy::FallbackCounter::kScopes, static_cast<unsigned long long>(native),
-                             static_cast<unsigned long long>(b.base));
+                bool retired = false;
+                bool tripped = false;
+                uint8_t never_seen_count = 0;
+                {
+                    VtableLock lock;
+                    if (s_output_binding.revision == b.revision) {
+                        retired = true;
+                        tripped = RecordOutputAliasMissLocked(b, ever != 0, &never_seen_count);
+                        DropOutputBaseLocked();
+                    }
+                }
+                if (retired) {
+                    if (tripped)
+                        LOG_WARN("VSync: no base Present entry in %u finished scopes; returning Present to native 0x%llX. "
+                                 "Proxy 0x%llX is refused after %u never-seen base swap chains until destroy or proxy replacement; "
+                                 "no inline patch installed.",
+                                 vtable_copy::FallbackCounter::kScopes, static_cast<unsigned long long>(native),
+                                 static_cast<unsigned long long>(b.proxy), static_cast<unsigned>(never_seen_count));
+                    else
+                        LOG_WARN("VSync: no base Present entry in %u finished scopes; returning Present to native 0x%llX. "
+                                 "Base 0x%llX is refused until destroy or proxy/base replacement; no inline patch installed.",
+                                 vtable_copy::FallbackCounter::kScopes, static_cast<unsigned long long>(native),
+                                 static_cast<unsigned long long>(b.base));
                 }
             }
             break;

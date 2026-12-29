@@ -287,6 +287,21 @@ void TestQueueReclamation() {
     alias.canonical=&first;FakeQueue identity_queue;identity_queue.device_identity=&first;
     CHECK(GpuReadinessQueue_MatchesDevice(&identity_queue,&alias));
     CHECK(!GpuReadinessQueue_MatchesDevice(&identity_queue,&second));
+    struct StreamlineProxy final:IUnknown {
+        ULONG refs=1;IUnknown* base=nullptr;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override {
+            static constexpr GUID kBase={0xadec44e2,0x61f0,0x45c3,{0xad,0x9f,0x1b,0x37,0x37,0x92,0x84,0xff}};
+            *out=nullptr;
+            if(IsEqualIID(iid,kBase) && base){*out=base;base->AddRef();return S_OK;}
+            if(iid!=__uuidof(IUnknown))return E_NOINTERFACE;
+            *out=this;AddRef();return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override {return ++refs;}
+        ULONG STDMETHODCALLTYPE Release() override {return --refs;}
+    } sl_proxy;
+    sl_proxy.base=&first;
+    CHECK(GpuReadinessQueue_MatchesDevice(&identity_queue,&sl_proxy));
+    CHECK(sl_proxy.refs==1 && first.refs==1);
     identity_queue.device_identity=nullptr;
     CHECK(!GpuReadinessQueue_MatchesDevice(&identity_queue,&first));
     CHECK(first.refs==1 && second.refs==1 && alias.refs==1);

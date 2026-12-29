@@ -42,12 +42,23 @@ HRESULT VSync_PresentBase(HRESULT (STDMETHODCALLTYPE* original)(IDXGISwapChain*,
 HRESULT VSync_Present1Base(HRESULT (STDMETHODCALLTYPE* original)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*),
     bool vtable, size_t slot, void* caller, IDXGISwapChain1* self, UINT sync, UINT flags,
     const DXGI_PRESENT_PARAMETERS* parameters, const StreamlineBaseBinding& binding);
+struct OutputAliasRefused {
+    uint64_t bases[3]{};
+    size_t count = 0;
+    bool Contains(uint64_t base) const noexcept {
+        if (!base) return false;
+        for (size_t i = 0; i < count && i < 3; ++i)
+            if (bases[i] == base) return true;
+        return false;
+    }
+};
 // Reserve under the vtable lock. A changed proxy supersedes even an in-flight resolution before
 // the same-proxy probe interval is considered. No old base object is dereferenced.
-uint64_t VSync_BeginOutputAlias(uint64_t alias, uint64_t proxy, uint64_t now_ms, uint64_t* refused_base = nullptr) noexcept;
+uint64_t VSync_BeginOutputAlias(uint64_t alias, uint64_t proxy, uint64_t now_ms, OutputAliasRefused* refused = nullptr) noexcept;
 bool VSync_AbandonOutputAlias(uint64_t ticket) noexcept;
 // A zero base completes a failed resolution without publishing or disturbing a newer ticket.
-bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& binding) noexcept;
+// invalid_base reports a deterministic resolver rejection (cycle, self, depth > 4, or fault).
+bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& binding, bool invalid_base = false) noexcept;
 void VSync_ActivateOutputAlias(uint64_t ticket, uint64_t alias) noexcept;
 bool VSync_UnbindOutputAlias(uint64_t alias) noexcept;
 #endif

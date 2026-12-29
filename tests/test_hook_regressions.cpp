@@ -18,8 +18,17 @@ void FgInput_Drain() noexcept {}
 void StreamlineFactoryProbe_Drain(bool) noexcept {}
 void StreamlineFactoryProbe_TryWorker(HMODULE, bool) noexcept {}
 void StreamlineProxy_Drain(bool) noexcept {}
-void StreamlineProxy_NoteVtableCopy(uint64_t, uint64_t) noexcept {}
-bool StreamlineProxy_IsProxyClass(uint64_t) noexcept { return false; }
+uint64_t s_proxy_vtable_notes = 0;
+uint64_t s_test_proxy_class_vptr = 0;
+uint64_t s_test_proxy_copy_vptr = 0;
+void StreamlineProxy_NoteVtableCopy(uint64_t original, uint64_t copy) noexcept {
+    ++s_proxy_vtable_notes;
+    if (s_test_proxy_class_vptr && original == s_test_proxy_class_vptr) s_test_proxy_copy_vptr = copy;
+}
+bool StreamlineProxy_IsProxyClass(uint64_t vptr) noexcept {
+    return vptr && ((s_test_proxy_class_vptr && vptr == s_test_proxy_class_vptr) ||
+                    (s_test_proxy_copy_vptr && vptr == s_test_proxy_copy_vptr));
+}
 thread_local StreamlineInputScope* StreamlineInputScope::current_ = nullptr;
 StreamlineInputScope::StreamlineInputScope(uint64_t, UINT sync, UINT) noexcept : sync_interval(sync), previous_(current_) { current_ = this; }
 StreamlineInputScope::~StreamlineInputScope() { current_ = previous_; }
@@ -1380,6 +1389,525 @@ void TestOutputAlias() {
     s_native_handle_override = 0;
     s_vsync_mode.store(saved_mode);
 }
+
+struct ComObj {
+    void** vptr = nullptr;
+    int64_t refs = 1;
+    unsigned qi_base_calls = 0;
+    unsigned qi_queue_calls = 0;
+    ComObj* qi_base_target = nullptr;
+    HRESULT qi_base_hr = E_NOINTERFACE;
+    bool qi_fault = false;
+    bool release_fault = false;
+    bool qi_is_queue = false;
+    bool qi_queue_fault = false;
+    bool qi_queue_release_fault = false;
+    ComObj* qi_queue_mismatch = nullptr;
+};
+HRESULT STDMETHODCALLTYPE ComQueryInterface(void* self, REFIID riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    auto* obj = static_cast<ComObj*>(self);
+    if (IsEqualGUID(riid, streamline_base_present::kStreamlineBase)) {
+        ++obj->qi_base_calls;
+        if (obj->qi_fault) {
+            RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+            return E_FAIL;
+        }
+        if (SUCCEEDED(obj->qi_base_hr) && obj->qi_base_target) ++obj->qi_base_target->refs;
+        *out = obj->qi_base_target;
+        return obj->qi_base_hr;
+    }
+    if (IsEqualGUID(riid, __uuidof(ID3D12CommandQueue))) {
+        ++obj->qi_queue_calls;
+        if (obj->qi_queue_fault) {
+            RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+            return E_FAIL;
+        }
+        if (obj->qi_is_queue) {
+            ComObj* ret = obj->qi_queue_mismatch ? obj->qi_queue_mismatch : obj;
+            ++ret->refs;
+            *out = ret;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    return E_NOINTERFACE;
+}
+ULONG STDMETHODCALLTYPE ComAddRef(void* self) {
+    return static_cast<ULONG>(++static_cast<ComObj*>(self)->refs);
+}
+ULONG STDMETHODCALLTYPE ComRelease(void* self) {
+    auto* obj = static_cast<ComObj*>(self);
+    if (obj->release_fault || obj->qi_queue_release_fault) {
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+        return 0;
+    }
+    Check(obj->refs > 0, "COM object released below zero");
+    return static_cast<ULONG>(--obj->refs);
+}
+HRESULT STDMETHODCALLTYPE ComPresent(IDXGISwapChain*, UINT, UINT) { return S_OK; }
+HRESULT STDMETHODCALLTYPE ComPresent1(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) { return S_OK; }
+
+void* com_table[1 + vtable_copy::kMaxEntries]{};
+unsigned s_gn_calls = 0;
+int s_gn_result = -1;
+ComObj* s_gn_target = nullptr;
+bool s_gn_fault = false;
+bool s_gn_addref = true;
+int __cdecl FakeGetNative(void*, void** out) {
+    ++s_gn_calls;
+    if (s_gn_fault) {
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+        return -1;
+    }
+    if (s_gn_result == 0 && s_gn_target && s_gn_addref) ++s_gn_target->refs;
+    *out = s_gn_target;
+    return s_gn_result;
+}
+void ResetComObj(ComObj& obj) {
+    obj = ComObj{};
+    obj.vptr = com_table + 1;
+}
+void TestOutputAliasResolutionAndRefusal() {
+    using namespace streamline_base_present;
+    for (size_t i = 0; i < kVtSlots; ++i) com_table[1 + i] = reinterpret_cast<void*>(&VtSlot);
+    com_table[1 + 0] = reinterpret_cast<void*>(&ComQueryInterface);
+    com_table[1 + 1] = reinterpret_cast<void*>(&ComAddRef);
+    com_table[1 + 2] = reinterpret_cast<void*>(&ComRelease);
+    com_table[1 + 8] = reinterpret_cast<void*>(&ComPresent);
+    com_table[1 + 22] = reinterpret_cast<void*>(&ComPresent1);
+
+    const int saved_mode = s_vsync_mode.exchange(0);
+    const bool saved_defer = g_config.vtable_copy_at_present;
+    g_config.vtable_copy_at_present = false;
+    const uint64_t saved_replacements = s_vptr_replacements.load();
+    get_native_override = &FakeGetNative;
+
+    auto reset_probe = [] {
+        s_next_probe_ms = 0;
+        next_try.store(0, std::memory_order_relaxed);
+    };
+    auto reset_gn = [](int res, ComObj* target, bool fault = false, bool addref = true) {
+        s_gn_calls = 0;
+        s_gn_result = res;
+        s_gn_target = target;
+        s_gn_fault = fault;
+        s_gn_addref = addref;
+    };
+    auto id_of = [](ComObj& o) { return reinterpret_cast<uint64_t>(&o); };
+
+    // 1. Order 1: QI(kStreamlineBase) primary bypasses slGetNativeInterface, 0 ref delta, output_alias skips NoteVtableCopy.
+    ComObj proxy{}, native_wrap{}, real_base{}, bogus{}, l1{}, l2{}, l3{}, l4{};
+    ResetComObj(proxy); ResetComObj(native_wrap); ResetComObj(real_base); ResetComObj(bogus);
+    ResetComObj(l1); ResetComObj(l2); ResetComObj(l3); ResetComObj(l4);
+    proxy.qi_base_hr = S_OK;
+    proxy.qi_base_target = &real_base;
+    reset_gn(0, &bogus);
+    s_test_proxy_class_vptr = reinterpret_cast<uint64_t>(com_table + 1);
+    s_test_proxy_copy_vptr = 0;
+    s_native_handle_override = id_of(proxy);
+    const uint64_t notes_before = s_proxy_vtable_notes;
+    VSync_OnNativeSelected(id_of(proxy));
+    Check(s_proxy_vtable_notes == notes_before + 1, "selecting proxy N notes proxy class vtable");
+    const uint64_t notes_before_bind = s_proxy_vtable_notes;
+    reset_probe();
+    Check(!StreamlineBase_NoteGamePresent(id_of(proxy), 0x100, 0), "first Order 1 present discovers B via QI");
+    Check(proxy.qi_base_calls == 1 && s_gn_calls == 0 && real_base.refs == 1 && bogus.refs == 1,
+          "QI(kStreamlineBase) primary bypasses slGetNativeInterface with balanced refs");
+    Check(s_proxy_vtable_notes == notes_before_bind, "output_alias copy never calls StreamlineProxy_NoteVtableCopy");
+    Check(!StreamlineBase_NoteGamePresentDone(id_of(proxy)) && StreamlineBase_AliasOf(id_of(real_base)) == id_of(proxy),
+          "Order 1 publishes real B on finish");
+    VSync_OnNativeDestroyed(id_of(proxy));
+
+    // 2. Order 2: native wraps proxy; QI primary succeeds, slGetNativeInterface never called.
+    ResetComObj(proxy); ResetComObj(native_wrap); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK;
+    proxy.qi_base_target = &real_base;
+    reset_gn(0, &bogus);
+    s_test_proxy_class_vptr = 0;
+    s_test_proxy_copy_vptr = 0;
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    reset_probe();
+    Check(!StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x200, 0), "Order 2 outer event opens");
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    Check(proxy.qi_base_calls == 1 && s_gn_calls == 0 && real_base.refs == 1 && proxy.refs == 1,
+          "Order 2 resolves via QI with balanced refs");
+    Check(!StreamlineBase_NoteGamePresentDone(id_of(native_wrap)) &&
+          StreamlineBase_AliasOf(id_of(real_base)) == id_of(native_wrap), "Order 2 publishes real B");
+
+    // 2b. Nested-proxy guard: active StreamlineInputScope blocks StreamlineBase_NoteProxyPresent.
+    {
+        ComObj inner_proxy{};
+        ResetComObj(inner_proxy);
+        inner_proxy.qi_base_hr = S_OK;
+        inner_proxy.qi_base_target = &bogus;
+        StreamlineInputScope outer_scope(id_of(proxy), 0, 0);
+        StreamlineBase_NoteProxyPresent(id_of(inner_proxy));
+        Check(inner_proxy.qi_base_calls == 0 && StreamlineBase_AliasOf(id_of(real_base)) == id_of(native_wrap),
+              "nested proxy inside StreamlineInputScope cannot supersede active binding");
+    }
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+
+    // 3. Multi-hop PeelBaseLayers: 3 hops, 4 hops succeed; 5th hop fails closed with 0 ref delta.
+    auto check_peel = [&](ComObj& root, ComObj* expected, bool expect_invalid, const char* msg) {
+        ResetComObj(native_wrap);
+        s_native_handle_override = id_of(native_wrap);
+        VSync_OnNativeSelected(id_of(native_wrap));
+        reset_probe();
+        StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x300, 0);
+        StreamlineBase_NoteProxyPresent(id_of(root));
+        const uint64_t got = s_output_binding.base;
+        Check(got == (expected ? id_of(*expected) : 0), msg);
+        if (expect_invalid) Check(s_refused.invalid_base_count >= 1, "invalid peel escalates invalid_base_count");
+        StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+        VSync_OnNativeDestroyed(id_of(native_wrap));
+    };
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(l2); ResetComObj(l3); ResetComObj(l4); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &l2;
+    l2.qi_base_hr = S_OK; l2.qi_base_target = &real_base;
+    check_peel(proxy, &real_base, false, "3-hop peel binds terminal base");
+    Check(l1.refs == 1 && l2.refs == 1 && real_base.refs == 1 && proxy.refs == 1, "3-hop peel balances all refs");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(l2); ResetComObj(l3); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &l2;
+    l2.qi_base_hr = S_OK; l2.qi_base_target = &l3;
+    l3.qi_base_hr = S_OK; l3.qi_base_target = &real_base;
+    check_peel(proxy, &real_base, false, "4-hop peel binds terminal base");
+    Check(l1.refs == 1 && l2.refs == 1 && l3.refs == 1 && real_base.refs == 1, "4-hop peel balances all refs");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(l2); ResetComObj(l3); ResetComObj(l4); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &l2;
+    l2.qi_base_hr = S_OK; l2.qi_base_target = &l3;
+    l3.qi_base_hr = S_OK; l3.qi_base_target = &l4;
+    l4.qi_base_hr = S_OK; l4.qi_base_target = &real_base;
+    check_peel(proxy, nullptr, true, "5-hop chain fails closed as invalid");
+    Check(l1.refs == 1 && l2.refs == 1 && l3.refs == 1 && l4.refs == 1 && real_base.refs == 1, "5-hop fail balances all refs");
+
+    // 4. Self-return, native cycle, inner cycle, and QI SEH fault fail closed without calling fallback.
+    ResetComObj(proxy); reset_gn(0, &real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &proxy;
+    check_peel(proxy, nullptr, true, "self-returning proxy QI fails closed");
+    Check(s_gn_calls == 0 && proxy.refs == 1, "self-return skips fallback and releases ref");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(native_wrap);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &native_wrap;
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x300, 0);
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    Check(s_output_binding.base == 0 && s_refused.invalid_base_count == 1 && native_wrap.refs == 1 && l1.refs == 1,
+          "cycle back to native fails closed with balanced refs");
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(l2);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &l2;
+    l2.qi_base_hr = S_OK; l2.qi_base_target = &l1;
+    check_peel(proxy, nullptr, true, "inner cycle L1->L2->L1 fails closed");
+    Check(l1.refs == 1 && l2.refs == 1, "inner cycle balances refs");
+
+    ResetComObj(proxy); ResetComObj(l1);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &l1;
+    check_peel(proxy, nullptr, true, "inner self-cycle L1->L1 fails closed");
+    Check(l1.refs == 1, "inner self-cycle balances refs");
+
+    ResetComObj(proxy); reset_gn(0, &real_base);
+    proxy.qi_fault = true;
+    check_peel(proxy, nullptr, true, "faulting proxy QI fails closed under SEH");
+    Check(s_gn_calls == 0 && proxy.refs == 1, "faulting proxy QI skips fallback");
+
+    // 5. Fallback via slGetNativeInterface only on E_NOINTERFACE; S_FALSE, E_FAIL, S_OK+null fail closed with balanced refs.
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(real_base);
+    proxy.qi_base_hr = E_NOINTERFACE;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = &real_base;
+    reset_gn(0, &l1);
+    check_peel(proxy, &real_base, false, "E_NOINTERFACE falls back and peels wrapper to real base");
+    Check(s_gn_calls == 1 && l1.refs == 1 && real_base.refs == 1, "fallback peel releases intermediate ref");
+
+    ResetComObj(proxy); ResetComObj(real_base); ResetComObj(native_wrap);
+    proxy.qi_base_hr = S_FALSE; proxy.qi_base_target = &real_base;
+    reset_gn(0, &bogus);
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x300, 0);
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    Check(s_output_binding.base == 0 && s_gn_calls == 0 && real_base.refs == 1 && s_refused.invalid_base_count == 1,
+          "S_FALSE root QI fails closed, skips fallback, releases *out, and escalates invalid_base_count");
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+
+    ResetComObj(proxy); reset_gn(0, &bogus);
+    proxy.qi_base_hr = E_FAIL; proxy.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "E_FAIL root QI fails closed");
+    Check(s_gn_calls == 0, "E_FAIL root QI skips fallback");
+
+    ResetComObj(proxy); reset_gn(0, &bogus);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "S_OK with null root QI fails closed");
+    Check(s_gn_calls == 0, "S_OK with null root QI skips fallback");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = E_FAIL; l1.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "intermediate E_FAIL fails closed");
+    Check(l1.refs == 1, "intermediate E_FAIL releases layer ref");
+
+    ResetComObj(proxy); ResetComObj(l1);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "intermediate S_OK with null fails closed");
+    Check(l1.refs == 1, "intermediate S_OK with null releases layer ref");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_FALSE; l1.qi_base_target = &real_base;
+    check_peel(proxy, nullptr, true, "intermediate S_FALSE with non-null *out fails closed");
+    Check(l1.refs == 1 && real_base.refs == 1, "intermediate S_FALSE releases both layer and discarded *out refs");
+
+    ResetComObj(proxy);
+    proxy.qi_base_hr = E_NOINTERFACE;
+    reset_gn(0, &proxy);
+    check_peel(proxy, nullptr, true, "fallback returning proxy itself fails closed");
+    Check(s_gn_calls == 1 && proxy.refs == 1, "fallback self-return balances ref");
+
+    ResetComObj(proxy);
+    proxy.qi_base_hr = E_NOINTERFACE;
+    reset_gn(0, nullptr, true);
+    check_peel(proxy, nullptr, true, "faulting fallback fails closed under SEH");
+
+    // 6. Direct OwnedBy and OwnerName checks.
+    HMODULE self_mod = GetModuleHandleW(nullptr);
+    HMODULE k32_mod = GetModuleHandleW(L"kernel32.dll");
+    Check(self_mod != nullptr && k32_mod != nullptr, "test modules loaded");
+    Check(OwnedBy(reinterpret_cast<const void*>(&ComQueryInterface), self_mod), "OwnedBy matches own module");
+    Check(!OwnedBy(reinterpret_cast<const void*>(&ComQueryInterface), k32_mod), "OwnedBy rejects wrong module");
+    Check(!OwnedBy(nullptr, self_mod) && !OwnedBy(reinterpret_cast<const void*>(&ComQueryInterface), nullptr),
+          "OwnedBy rejects null inputs");
+    char owner_buf[64]{};
+    OwnerName(reinterpret_cast<const void*>(&ComQueryInterface), owner_buf, sizeof(owner_buf));
+    Check(owner_buf[0] != '\0', "OwnerName produces non-empty name for loaded module");
+    OwnerName(nullptr, owner_buf, sizeof(owner_buf));
+    Check(std::strcmp(owner_buf, "unknown") == 0, "OwnerName returns unknown for null");
+
+    // 7. FindQueue SEH test across 2-page VirtualAlloc (RW + PAGE_NOACCESS).
+    ComObj game_q{}, fault_q{}, rel_fault_q{}, mismatch_q{}, good_q{};
+    ResetComObj(game_q); game_q.qi_is_queue = true;
+    ResetComObj(fault_q); fault_q.qi_is_queue = true; fault_q.qi_queue_fault = true;
+    ResetComObj(rel_fault_q); rel_fault_q.qi_is_queue = true; rel_fault_q.qi_queue_release_fault = true;
+    ResetComObj(mismatch_q); mismatch_q.qi_is_queue = true; mismatch_q.qi_queue_mismatch = &game_q;
+    ResetComObj(good_q); good_q.qi_is_queue = true;
+    BYTE* qpages = static_cast<BYTE*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Check(qpages != nullptr, "allocate 2-page FindQueue test buffer");
+    DWORD old_prot = 0;
+    Check(VirtualProtect(qpages + 4096, 4096, PAGE_NOACCESS, &old_prot) != FALSE, "protect second FindQueue page");
+    auto** slots = reinterpret_cast<void**>(qpages);
+    slots[1] = &game_q;
+    slots[2] = &fault_q;
+    slots[3] = &rel_fault_q;
+    slots[4] = &mismatch_q;
+    slots[5] = &good_q;
+    slots[6] = qpages + 4096; // PAGE_NOACCESS pointer
+    const uint64_t found_q = FindQueue(reinterpret_cast<uintptr_t>(qpages), id_of(game_q));
+    Check(found_q == id_of(good_q), "FindQueue skips faulting/mismatched/unreadable words and picks non-game queue");
+    Check(game_q.refs == 1 && good_q.refs == 1, "FindQueue releases matched queue refs");
+    s_last_test_log[0] = '\0';
+    const uint64_t found_q2 = FindQueue(reinterpret_cast<uintptr_t>(qpages), id_of(game_q));
+    Check(found_q2 == id_of(good_q) && s_last_test_log[0] == '\0',
+          "FindQueue deduplicates repeated (object, game_queue, chosen) logs");
+    VirtualFree(qpages, 0, MEM_RELEASE);
+
+    // 8. Multi-swapchain next_try starvation guard.
+    ComObj aux{};
+    ResetComObj(aux); ResetComObj(proxy); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &real_base;
+    s_test_proxy_class_vptr = reinterpret_cast<uint64_t>(com_table + 1);
+    s_test_proxy_copy_vptr = 0;
+    s_native_handle_override = id_of(proxy);
+    VSync_OnNativeSelected(id_of(proxy));
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(aux), 0x400, 0);
+    StreamlineBase_NoteGamePresentDone(id_of(aux));
+    Check(next_try.load(std::memory_order_relaxed) == 0 && proxy.qi_base_calls == 0,
+          "auxiliary swapchain does not advance next_try");
+    StreamlineBase_NoteGamePresent(id_of(proxy), 0x400, 0);
+    StreamlineBase_NoteGamePresentDone(id_of(proxy));
+    Check(StreamlineBase_AliasOf(id_of(real_base)) == id_of(proxy) && proxy.qi_base_calls == 1,
+          "selected swapchain probes immediately after auxiliary swapchain");
+    VSync_OnNativeDestroyed(id_of(proxy));
+    s_test_proxy_class_vptr = 0;
+    s_test_proxy_copy_vptr = 0;
+
+    // 9. B2 bounded refusal: 2 never-seen bases trip proxy_refused; repeating B1 does not consume B2's slot.
+    ComObj dead1{}, dead2{}, dead3{}, live1{}, live2{}, live3{};
+    ResetComObj(native_wrap); ResetComObj(proxy);
+    ResetComObj(dead1); ResetComObj(dead2); ResetComObj(dead3);
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    const auto miss32 = [&](uint64_t native_id) {
+        for (unsigned i = 0; i < vtable_copy::FallbackCounter::kScopes; ++i)
+            VSync_NoteFinishedPresent(native_id);
+    };
+    OutputAliasRefused refused_out{};
+    uint64_t t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 1000, &refused_out);
+    Check(t != 0 && refused_out.count == 0, "fresh pair has no refused bases");
+    Check(VSync_BindOutputAlias(t, {id_of(dead1), id_of(native_wrap), id_of(proxy), 0, 0}, false), "bind dead1");
+    VSync_ActivateOutputAlias(t, id_of(native_wrap));
+    miss32(id_of(native_wrap));
+    Check(!StreamlineBase_Carries(id_of(native_wrap)) && s_refused_proxy.load() == 0 && s_refused.never_seen_count == 1,
+          "first never-seen miss refuses dead1 only");
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 3000, &refused_out);
+    Check(t != 0 && refused_out.Contains(id_of(dead1)), "dead1 returned in OutputAliasRefused snapshot");
+    Check(!VSync_BindOutputAlias(t, {id_of(dead1), id_of(native_wrap), id_of(proxy), 0, 0}, false) &&
+          s_refused.never_seen_count == 1 && s_refused_proxy.load() == 0,
+          "repeating dead1 does not escalate never_seen_count");
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 5000, &refused_out);
+    Check(t != 0 && VSync_BindOutputAlias(t, {id_of(dead2), id_of(native_wrap), id_of(proxy), 0, 0}, false), "bind dead2");
+    VSync_ActivateOutputAlias(t, id_of(native_wrap));
+    miss32(id_of(native_wrap));
+    Check(s_refused.proxy_refused && s_refused_proxy.load() == id_of(proxy),
+          "second distinct never-seen miss trips proxy_refused and s_refused_proxy");
+    Check(VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 9000, &refused_out) == 0 && refused_out.count == 0,
+          "lock-free s_refused_proxy rejects further probes");
+    Check(!s_fallback.Fired() && s_fallback.Count() == 0, "alias churn never fires inline one-shot");
+
+    // 10. Recovery: same-address re-selection unconditionally unbinds & clears s_refused_proxy; proxy replacement clears too.
+    VSync_OnNativeSelected(id_of(native_wrap));
+    Check(s_refused_proxy.load() == 0 && !s_refused.proxy_refused,
+          "same-address VSync_OnNativeSelected unconditionally clears refusal");
+
+    // 11. ever_seen bases B1 -> B2 -> B3 never trip proxy_refused; B1(ever_seen) + B2(never_seen) keeps B1 refused.
+    ResetComObj(live1); ResetComObj(live2); ResetComObj(live3); ResetComObj(dead1);
+    uint64_t live_ms = 10000;
+    const auto bind_and_see = [&](ComObj& b) {
+        b.vptr = com_table + 1;
+        live_ms += 2000;
+        const uint64_t tk = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), live_ms, &refused_out);
+        Check(tk != 0 && VSync_BindOutputAlias(tk, {id_of(b), id_of(native_wrap), id_of(proxy), 0, 0}, false), "bind live");
+        VSync_ActivateOutputAlias(tk, id_of(native_wrap));
+        Check(reinterpret_cast<PFN_Present>(b.vptr[8])(reinterpret_cast<IDXGISwapChain*>(&b), 0, 0) == S_OK, "see live");
+        VSync_NoteFinishedPresent(id_of(native_wrap));
+    };
+    bind_and_see(live1); miss32(id_of(native_wrap));
+    Check(s_refused_proxy.load() == 0 && s_refused.last_seen_refused == id_of(live1), "live1 miss records last_seen_refused");
+    live_ms += 2000;
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), live_ms, &refused_out);
+    Check(t != 0 && VSync_BindOutputAlias(t, {id_of(dead1), id_of(native_wrap), id_of(proxy), 0, 0}, false), "bind dead1 after live1");
+    VSync_ActivateOutputAlias(t, id_of(native_wrap));
+    miss32(id_of(native_wrap));
+    Check(s_refused_proxy.load() == 0 && s_refused.last_seen_refused == id_of(live1) && s_refused.never_seen_count == 1,
+          "dead1 miss preserves live1 refusal");
+    live_ms += 2000;
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), live_ms, &refused_out);
+    Check(t != 0 && refused_out.Contains(id_of(live1)) && refused_out.Contains(id_of(dead1)),
+          "OutputAliasRefused snapshot includes both live1 and dead1");
+    Check(!VSync_BindOutputAlias(t, {id_of(live1), id_of(native_wrap), id_of(proxy), 0, 0}, false),
+          "live1 remains refused after dead1 miss");
+    bind_and_see(live2); miss32(id_of(native_wrap));
+    bind_and_see(live3); miss32(id_of(native_wrap));
+    Check(s_refused_proxy.load() == 0 && s_refused.never_seen_count == 0,
+          "ever_seen bases B1->B2->B3 never trip proxy_refused");
+
+    // 12. Invalid base escalation, stale-ticket immunity, proxy swap (P1->P2->P1), and VSync_RestoreVtables ++s_alias_ticket.
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+    VSync_OnNativeSelected(id_of(native_wrap));
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 20000);
+    Check(t != 0 && !VSync_BindOutputAlias(t, {0, id_of(native_wrap), id_of(proxy), 0, 0}, false) &&
+          s_refused.invalid_base_count == 0, "transient zero base does not escalate invalid_base_count");
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 22000);
+    Check(t != 0 && !VSync_BindOutputAlias(t - 1, {0, id_of(native_wrap), id_of(proxy), 0, 0}, true) &&
+          s_refused.invalid_base_count == 0, "stale ticket with invalid_base does not escalate");
+    Check(!VSync_BindOutputAlias(t, {id_of(proxy), id_of(native_wrap), id_of(proxy), 0, 0}, false) &&
+          s_refused.invalid_base_count == 1, "base == proxy escalates invalid_base_count");
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy), 24000);
+    Check(t != 0 && !VSync_BindOutputAlias(t, {0, id_of(native_wrap), id_of(proxy), 0, 0}, true) &&
+          s_refused.proxy_refused && s_refused_proxy.load() == id_of(proxy), "2 invalid bases trip proxy_refused");
+
+    ComObj proxy2{}; ResetComObj(proxy2); ResetComObj(real_base);
+    t = VSync_BeginOutputAlias(id_of(native_wrap), id_of(proxy2), 24000);
+    Check(t != 0 && s_refused_proxy.load() == 0, "proxy replacement P1->P2 clears s_refused_proxy");
+    Check(VSync_BindOutputAlias(t, {id_of(real_base), id_of(native_wrap), id_of(proxy2), 0, 0}, false), "bind under proxy2");
+    VSync_RestoreVtables();
+    Check(s_refused_proxy.load() == 0 && !StreamlineBase_Carries(id_of(native_wrap)), "restore clears alias and refusal");
+    Check(!VSync_BindOutputAlias(t, {id_of(real_base), id_of(native_wrap), id_of(proxy2), 0, 0}, false),
+          "VSync_RestoreVtables advances s_alias_ticket to reject stale ticket");
+
+    // 13. ReconcileLocked refusal records base in s_refused so FindQueue does not re-scan/log at 1 Hz.
+    struct UnbindableSwapchain { ComObj com; void* qslot; };
+    static void* reject_vt[1 + vtable_copy::kMaxEntries]{};
+    std::memcpy(reject_vt, com_table, sizeof(reject_vt));
+    static uintptr_t s_reject_vptr = 0;
+    s_reject_vptr = reinterpret_cast<uintptr_t>(reject_vt + 1);
+    s_vptr_in_module = [](uintptr_t vptr) noexcept { return vptr != s_reject_vptr && PinClassVtable(vptr); };
+    ResetComObj(game_q); game_q.qi_is_queue = true;
+    ResetComObj(good_q); good_q.qi_is_queue = true;
+    ResetComObj(native_wrap); ResetComObj(proxy);
+    UnbindableSwapchain unbindable{}, unbindable2{};
+    ResetComObj(unbindable.com); unbindable.com.vptr = reject_vt + 1; unbindable.qslot = &good_q;
+    ResetComObj(unbindable2.com); unbindable2.com.vptr = reject_vt + 1; unbindable2.qslot = &good_q;
+    proxy.qi_base_hr = S_OK;
+    proxy.qi_base_target = &unbindable.com;
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x500, id_of(game_q));
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    Check(s_output_binding.base == 0 && s_refused.never_seen_count == 1 &&
+          s_refused.Contains(id_of(unbindable.com)) && good_q.qi_queue_calls == 1 &&
+          unbindable.com.refs == 1,
+          "ReconcileLocked refusal records base in s_refused after single FindQueue scan");
+    reset_probe();
+    s_last_test_log[0] = '\0';
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x500, id_of(game_q));
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    Check(proxy.qi_base_calls == 2 && good_q.qi_queue_calls == 1 && s_last_test_log[0] == '\0' &&
+          s_refused.never_seen_count == 1 && unbindable.com.refs == 1,
+          "refused base skips FindQueue scan and logging on subsequent 1 Hz ticks");
+    proxy.qi_base_target = &unbindable2.com;
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x500, id_of(game_q));
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    Check(s_refused.proxy_refused && s_refused_proxy.load() == id_of(proxy),
+          "second distinct ReconcileLocked-refused base trips proxy_refused");
+    s_vptr_in_module = &PinClassVtable;
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+
+    // Full baseline reset before TestVtableCopyEntry().
+    VSync_RestoreVtables();
+    s_native_handle_override = 0;
+    s_vsync_mode.store(saved_mode);
+    s_test_stopping = false;
+    s_vptr_in_module = &PinClassVtable;
+    g_config.vtable_copy_at_present = saved_defer;
+    get_native_override = nullptr;
+    next_try.store(0, std::memory_order_relaxed);
+    last_queue_log_object.store(0, std::memory_order_relaxed);
+    last_queue_log_game.store(0, std::memory_order_relaxed);
+    last_queue_log_chosen.store(0, std::memory_order_relaxed);
+    warn_not_installed_proxy.store(0, std::memory_order_relaxed);
+    warn_not_installed_base.store(0, std::memory_order_relaxed);
+    s_test_proxy_class_vptr = 0;
+    s_test_proxy_copy_vptr = 0;
+    s_proxy_vtable_notes = 0;
+    Check(events.depth == 0 && t_dedup.Depth() == 0 && s_callback_depth == 0 && s_readiness_depth == 0 && scope_depth == 0,
+          "all TLS/scope stacks empty after output alias tests");
+    Check(!s_fallback.Fired() && s_fallback.Count() == 0 && s_vptr_replacements.load() == saved_replacements,
+          "fallback and replacement state clean before TestVtableCopyEntry");
+    Check(s_records.Size() <= 11 && s_history.Size() <= 10,
+          "global vtable tables leave headroom for TestVtableCopyEntry");
+}
 } // namespace output_test
 #endif
 
@@ -1877,6 +2405,13 @@ int main() {
 #ifdef _WIN64
       TestNativeQueueOverflow();
       output_test::TestOutputAlias(); // verify loss of B leaves the ordinary inline one-shot for the next test
+      output_test::TestOutputAliasResolutionAndRefusal();
+#else
+      Check(!StreamlineBase_NoteGamePresent(1, 2, 3) && !StreamlineBase_EventCarried(1) &&
+            !StreamlineBase_NoteGamePresentDone(1) && !StreamlineBase_AliasOf(1) &&
+            !StreamlineBase_Carries(1), "Win32 Streamline base stubs return false/0");
+      StreamlineBase_NoteProxyPresent(1);
+      StreamlineBase_OnDestroyed(1);
 #endif
       TestVtableCopyEntry();
       TestVtableForwardsLiveClassSlot();

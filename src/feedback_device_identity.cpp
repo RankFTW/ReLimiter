@@ -13,6 +13,12 @@ constexpr GUID kReShadeUnwrappedObject = {
     0x7f2c9a11, 0x3b4e, 0x4d6a,
     { 0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42 }
 };
+// StreamlineRetrieveBaseInterface (sl.interposer.dll): D3D12Device::QueryInterface answers this with m_base
+// (m_base->AddRef(), S_OK, no proxy ref touch), whereas IID_IUnknown returns the proxy itself.
+constexpr GUID kStreamlineBase = {
+    0xadec44e2, 0x61f0, 0x45c3,
+    { 0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff }
+};
 // The class GUIDs under which ReShade's device proxies register themselves in the native device's private data
 // (d3d12/d3d12_device.hpp: D3D12Device, d3d11/d3d11_device.hpp: D3D11Device; SetPrivateData in their constructors).
 constexpr GUID kReShadeD3D12DeviceProxy = {
@@ -79,17 +85,21 @@ bool ReadProxyPointer11(IUnknown* native, IUnknown** proxy) noexcept {
     __except(EXCEPTION_EXECUTE_HANDLER) { found = false; }
     return found;
 }
-} // namespace
-
-IUnknown* DeviceIdentity_AcquireNative(IUnknown* incoming) noexcept {
-    if (!incoming) return nullptr;
+IUnknown* AcquireUnwrappedIdentity(IUnknown* start, bool unwrap_reshade) noexcept {
+    if (!start) return nullptr;
     IUnknown* layers[kMaxIdentityLayers] = {};   // the raw pointers of the layers seen, for cycle detection only
-    IUnknown* current = incoming; // First layer is borrowed from the caller.
+    IUnknown* current = start; // First layer is borrowed from the caller.
     bool owns_current = false;
     for (size_t layer = 0; layer < kMaxIdentityLayers; ++layer) {
         layers[layer] = current;
         IUnknown* unwrapped = nullptr;
-        const HRESULT status = QueryIdentity(current, kReShadeUnwrappedObject, &unwrapped);
+        HRESULT status = E_NOINTERFACE;
+        if (unwrap_reshade) {
+            status = QueryIdentity(current, kReShadeUnwrappedObject, &unwrapped);
+        }
+        if (status == E_NOINTERFACE) {
+            status = QueryIdentity(current, kStreamlineBase, &unwrapped);
+        }
         if (status == E_NOINTERFACE) {
             // Not a layer over another object: terminal.
         } else if (FAILED(status) || !unwrapped) {
@@ -120,12 +130,14 @@ IUnknown* DeviceIdentity_AcquireNative(IUnknown* incoming) noexcept {
     if (owns_current) ReleaseIdentity(current);
     return nullptr; // Incomplete normalization: fail closed at the depth bound.
 }
+} // namespace
+
+IUnknown* DeviceIdentity_AcquireNative(IUnknown* incoming) noexcept {
+    return AcquireUnwrappedIdentity(incoming, true);
+}
 
 IUnknown* DeviceIdentity_AcquireCanonicalOfNative(IUnknown* native) noexcept {
-    if (!native) return nullptr;
-    IUnknown* identity = nullptr;
-    QueryIdentity(native, __uuidof(IUnknown), &identity);
-    return identity;
+    return AcquireUnwrappedIdentity(native, false);
 }
 
 uint64_t DeviceIdentity_OfNative(uint64_t native) noexcept {
