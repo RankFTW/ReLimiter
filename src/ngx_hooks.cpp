@@ -36,6 +36,7 @@ static constexpr unsigned int NGX_Feature_RayReconstruction = 13;  // DLSS Ray R
 
 static NVSDK_NGX_Result NGX_GetUI(void* params, const char* name, unsigned int* out) {
     if (!params || !name || !out) return 0xBAD00000;
+    *out = 0;
     __try {
         void** vtable = *reinterpret_cast<void***>(params);
         using Fn = NVSDK_NGX_Result(__thiscall*)(void*, const char*, unsigned int*);
@@ -66,7 +67,7 @@ static std::atomic<uint32_t> s_render_h{0};
 static std::atomic<uint32_t> s_out_w{0};
 static std::atomic<uint32_t> s_out_h{0};
 static std::atomic<int>      s_quality{-1};
-static std::atomic<bool>     s_has_data{false};
+static std::atomic<bool>     s_sr_active{false};
 static std::atomic<bool>     s_ray_reconstruction{false};
 
 // Preset hints
@@ -81,8 +82,21 @@ static SRWLOCK s_fg_state_lock = SRWLOCK_INIT;
 static FgGenerationTimestamp s_fg_create_state;
 static constexpr double FG_CREATE_COOLDOWN_US = 3000000.0;  // 3 seconds
 
-// Handle tracking — only process EvaluateFeature for the SR handle
+// Handle tracking — separate slots for SR and RR so live switching and
+// non-SR/RR handle filtering (e.g. FG) work without clobbering either.
 static std::atomic<void*> s_dlss_sr_handle{nullptr};
+static std::atomic<void*> s_dlss_rr_handle{nullptr};
+
+// Constant-initialized TLS re-entrancy guards so nested Dispatcher -> SR/RR
+// calls never double-extract parameters, double-log, or misclassify RR as SR.
+static thread_local uint32_t t_ngx_create_depth = 0;
+static thread_local uint32_t t_ngx_eval_depth = 0;
+
+struct NgxDepthGuard {
+    uint32_t& depth;
+    explicit NgxDepthGuard(uint32_t& d) noexcept : depth(d) { ++depth; }
+    ~NgxDepthGuard() { --depth; }
+};
 
 // ── Frame Generation creation tracking ──
 
@@ -127,52 +141,99 @@ static void RecordFGFeatureCreated(unsigned int feature_id, uint64_t sampled_gen
     }
 }
 
-// ── Common parameter extraction ──
+// ── Shared parameter helpers ──
 
-static void ExtractDlssParams(void* params, unsigned int feature_id) {
-    // Ray Reconstruction
-    if (feature_id == NGX_Feature_RayReconstruction) {
-        s_ray_reconstruction.store(true, std::memory_order_relaxed);
-        s_rr_preset.store(5, std::memory_order_relaxed);
-        // Don't read resolution from RR params — they contain stale data.
-        // Resolution updates come from EvaluateFeature or SR CreateFeature.
-        // But do clear the SR handle so EvaluateFeature can re-adopt.
-        s_dlss_sr_handle.store(nullptr, std::memory_order_release);
-        LOG_INFO("NGX: DLSS Ray Reconstruction created (feature=%u)", feature_id);
-        return;
+static const char* QualityModeName(int quality) noexcept {
+    switch (quality) {
+        case 0:  return "Performance";
+        case 1:  return "Balanced";
+        case 2:  return "Quality";
+        case 3:  return "Ultra Performance";
+        case 4:  return "Ultra Quality";
+        case 5:  return "DLAA";
+        default: return "Unknown";
     }
+}
 
-    // Frame Generation is recorded only after CreateFeature succeeds with a valid handle.
-    if (feature_id == NGX_Feature_FrameGeneration) return;
-
-    // Only process SR features
-    if (feature_id != NGX_Feature_SuperSampling) {
-        // Log unknown features once
-        static uint32_t s_seen = 0;
-        if (feature_id < 32 && !(s_seen & (1u << feature_id))) {
-            s_seen |= (1u << feature_id);
-            LOG_INFO("NGX: CreateFeature called with feature=%u", feature_id);
+static const char* PresetHintKey(int quality, bool is_rr) noexcept {
+    if (is_rr) {
+        switch (quality) {
+            case 0:  return "RayReconstruction.Hint.Render.Preset.Performance";
+            case 1:  return "RayReconstruction.Hint.Render.Preset.Balanced";
+            case 2:  return "RayReconstruction.Hint.Render.Preset.Quality";
+            case 3:  return "RayReconstruction.Hint.Render.Preset.UltraPerformance";
+            case 4:  return "RayReconstruction.Hint.Render.Preset.UltraQuality";
+            case 5:  return "RayReconstruction.Hint.Render.Preset.DLAA";
+            default: return nullptr;
         }
-        return;
     }
+    switch (quality) {
+        case 0:  return "DLSS.Hint.Render.Preset.Performance";
+        case 1:  return "DLSS.Hint.Render.Preset.Balanced";
+        case 2:  return "DLSS.Hint.Render.Preset.Quality";
+        case 3:  return "DLSS.Hint.Render.Preset.UltraPerformance";
+        case 4:  return "DLSS.Hint.Render.Preset.UltraQuality";
+        case 5:  return "DLSS.Hint.Render.Preset.DLAA";
+        default: return nullptr;
+    }
+}
 
-    if (!params) return;
+static int DefaultPresetForQuality(int quality, bool is_rr) noexcept {
+    if (is_rr) return 6;  // DLSS 310.9+ RR default fallback: Preset F
+    switch (quality) {
+        case 0:  return 13;  // Performance -> M
+        case 1:  return 11;  // Balanced -> K
+        case 2:  return 11;  // Quality -> K
+        case 3:  return 12;  // Ultra Performance -> L
+        case 4:  return 11;  // Ultra Quality -> K
+        case 5:  return 11;  // DLAA -> K
+        default: return -1;
+    }
+}
 
-    // When SR is (re)created, clear RR flag. If RR is still active,
-    // its CreateFeature will fire right after and re-set it.
-    s_ray_reconstruction.store(false, std::memory_order_relaxed);
-    s_rr_preset.store(-1, std::memory_order_relaxed);
+static int ReadPresetHint(void* params, int quality, bool is_rr, int fallback_existing) {
+    int preset = -1;
+    const char* preset_key = PresetHintKey(quality, is_rr);
+    if (params && preset_key) {
+        __try {
+            int tmp = 0;
+            const NVSDK_NGX_Result r = NGX_GetI(params, preset_key, &tmp);
+            // Bit 31 sentinel values (e.g. 0x80000002) read negative via signed GetI
+            // and are cleanly ignored here.
+            if (NGX_SUCCEED(r) && tmp > 0 && tmp <= 26) {
+                preset = tmp;
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (preset > 0) return preset;
+    if (is_rr) return fallback_existing > 0 ? fallback_existing : DefaultPresetForQuality(quality, true);
+    return DefaultPresetForQuality(quality, false);
+}
+
+struct DlssCreateParams {
+    bool has_res = false;
+    unsigned int w = 0;
+    unsigned int h = 0;
+    unsigned int ow = 0;
+    unsigned int oh = 0;
+    int quality = -1;
+    int preset = -1;
+};
+
+static DlssCreateParams ReadCreateParams(void* params, bool is_rr) {
+    DlssCreateParams snap{};
+    if (!params) return snap;
 
     unsigned int w = 0, h = 0, ow = 0, oh = 0;
     int quality = -1;
-
+    bool ok = true;
     __try {
         // Streamline sets Width/Height to output resolution and uses
         // DLSS.Render.Subrect.Dimensions for actual render resolution.
         NGX_GetUI(params, "DLSS.Render.Subrect.Dimensions.Width", &w);
         NGX_GetUI(params, "DLSS.Render.Subrect.Dimensions.Height", &h);
 
-        // Fall back to standard Width/Height
+        // Fall back to standard Width/Height on CreateFeature
         if (w == 0 || h == 0) {
             NGX_GetUI(params, "Width", &w);
             NGX_GetUI(params, "Height", &h);
@@ -180,70 +241,94 @@ static void ExtractDlssParams(void* params, unsigned int feature_id) {
 
         NGX_GetUI(params, "OutWidth", &ow);
         NGX_GetUI(params, "OutHeight", &oh);
-        NGX_GetI(params, "PerfQualityValue", &quality);
+        int tmp_q = -1;
+        if (NGX_SUCCEED(NGX_GetI(params, "PerfQualityValue", &tmp_q)))
+            quality = tmp_q;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LOG_WARN("NGX: exception reading DLSS params");
+        ok = false;
+    }
+    if (!ok) {
+        LOG_WARN("NGX: exception reading DLSS %s params", is_rr ? "RR" : "SR");
+        return snap;
+    }
+
+    snap.w = w;
+    snap.h = h;
+    snap.ow = ow;
+    snap.oh = oh;
+    snap.quality = quality;
+    snap.has_res = (w > 0 && h > 0);
+    snap.preset = ReadPresetHint(params, quality, is_rr, 0);
+    return snap;
+}
+
+static void LogUnknownFeatureOnce(unsigned int feature_id) {
+    static std::atomic<uint32_t> s_seen{0};
+    if (feature_id < 32) {
+        const uint32_t bit = 1u << feature_id;
+        if (!(s_seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+            LOG_INFO("NGX: CreateFeature called with feature=%u", feature_id);
+        }
+    }
+}
+
+static void CommitCreateParams(unsigned int feature_id, const DlssCreateParams& snap, void* handle) {
+    if (!handle) return;
+
+    if (feature_id == NGX_Feature_RayReconstruction) {
+        // Guard allocator pointer reuse without clearing a live distinct SR handle.
+        if (s_dlss_sr_handle.load(std::memory_order_acquire) == handle) {
+            s_dlss_sr_handle.store(nullptr, std::memory_order_release);
+        }
+        s_dlss_rr_handle.store(handle, std::memory_order_release);
+        s_ray_reconstruction.store(true, std::memory_order_relaxed);
+        s_sr_active.store(false, std::memory_order_relaxed);
+
+        if (snap.has_res) {
+            s_render_w.store(snap.w, std::memory_order_relaxed);
+            s_render_h.store(snap.h, std::memory_order_relaxed);
+            if (snap.ow > 0) s_out_w.store(snap.ow, std::memory_order_relaxed);
+            if (snap.oh > 0) s_out_h.store(snap.oh, std::memory_order_relaxed);
+            if (snap.quality >= 0) s_quality.store(snap.quality, std::memory_order_relaxed);
+        }
+        const int rr_preset = snap.preset > 0 ? snap.preset : 6;
+        s_rr_preset.store(rr_preset, std::memory_order_relaxed);
+
+        if (snap.has_res) {
+            LOG_INFO("NGX: DLSS RR created — %ux%u -> %ux%u (%s, quality=%d, preset=%d)",
+                     snap.w, snap.h, snap.ow, snap.oh,
+                     QualityModeName(snap.quality), snap.quality, rr_preset);
+        } else {
+            LOG_INFO("NGX: DLSS Ray Reconstruction created (feature=%u, preset=%d)",
+                     feature_id, rr_preset);
+        }
         return;
     }
 
-    if (w == 0 || h == 0) return;
-
-    s_render_w.store(w, std::memory_order_relaxed);
-    s_render_h.store(h, std::memory_order_relaxed);
-    s_out_w.store(ow, std::memory_order_relaxed);
-    s_out_h.store(oh, std::memory_order_relaxed);
-    s_quality.store(quality, std::memory_order_relaxed);
-    s_has_data.store(true, std::memory_order_relaxed);
-
-    // Read preset hint for the active quality mode
-    int preset = -1;
-    __try {
-        const char* preset_key = nullptr;
-        switch (quality) {
-            case 0: preset_key = "DLSS.Hint.Render.Preset.Performance"; break;
-            case 1: preset_key = "DLSS.Hint.Render.Preset.Balanced"; break;
-            case 2: preset_key = "DLSS.Hint.Render.Preset.Quality"; break;
-            case 3: preset_key = "DLSS.Hint.Render.Preset.UltraPerformance"; break;
-            case 4: preset_key = "DLSS.Hint.Render.Preset.UltraQuality"; break;
-            case 5: preset_key = "DLSS.Hint.Render.Preset.DLAA"; break;
+    if (feature_id == NGX_Feature_SuperSampling) {
+        // Guard allocator pointer reuse without clearing a live distinct RR handle.
+        if (s_dlss_rr_handle.load(std::memory_order_acquire) == handle) {
+            s_dlss_rr_handle.store(nullptr, std::memory_order_release);
         }
-        if (preset_key) {
-            int tmp = 0;
-            NVSDK_NGX_Result r = NGX_GetI(params, preset_key, &tmp);
-            if (NGX_SUCCEED(r) && tmp >= 0 && tmp <= 26)
-                preset = tmp;
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+        s_dlss_sr_handle.store(handle, std::memory_order_release);
+        s_ray_reconstruction.store(false, std::memory_order_relaxed);
+        s_sr_active.store(true, std::memory_order_relaxed);
+        s_rr_preset.store(-1, std::memory_order_relaxed);
 
-    // If the game didn't set a preset hint, use the DLSS 4.x SDK defaults.
-    // These are the presets the DLL uses internally when no hint is provided.
-    // DLSS 4.x (SDK 310+) defaults:
-    //   DLAA/UltraQuality/Quality/Balanced: K (index 11)
-    //   Performance: M (index 13)
-    //   Ultra Performance: L (index 12)
-    if (preset <= 0) {
-        switch (quality) {
-            case 0: preset = 13; break;  // Performance -> M
-            case 1: preset = 11; break;  // Balanced -> K
-            case 2: preset = 11; break;  // Quality -> K
-            case 3: preset = 12; break;  // Ultra Performance -> L
-            case 4: preset = 11; break;  // Ultra Quality -> K
-            case 5: preset = 11; break;  // DLAA -> K
+        if (snap.has_res) {
+            s_render_w.store(snap.w, std::memory_order_relaxed);
+            s_render_h.store(snap.h, std::memory_order_relaxed);
+            s_out_w.store(snap.ow, std::memory_order_relaxed);
+            s_out_h.store(snap.oh, std::memory_order_relaxed);
+            s_quality.store(snap.quality, std::memory_order_relaxed);
+            s_sr_preset.store(snap.preset, std::memory_order_relaxed);
+            LOG_INFO("NGX: DLSS SR created — %ux%u -> %ux%u (%s, quality=%d, preset=%d)",
+                     snap.w, snap.h, snap.ow, snap.oh,
+                     QualityModeName(snap.quality), snap.quality, snap.preset);
+        } else {
+            LOG_INFO("NGX: DLSS SR created (feature=%u, no resolution params)", feature_id);
         }
     }
-    s_sr_preset.store(preset, std::memory_order_relaxed);
-
-    const char* mode = "Unknown";
-    switch (quality) {
-        case 0: mode = "Performance"; break;
-        case 1: mode = "Balanced"; break;
-        case 2: mode = "Quality"; break;
-        case 3: mode = "Ultra Performance"; break;
-        case 4: mode = "Ultra Quality"; break;
-        case 5: mode = "DLAA"; break;
-    }
-    LOG_INFO("NGX: DLSS SR created — %ux%u -> %ux%u (%s, quality=%d, preset=%d)",
-             w, h, ow, oh, mode, quality, preset);
 }
 
 // ── EvaluateFeature parameter update ──
@@ -251,14 +336,18 @@ static void ExtractDlssParams(void* params, unsigned int feature_id) {
 static void UpdateDlssParamsFromEval(void* params, void* handle) {
     if (!handle || !params) return;
 
-    // If we have a known SR handle, only process calls for that handle.
-    // Don't clear on mismatch — RR and FG also call EvaluateFeature
-    // with their own handles.
-    void* dlss_sr_handle = s_dlss_sr_handle.load(std::memory_order_acquire);
-    if (dlss_sr_handle && handle != dlss_sr_handle) return;
+    void* sr_handle = s_dlss_sr_handle.load(std::memory_order_acquire);
+    void* rr_handle = s_dlss_rr_handle.load(std::memory_order_acquire);
+    const bool is_rr = (rr_handle && handle == rr_handle);
+    const bool is_sr = (sr_handle && handle == sr_handle);
+    if (!is_rr && !is_sr) {
+        // Ignore FG or unrelated handles when either SR or RR handle is tracked.
+        if (sr_handle || rr_handle) return;
+    }
 
     unsigned int w = 0, h = 0, ow = 0, oh = 0;
     int quality = -1;
+    bool has_quality = false;
 
     __try {
         NGX_GetUI(params, "DLSS.Render.Subrect.Dimensions.Width", &w);
@@ -269,7 +358,11 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
         // actual subrect dimensions are present.
         NGX_GetUI(params, "OutWidth", &ow);
         NGX_GetUI(params, "OutHeight", &oh);
-        NGX_GetI(params, "PerfQualityValue", &quality);
+        int tmp_q = -1;
+        if (NGX_SUCCEED(NGX_GetI(params, "PerfQualityValue", &tmp_q))) {
+            quality = tmp_q;
+            has_quality = true;
+        }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
@@ -279,7 +372,7 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
         // but don't touch render resolution.
         if (ow > 0) s_out_w.store(ow, std::memory_order_relaxed);
         if (oh > 0) s_out_h.store(oh, std::memory_order_relaxed);
-        if (quality >= 0) {
+        if (has_quality && quality >= 0) {
             int prev_q = s_quality.load(std::memory_order_relaxed);
             if (quality != prev_q) {
                 s_quality.store(quality, std::memory_order_relaxed);
@@ -289,92 +382,106 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
         return;
     }
 
-    // Late adoption: if we missed CreateFeature, adopt this handle.
-    if (!dlss_sr_handle && quality >= 0 && quality <= 5) {
-        void* expected = nullptr;
-        if (s_dlss_sr_handle.compare_exchange_strong(
-                expected,
-                handle,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            LOG_INFO("NGX: DLSS SR handle adopted from EvaluateFeature (late hook)");
+    // Late adoption: if neither handle is known (missed CreateFeature), adopt as SR.
+    // Non-zero DLSS.Render.Subrect.Dimensions already filters out FG; allow omitted
+    // PerfQualityValue while still rejecting out-of-range values when provided.
+    bool adopted_sr = false;
+    if (!is_rr && !is_sr) {
+        if (!has_quality || (quality >= 0 && quality <= 5)) {
+            void* expected = nullptr;
+            if (s_dlss_sr_handle.compare_exchange_strong(
+                    expected,
+                    handle,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                adopted_sr = true;
+                LOG_INFO("NGX: DLSS SR handle adopted from EvaluateFeature (late hook)");
+            } else {
+                return;
+            }
+        } else {
+            return;
         }
-        // Even without valid quality (RR-only mode), update resolution.
-        // The first EvaluateFeature after RR CreateFeature has the correct resolution.
     }
 
-    // Only update if something changed
-    uint32_t prev_w = s_render_w.load(std::memory_order_relaxed);
-    uint32_t prev_h = s_render_h.load(std::memory_order_relaxed);
-    int prev_q = s_quality.load(std::memory_order_relaxed);
+    bool mode_changed = false;
+    if (is_rr) {
+        mode_changed = !s_ray_reconstruction.exchange(true, std::memory_order_relaxed);
+        if (mode_changed) {
+            s_sr_active.store(false, std::memory_order_relaxed);
+        }
+    } else if (is_sr || adopted_sr) {
+        mode_changed = s_ray_reconstruction.exchange(false, std::memory_order_relaxed);
+        const bool was_sr = s_sr_active.exchange(true, std::memory_order_relaxed);
+        if (!was_sr) mode_changed = true;
+    }
 
-    bool res_changed = (w != prev_w || h != prev_h);
-    bool qual_changed = (quality >= 0 && quality != prev_q);
+    const uint32_t prev_w = s_render_w.load(std::memory_order_relaxed);
+    const uint32_t prev_h = s_render_h.load(std::memory_order_relaxed);
+    const int prev_q = s_quality.load(std::memory_order_relaxed);
 
-    if (!res_changed && !qual_changed) return;
+    const bool res_changed = (w != prev_w || h != prev_h);
+    const bool qual_changed = (has_quality && quality >= 0 && quality != prev_q);
+
+    if (!res_changed && !qual_changed && !mode_changed) return;
 
     s_render_w.store(w, std::memory_order_relaxed);
     s_render_h.store(h, std::memory_order_relaxed);
     if (ow > 0) s_out_w.store(ow, std::memory_order_relaxed);
     if (oh > 0) s_out_h.store(oh, std::memory_order_relaxed);
-    if (quality >= 0) s_quality.store(quality, std::memory_order_relaxed);
-    s_has_data.store(true, std::memory_order_relaxed);
+    if (has_quality && quality >= 0) s_quality.store(quality, std::memory_order_relaxed);
 
-    // Read preset hint
+    const int effective_quality = (has_quality && quality >= 0) ? quality : prev_q;
     int preset = -1;
-    __try {
-        const char* preset_key = nullptr;
-        switch (quality) {
-            case 0: preset_key = "DLSS.Hint.Render.Preset.Performance"; break;
-            case 1: preset_key = "DLSS.Hint.Render.Preset.Balanced"; break;
-            case 2: preset_key = "DLSS.Hint.Render.Preset.Quality"; break;
-            case 3: preset_key = "DLSS.Hint.Render.Preset.UltraPerformance"; break;
-            case 4: preset_key = "DLSS.Hint.Render.Preset.UltraQuality"; break;
-            case 5: preset_key = "DLSS.Hint.Render.Preset.DLAA"; break;
+    if (is_rr) {
+        preset = ReadPresetHint(params, effective_quality, true, s_rr_preset.load(std::memory_order_relaxed));
+        if (preset > 0) {
+            s_rr_preset.store(preset, std::memory_order_relaxed);
         }
-        if (preset_key) {
-            int tmp = 0;
-            NVSDK_NGX_Result r = NGX_GetI(params, preset_key, &tmp);
-            if (NGX_SUCCEED(r) && tmp >= 0 && tmp <= 26)
-                preset = tmp;
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
-    // Default fallback for games that don't set preset hints
-    if (preset <= 0) {
-        switch (quality) {
-            case 0: preset = 13; break;  // Performance -> M
-            case 1: preset = 11; break;  // Balanced -> K
-            case 2: preset = 11; break;  // Quality -> K
-            case 3: preset = 12; break;  // Ultra Performance -> L
-            case 4: preset = 11; break;  // Ultra Quality -> K
-            case 5: preset = 11; break;  // DLAA -> K
+    } else {
+        preset = ReadPresetHint(params, effective_quality, false, 0);
+        if (preset > 0) {
+            s_sr_preset.store(preset, std::memory_order_relaxed);
         }
     }
-    if (preset >= 0)
-        s_sr_preset.store(preset, std::memory_order_relaxed);
 
-    const char* mode = "Unknown";
-    switch (quality) {
-        case 0: mode = "Performance"; break;
-        case 1: mode = "Balanced"; break;
-        case 2: mode = "Quality"; break;
-        case 3: mode = "Ultra Performance"; break;
-        case 4: mode = "Ultra Quality"; break;
-        case 5: mode = "DLAA"; break;
-    }
-    LOG_INFO("NGX: DLSS SR updated — %ux%u -> %ux%u (%s, quality=%d, preset=%d)",
-             w, h, ow, oh, mode, quality, preset);
+    LOG_INFO("NGX: DLSS %s updated — %ux%u -> %ux%u (%s, quality=%d, preset=%d)",
+             is_rr ? "RR" : "SR",
+             w, h, ow, oh, QualityModeName(effective_quality), effective_quality, preset);
 }
 
-// ── D3D12 hooks ──
+// ── Role x Slot tables & detours ──
+
+enum class NGXHookRole : uint8_t {
+    Dispatcher = 0,  // _nvngx.dll, nvngx.dll (sees SR=1, FG=11, RR=13)
+    SR = 1,          // nvngx_dlss.dll, _nvngx_dlss.dll
+    RR = 2,          // nvngx_dlssd.dll, _nvngx_dlssd.dll
+    Count = 3,
+};
+
+enum class NGXHookSlot : uint8_t {
+    D3D12Create = 0,
+    D3D12Evaluate = 1,
+    D3D11Create = 2,
+    D3D11Evaluate = 3,
+    Count = 4,
+};
+
+static constexpr size_t kRoleCount = static_cast<size_t>(NGXHookRole::Count);
 
 using NGX_D3D12_CreateFeature_fn = NVSDK_NGX_Result(__cdecl*)(
     void* cmd_list, unsigned int feature, void* params, NVSDK_NGX_Handle** handle);
 using NGX_D3D12_EvaluateFeature_fn = NVSDK_NGX_Result(__cdecl*)(
     void* cmd_list, void* handle, void* params, void* callback);
+using NGX_D3D11_CreateFeature_fn = NVSDK_NGX_Result(__cdecl*)(
+    void* dev_ctx, unsigned int feature, void* params, NVSDK_NGX_Handle** handle);
+using NGX_D3D11_EvaluateFeature_fn = NVSDK_NGX_Result(__cdecl*)(
+    void* dev_ctx, void* handle, void* params, void* callback);
 
-static std::atomic<NGX_D3D12_CreateFeature_fn> s_orig_d3d12_create{nullptr};
-static std::atomic<NGX_D3D12_EvaluateFeature_fn> s_orig_d3d12_eval{nullptr};
+static std::array<std::atomic<NGX_D3D12_CreateFeature_fn>, kRoleCount> s_orig_d3d12_create{};
+static std::array<std::atomic<NGX_D3D12_EvaluateFeature_fn>, kRoleCount> s_orig_d3d12_eval{};
+static std::array<std::atomic<NGX_D3D11_CreateFeature_fn>, kRoleCount> s_orig_d3d11_create{};
+static std::array<std::atomic<NGX_D3D11_EvaluateFeature_fn>, kRoleCount> s_orig_d3d11_eval{};
 
 static NVSDK_NGX_Result InvokeD3D12Create(
     NGX_D3D12_CreateFeature_fn original,
@@ -398,59 +505,6 @@ static NVSDK_NGX_Result InvokeD3D12Evaluate(
     __except(EXCEPTION_EXECUTE_HANDLER) { return 0xBAD00000; }
 }
 
-static NVSDK_NGX_Result __cdecl Hook_D3D12_CreateFeature(
-    void* cmd_list, unsigned int feature, void* params, NVSDK_NGX_Handle** handle)
-{
-    RuntimeCallbackGuard callback;
-    const NGX_D3D12_CreateFeature_fn original =
-        s_orig_d3d12_create.load(std::memory_order_acquire);
-    if (!original) return 0xBAD00000;
-    if (callback.IsStopping())
-        return InvokeD3D12Create(original, cmd_list, feature, params, handle);
-
-    const uint64_t fg_generation =
-        (feature == NGX_Feature_FrameGeneration)
-            ? s_fg_create_state.BeginObservation()
-            : 0;
-    ExtractDlssParams(params, feature);
-    NVSDK_NGX_Result res =
-        InvokeD3D12Create(original, cmd_list, feature, params, handle);
-    if (NGX_SUCCEED(res) && handle && *handle) {
-        if (feature == NGX_Feature_SuperSampling) {
-            s_dlss_sr_handle.store(*handle, std::memory_order_release);
-        } else if (feature == NGX_Feature_FrameGeneration) {
-            RecordFGFeatureCreated(feature, fg_generation);
-        }
-    }
-    return res;
-}
-
-static NVSDK_NGX_Result __cdecl Hook_D3D12_EvaluateFeature(
-    void* cmd_list, void* handle, void* params, void* callback_context)
-{
-    RuntimeCallbackGuard callback;
-    const NGX_D3D12_EvaluateFeature_fn original =
-        s_orig_d3d12_eval.load(std::memory_order_acquire);
-    if (!original) return 0xBAD00000;
-    if (callback.IsStopping())
-        return InvokeD3D12Evaluate(
-            original, cmd_list, handle, params, callback_context);
-
-    UpdateDlssParamsFromEval(params, handle);
-    return InvokeD3D12Evaluate(
-        original, cmd_list, handle, params, callback_context);
-}
-
-// ── D3D11 hooks ──
-
-using NGX_D3D11_CreateFeature_fn = NVSDK_NGX_Result(__cdecl*)(
-    void* dev_ctx, unsigned int feature, void* params, NVSDK_NGX_Handle** handle);
-using NGX_D3D11_EvaluateFeature_fn = NVSDK_NGX_Result(__cdecl*)(
-    void* dev_ctx, void* handle, void* params, void* callback);
-
-static std::atomic<NGX_D3D11_CreateFeature_fn> s_orig_d3d11_create{nullptr};
-static std::atomic<NGX_D3D11_EvaluateFeature_fn> s_orig_d3d11_eval{nullptr};
-
 static NVSDK_NGX_Result InvokeD3D11Create(
     NGX_D3D11_CreateFeature_fn original,
     void* device_context,
@@ -473,26 +527,36 @@ static NVSDK_NGX_Result InvokeD3D11Evaluate(
     __except(EXCEPTION_EXECUTE_HANDLER) { return 0xBAD00000; }
 }
 
-static NVSDK_NGX_Result __cdecl Hook_D3D11_CreateFeature(
-    void* dev_ctx, unsigned int feature, void* params, NVSDK_NGX_Handle** handle)
+template <NGXHookRole Role>
+static NVSDK_NGX_Result __cdecl Hook_D3D12_Create_Role(
+    void* cmd_list, unsigned int feature, void* params, NVSDK_NGX_Handle** handle)
 {
     RuntimeCallbackGuard callback;
-    const NGX_D3D11_CreateFeature_fn original =
-        s_orig_d3d11_create.load(std::memory_order_acquire);
+    const NGX_D3D12_CreateFeature_fn original =
+        s_orig_d3d12_create[static_cast<size_t>(Role)].load(std::memory_order_acquire);
     if (!original) return 0xBAD00000;
-    if (callback.IsStopping())
-        return InvokeD3D11Create(original, dev_ctx, feature, params, handle);
+    if (callback.IsStopping() || t_ngx_create_depth > 0)
+        return InvokeD3D12Create(original, cmd_list, feature, params, handle);
 
+    NgxDepthGuard depth(t_ngx_create_depth);
     const uint64_t fg_generation =
         (feature == NGX_Feature_FrameGeneration)
             ? s_fg_create_state.BeginObservation()
             : 0;
-    ExtractDlssParams(params, feature);
-    NVSDK_NGX_Result res =
-        InvokeD3D11Create(original, dev_ctx, feature, params, handle);
+    DlssCreateParams snap{};
+    if (feature == NGX_Feature_SuperSampling) {
+        snap = ReadCreateParams(params, false);
+    } else if (feature == NGX_Feature_RayReconstruction) {
+        snap = ReadCreateParams(params, true);
+    } else if (feature != NGX_Feature_FrameGeneration) {
+        LogUnknownFeatureOnce(feature);
+    }
+
+    const NVSDK_NGX_Result res =
+        InvokeD3D12Create(original, cmd_list, feature, params, handle);
     if (NGX_SUCCEED(res) && handle && *handle) {
-        if (feature == NGX_Feature_SuperSampling) {
-            s_dlss_sr_handle.store(*handle, std::memory_order_release);
+        if (feature == NGX_Feature_SuperSampling || feature == NGX_Feature_RayReconstruction) {
+            CommitCreateParams(feature, snap, *handle);
         } else if (feature == NGX_Feature_FrameGeneration) {
             RecordFGFeatureCreated(feature, fg_generation);
         }
@@ -500,30 +564,111 @@ static NVSDK_NGX_Result __cdecl Hook_D3D11_CreateFeature(
     return res;
 }
 
-static NVSDK_NGX_Result __cdecl Hook_D3D11_EvaluateFeature(
+template <NGXHookRole Role>
+static NVSDK_NGX_Result __cdecl Hook_D3D12_Eval_Role(
+    void* cmd_list, void* handle, void* params, void* callback_context)
+{
+    RuntimeCallbackGuard callback;
+    const NGX_D3D12_EvaluateFeature_fn original =
+        s_orig_d3d12_eval[static_cast<size_t>(Role)].load(std::memory_order_acquire);
+    if (!original) return 0xBAD00000;
+    if (callback.IsStopping() || t_ngx_eval_depth > 0)
+        return InvokeD3D12Evaluate(
+            original, cmd_list, handle, params, callback_context);
+
+    NgxDepthGuard depth(t_ngx_eval_depth);
+    UpdateDlssParamsFromEval(params, handle);
+    return InvokeD3D12Evaluate(
+        original, cmd_list, handle, params, callback_context);
+}
+
+template <NGXHookRole Role>
+static NVSDK_NGX_Result __cdecl Hook_D3D11_Create_Role(
+    void* dev_ctx, unsigned int feature, void* params, NVSDK_NGX_Handle** handle)
+{
+    RuntimeCallbackGuard callback;
+    const NGX_D3D11_CreateFeature_fn original =
+        s_orig_d3d11_create[static_cast<size_t>(Role)].load(std::memory_order_acquire);
+    if (!original) return 0xBAD00000;
+    if (callback.IsStopping() || t_ngx_create_depth > 0)
+        return InvokeD3D11Create(original, dev_ctx, feature, params, handle);
+
+    NgxDepthGuard depth(t_ngx_create_depth);
+    const uint64_t fg_generation =
+        (feature == NGX_Feature_FrameGeneration)
+            ? s_fg_create_state.BeginObservation()
+            : 0;
+    DlssCreateParams snap{};
+    if (feature == NGX_Feature_SuperSampling) {
+        snap = ReadCreateParams(params, false);
+    } else if (feature == NGX_Feature_RayReconstruction) {
+        snap = ReadCreateParams(params, true);
+    } else if (feature != NGX_Feature_FrameGeneration) {
+        LogUnknownFeatureOnce(feature);
+    }
+
+    const NVSDK_NGX_Result res =
+        InvokeD3D11Create(original, dev_ctx, feature, params, handle);
+    if (NGX_SUCCEED(res) && handle && *handle) {
+        if (feature == NGX_Feature_SuperSampling || feature == NGX_Feature_RayReconstruction) {
+            CommitCreateParams(feature, snap, *handle);
+        } else if (feature == NGX_Feature_FrameGeneration) {
+            RecordFGFeatureCreated(feature, fg_generation);
+        }
+    }
+    return res;
+}
+
+template <NGXHookRole Role>
+static NVSDK_NGX_Result __cdecl Hook_D3D11_Eval_Role(
     void* dev_ctx, void* handle, void* params, void* callback_context)
 {
     RuntimeCallbackGuard callback;
     const NGX_D3D11_EvaluateFeature_fn original =
-        s_orig_d3d11_eval.load(std::memory_order_acquire);
+        s_orig_d3d11_eval[static_cast<size_t>(Role)].load(std::memory_order_acquire);
     if (!original) return 0xBAD00000;
-    if (callback.IsStopping())
+    if (callback.IsStopping() || t_ngx_eval_depth > 0)
         return InvokeD3D11Evaluate(
             original, dev_ctx, handle, params, callback_context);
 
+    NgxDepthGuard depth(t_ngx_eval_depth);
     UpdateDlssParamsFromEval(params, handle);
     return InvokeD3D11Evaluate(
         original, dev_ctx, handle, params, callback_context);
 }
 
-// ── Hook lifecycle ──
+static void* DetourFor(NGXHookRole role, NGXHookSlot slot) noexcept {
+    switch (role) {
+        case NGXHookRole::Dispatcher:
+            switch (slot) {
+                case NGXHookSlot::D3D12Create:   return reinterpret_cast<void*>(&Hook_D3D12_Create_Role<NGXHookRole::Dispatcher>);
+                case NGXHookSlot::D3D12Evaluate: return reinterpret_cast<void*>(&Hook_D3D12_Eval_Role<NGXHookRole::Dispatcher>);
+                case NGXHookSlot::D3D11Create:   return reinterpret_cast<void*>(&Hook_D3D11_Create_Role<NGXHookRole::Dispatcher>);
+                case NGXHookSlot::D3D11Evaluate: return reinterpret_cast<void*>(&Hook_D3D11_Eval_Role<NGXHookRole::Dispatcher>);
+                default: return nullptr;
+            }
+        case NGXHookRole::SR:
+            switch (slot) {
+                case NGXHookSlot::D3D12Create:   return reinterpret_cast<void*>(&Hook_D3D12_Create_Role<NGXHookRole::SR>);
+                case NGXHookSlot::D3D12Evaluate: return reinterpret_cast<void*>(&Hook_D3D12_Eval_Role<NGXHookRole::SR>);
+                case NGXHookSlot::D3D11Create:   return reinterpret_cast<void*>(&Hook_D3D11_Create_Role<NGXHookRole::SR>);
+                case NGXHookSlot::D3D11Evaluate: return reinterpret_cast<void*>(&Hook_D3D11_Eval_Role<NGXHookRole::SR>);
+                default: return nullptr;
+            }
+        case NGXHookRole::RR:
+            switch (slot) {
+                case NGXHookSlot::D3D12Create:   return reinterpret_cast<void*>(&Hook_D3D12_Create_Role<NGXHookRole::RR>);
+                case NGXHookSlot::D3D12Evaluate: return reinterpret_cast<void*>(&Hook_D3D12_Eval_Role<NGXHookRole::RR>);
+                case NGXHookSlot::D3D11Create:   return reinterpret_cast<void*>(&Hook_D3D11_Create_Role<NGXHookRole::RR>);
+                case NGXHookSlot::D3D11Evaluate: return reinterpret_cast<void*>(&Hook_D3D11_Eval_Role<NGXHookRole::RR>);
+                default: return nullptr;
+            }
+        default:
+            return nullptr;
+    }
+}
 
-enum class NGXHookSlot : uint8_t {
-    D3D12Create,
-    D3D12Evaluate,
-    D3D11Create,
-    D3D11Evaluate,
-};
+// ── Hook lifecycle ──
 
 enum class NGXHookState : uint8_t {
     Uninstalled,
@@ -535,6 +680,7 @@ enum class NGXHookState : uint8_t {
 
 struct NGXHookRecord {
     void* target = nullptr;
+    NGXHookRole role = NGXHookRole::Dispatcher;
     NGXHookSlot slot = NGXHookSlot::D3D12Create;
 };
 
@@ -543,22 +689,43 @@ struct NGXHookPlan {
     void* detour = nullptr;
     void* trampoline = nullptr;
     const wchar_t* module_name = nullptr;
+    NGXHookRole role = NGXHookRole::Dispatcher;
     NGXHookSlot slot = NGXHookSlot::D3D12Create;
     bool created = false;
     bool enabled = false;
 };
 
 static constexpr size_t kMaxHookTargets = 16;
-static constexpr size_t kMaxHookPlans = 4;
+static constexpr size_t kMaxHookPlans = 12;  // 3 roles x 4 slots
 static SRWLOCK s_hook_lifecycle_lock = SRWLOCK_INIT;
 static NGXHookState s_hook_state = NGXHookState::Uninstalled;
-static std::atomic<bool> s_installed{false};
+static std::atomic<bool> s_dispatcher_installed{false};
+static std::atomic<bool> s_dispatcher_fully_covered{false};
 static std::array<NGXHookRecord, kMaxHookTargets> s_hook_records{};
 static size_t s_hook_count = 0;
 static std::atomic<bool> s_version_start_allowed{true};
+static bool s_ngx_modules_logged = false;
+
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+using NgxTestGetModuleFn = HMODULE(*)(const wchar_t*);
+using NgxTestGetProcFn = void*(*)(HMODULE, const char*);
+using NgxTestFreeModuleFn = void(*)(HMODULE);
+static NgxTestGetModuleFn s_test_get_module = nullptr;
+static NgxTestGetProcFn s_test_get_proc = nullptr;
+static NgxTestFreeModuleFn s_test_free_module = nullptr;
+#endif
 
 static bool StopVersionThread();
 static void ClearVersionSnapshot();
+
+static const char* HookRoleName(NGXHookRole role) noexcept {
+    switch (role) {
+        case NGXHookRole::Dispatcher: return "dispatcher";
+        case NGXHookRole::SR:         return "sr";
+        case NGXHookRole::RR:         return "rr";
+        default:                      return "unknown";
+    }
+}
 
 static const char* HookSlotName(NGXHookSlot slot) noexcept {
     switch (slot) {
@@ -570,56 +737,63 @@ static const char* HookSlotName(NGXHookSlot slot) noexcept {
     }
 }
 
-static bool OriginalPublished(NGXHookSlot slot) noexcept {
+static bool OriginalPublished(NGXHookRole role, NGXHookSlot slot) noexcept {
+    const size_t r = static_cast<size_t>(role);
+    if (r >= kRoleCount) return false;
     switch (slot) {
         case NGXHookSlot::D3D12Create:
-            return s_orig_d3d12_create.load(std::memory_order_acquire) != nullptr;
+            return s_orig_d3d12_create[r].load(std::memory_order_acquire) != nullptr;
         case NGXHookSlot::D3D12Evaluate:
-            return s_orig_d3d12_eval.load(std::memory_order_acquire) != nullptr;
+            return s_orig_d3d12_eval[r].load(std::memory_order_acquire) != nullptr;
         case NGXHookSlot::D3D11Create:
-            return s_orig_d3d11_create.load(std::memory_order_acquire) != nullptr;
+            return s_orig_d3d11_create[r].load(std::memory_order_acquire) != nullptr;
         case NGXHookSlot::D3D11Evaluate:
-            return s_orig_d3d11_eval.load(std::memory_order_acquire) != nullptr;
+            return s_orig_d3d11_eval[r].load(std::memory_order_acquire) != nullptr;
         default:
             return false;
     }
 }
 
-static void PublishOriginal(NGXHookSlot slot, void* trampoline) noexcept {
+static void PublishOriginal(NGXHookRole role, NGXHookSlot slot, void* trampoline) noexcept {
+    const size_t r = static_cast<size_t>(role);
+    if (r >= kRoleCount) return;
     switch (slot) {
         case NGXHookSlot::D3D12Create:
-            s_orig_d3d12_create.store(
+            s_orig_d3d12_create[r].store(
                 reinterpret_cast<NGX_D3D12_CreateFeature_fn>(trampoline),
                 std::memory_order_release);
             break;
         case NGXHookSlot::D3D12Evaluate:
-            s_orig_d3d12_eval.store(
+            s_orig_d3d12_eval[r].store(
                 reinterpret_cast<NGX_D3D12_EvaluateFeature_fn>(trampoline),
                 std::memory_order_release);
             break;
         case NGXHookSlot::D3D11Create:
-            s_orig_d3d11_create.store(
+            s_orig_d3d11_create[r].store(
                 reinterpret_cast<NGX_D3D11_CreateFeature_fn>(trampoline),
                 std::memory_order_release);
             break;
         case NGXHookSlot::D3D11Evaluate:
-            s_orig_d3d11_eval.store(
+            s_orig_d3d11_eval[r].store(
                 reinterpret_cast<NGX_D3D11_EvaluateFeature_fn>(trampoline),
                 std::memory_order_release);
+            break;
+        default:
             break;
     }
 }
 
-static void ClearOriginal(NGXHookSlot slot) noexcept {
-    PublishOriginal(slot, nullptr);
+static void ClearOriginal(NGXHookRole role, NGXHookSlot slot) noexcept {
+    PublishOriginal(role, slot, nullptr);
 }
 
-static bool PlanContainsSlot(
+static bool PlanContainsRoleSlot(
     const std::array<NGXHookPlan, kMaxHookPlans>& plans,
     size_t plan_count,
+    NGXHookRole role,
     NGXHookSlot slot) noexcept {
     for (size_t i = 0; i < plan_count; ++i) {
-        if (plans[i].slot == slot) return true;
+        if (plans[i].role == role && plans[i].slot == slot) return true;
     }
     return false;
 }
@@ -634,35 +808,81 @@ static bool PlanContainsTarget(
     return false;
 }
 
+static bool RecordContainsTarget(void* target) noexcept {
+    for (size_t i = 0; i < s_hook_count; ++i) {
+        if (s_hook_records[i].target == target) return true;
+    }
+    return false;
+}
+
+static void* ResolveProc(HMODULE module, const char* function_name) noexcept {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    if (s_test_get_proc) return s_test_get_proc(module, function_name);
+#endif
+    return reinterpret_cast<void*>(GetProcAddress(module, function_name));
+}
+
+static HMODULE AcquireModuleHandle(const wchar_t* module_name) noexcept {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    if (s_test_get_module) return s_test_get_module(module_name);
+#endif
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(0, module_name, &module)) return nullptr;
+    return module;
+}
+
+static void ReleaseModuleHandle(HMODULE module) noexcept {
+#ifdef RELIMITER_FG_LIFECYCLE_TEST
+    if (s_test_free_module) {
+        s_test_free_module(module);
+        return;
+    }
+#endif
+    FreeLibrary(module);
+}
+
 static void AddHookPlan(
     std::array<NGXHookPlan, kMaxHookPlans>& plans,
     size_t* plan_count,
+    uint32_t* existing_slot_mask,
     HMODULE module,
     const wchar_t* module_name,
     const char* function_name,
-    void* detour,
+    NGXHookRole role,
     NGXHookSlot slot) {
-    if (*plan_count >= plans.size() || OriginalPublished(slot) ||
-        PlanContainsSlot(plans, *plan_count, slot)) {
+    if (*plan_count >= plans.size() || OriginalPublished(role, slot) ||
+        PlanContainsRoleSlot(plans, *plan_count, role, slot)) {
         return;
     }
 
-    void* target = reinterpret_cast<void*>(GetProcAddress(module, function_name));
+    void* target = ResolveProc(module, function_name);
     if (!target) return;
+    // Skip pinning when this target is already recorded (pinned) or planned.
+    if (RecordContainsTarget(target)) {
+        if (existing_slot_mask) {
+            *existing_slot_mask |= (1u << static_cast<uint32_t>(slot));
+        }
+        return;
+    }
+    if (PlanContainsTarget(plans, *plan_count, target)) {
+        LOG_WARN("NGX: duplicate target %p for %s (%s) from %ls ignored",
+                 target, function_name, HookRoleName(role), module_name);
+        return;
+    }
+
+    void* detour = DetourFor(role, slot);
+    if (!detour) return;
+
     // module is referenced by AddModulePlans while this address is resolved.
     // Retain its actual image before dropping that temporary module reference.
     if (!Hooks_PinTargetModule(target)) return;
-    if (PlanContainsTarget(plans, *plan_count, target)) {
-        LOG_WARN("NGX: duplicate target %p for %s from %ls ignored",
-                 target, function_name, module_name);
-        return;
-    }
 
     plans[*plan_count] = {
         target,
         detour,
         nullptr,
         module_name,
+        role,
         slot,
         false,
         false,
@@ -672,39 +892,39 @@ static void AddHookPlan(
 
 static size_t AddModulePlans(
     const wchar_t* module_name,
+    NGXHookRole role,
+    bool allow_d3d12,
+    bool allow_d3d11,
     std::array<NGXHookPlan, kMaxHookPlans>& plans,
-    size_t* plan_count) {
-    HMODULE module = nullptr;
-    if (!GetModuleHandleExW(0, module_name, &module)) return 0;
+    size_t* plan_count,
+    uint32_t* out_existing_slot_mask) {
+    HMODULE module = AcquireModuleHandle(module_name);
+    if (!module) return 0;
 
     const size_t count_before = *plan_count;
-    AddHookPlan(
-        plans, plan_count, module, module_name,
-        "NVSDK_NGX_D3D12_CreateFeature",
-        reinterpret_cast<void*>(&Hook_D3D12_CreateFeature),
-        NGXHookSlot::D3D12Create);
-    AddHookPlan(
-        plans, plan_count, module, module_name,
-        "NVSDK_NGX_D3D12_EvaluateFeature",
-        reinterpret_cast<void*>(&Hook_D3D12_EvaluateFeature),
-        NGXHookSlot::D3D12Evaluate);
-    AddHookPlan(
-        plans, plan_count, module, module_name,
-        "NVSDK_NGX_D3D11_CreateFeature",
-        reinterpret_cast<void*>(&Hook_D3D11_CreateFeature),
-        NGXHookSlot::D3D11Create);
-    AddHookPlan(
-        plans, plan_count, module, module_name,
-        "NVSDK_NGX_D3D11_EvaluateFeature",
-        reinterpret_cast<void*>(&Hook_D3D11_EvaluateFeature),
-        NGXHookSlot::D3D11Evaluate);
-    FreeLibrary(module);
+    if (allow_d3d12) {
+        AddHookPlan(
+            plans, plan_count, out_existing_slot_mask, module, module_name,
+            "NVSDK_NGX_D3D12_CreateFeature", role, NGXHookSlot::D3D12Create);
+        AddHookPlan(
+            plans, plan_count, out_existing_slot_mask, module, module_name,
+            "NVSDK_NGX_D3D12_EvaluateFeature", role, NGXHookSlot::D3D12Evaluate);
+    }
+    if (allow_d3d11) {
+        AddHookPlan(
+            plans, plan_count, out_existing_slot_mask, module, module_name,
+            "NVSDK_NGX_D3D11_CreateFeature", role, NGXHookSlot::D3D11Create);
+        AddHookPlan(
+            plans, plan_count, out_existing_slot_mask, module, module_name,
+            "NVSDK_NGX_D3D11_EvaluateFeature", role, NGXHookSlot::D3D11Evaluate);
+    }
+    ReleaseModuleHandle(module);
     return *plan_count - count_before;
 }
 
 static void RetainHookPlan(const NGXHookPlan& plan) noexcept {
     if (s_hook_count < s_hook_records.size()) {
-        s_hook_records[s_hook_count++] = { plan.target, plan.slot };
+        s_hook_records[s_hook_count++] = { plan.target, plan.role, plan.slot };
     }
 }
 
@@ -741,7 +961,7 @@ static bool CleanupInstallPlans(
             NGXHookPlan& plan = plans[index];
             if (!plan.created) continue;
             if (!originals_published)
-                PublishOriginal(plan.slot, plan.trampoline);
+                PublishOriginal(plan.role, plan.slot, plan.trampoline);
             RetainHookPlan(plan);
         }
         LOG_ERROR("NGX: partial enabled transaction retained until shutdown");
@@ -764,14 +984,14 @@ static bool CleanupInstallPlans(
         }
         if (removable) {
             Hooks_ForgetTarget(plan.target);
-            if (originals_published) ClearOriginal(plan.slot);
+            if (originals_published) ClearOriginal(plan.role, plan.slot);
             continue;
         }
 
-        if (!originals_published) PublishOriginal(plan.slot, plan.trampoline);
+        if (!originals_published) PublishOriginal(plan.role, plan.slot, plan.trampoline);
         RetainHookPlan(plan);
-        LOG_ERROR("NGX: rollback retained %s target %p for shutdown retry (status=%d)",
-                  HookSlotName(plan.slot), plan.target, cleanup_status);
+        LOG_ERROR("NGX: rollback retained %s (%s) target %p for shutdown retry (status=%d)",
+                  HookSlotName(plan.slot), HookRoleName(plan.role), plan.target, cleanup_status);
     }
     return s_hook_count == previous_hook_count;
 }
@@ -786,29 +1006,75 @@ enum class InstallTransactionResult : uint8_t {
 static InstallTransactionResult InstallHookTransaction() {
     std::array<NGXHookPlan, kMaxHookPlans> plans{};
     size_t plan_count = 0;
+    uint32_t dispatcher_existing_mask = 0;
 
-    const wchar_t* base_modules[] = {
+    // 1. Prefer the NGX dispatcher (_nvngx.dll / nvngx.dll), which sees SR=1, FG=11, RR=13.
+    const wchar_t* dispatcher_modules[] = {
         L"_nvngx.dll",
         L"nvngx.dll",
-        L"nvngx_dlss.dll",
-        L"_nvngx_dlss.dll",
     };
-    for (const wchar_t* module_name : base_modules) {
-        if (AddModulePlans(module_name, plans, &plan_count) != 0) break;
+    for (const wchar_t* module_name : dispatcher_modules) {
+        const uint32_t mask_before = dispatcher_existing_mask;
+        const size_t added = AddModulePlans(
+            module_name, NGXHookRole::Dispatcher, true, true,
+            plans, &plan_count, &dispatcher_existing_mask);
+        if (added != 0 || dispatcher_existing_mask != mask_before) break;
     }
 
-    if (!PlanContainsSlot(plans, plan_count, NGXHookSlot::D3D12Create) &&
-        !PlanContainsSlot(plans, plan_count, NGXHookSlot::D3D11Create)) {
+    auto dispatcherSlotCovered = [&](NGXHookSlot slot) noexcept {
+        return OriginalPublished(NGXHookRole::Dispatcher, slot) ||
+               PlanContainsRoleSlot(plans, plan_count, NGXHookRole::Dispatcher, slot) ||
+               ((dispatcher_existing_mask & (1u << static_cast<uint32_t>(slot))) != 0);
+    };
+    const bool dispatcher_d3d12 = dispatcherSlotCovered(NGXHookSlot::D3D12Create);
+    const bool dispatcher_d3d11 = dispatcherSlotCovered(NGXHookSlot::D3D11Create);
+    const bool dispatcher_all_four =
+        dispatcher_d3d12 &&
+        dispatcherSlotCovered(NGXHookSlot::D3D12Evaluate) &&
+        dispatcher_d3d11 &&
+        dispatcherSlotCovered(NGXHookSlot::D3D11Evaluate);
+
+    // 2. For any API not yet covered by Dispatcher, hook SR and RR independently so an
+    //    early nvngx_dlss.dll load never blocks hooking nvngx_dlssd.dll or late _nvngx.dll.
+    if (!dispatcher_d3d12 || !dispatcher_d3d11) {
+        const bool need_d3d12 = !dispatcher_d3d12;
+        const bool need_d3d11 = !dispatcher_d3d11;
+        const wchar_t* sr_modules[] = {
+            L"nvngx_dlss.dll",
+            L"_nvngx_dlss.dll",
+        };
+        for (const wchar_t* module_name : sr_modules) {
+            uint32_t existing = 0;
+            if (AddModulePlans(
+                    module_name, NGXHookRole::SR, need_d3d12, need_d3d11,
+                    plans, &plan_count, &existing) != 0) {
+                break;
+            }
+        }
+
         const wchar_t* rr_modules[] = {
             L"nvngx_dlssd.dll",
             L"_nvngx_dlssd.dll",
         };
         for (const wchar_t* module_name : rr_modules) {
-            if (AddModulePlans(module_name, plans, &plan_count) != 0) break;
+            uint32_t existing = 0;
+            if (AddModulePlans(
+                    module_name, NGXHookRole::RR, need_d3d12, need_d3d11,
+                    plans, &plan_count, &existing) != 0) {
+                break;
+            }
         }
     }
 
-    if (plan_count == 0) return InstallTransactionResult::NoTargets;
+    if (plan_count == 0) {
+        if (dispatcher_d3d12 || dispatcher_d3d11) {
+            s_dispatcher_installed.store(true, std::memory_order_release);
+        }
+        if (dispatcher_all_four) {
+            s_dispatcher_fully_covered.store(true, std::memory_order_release);
+        }
+        return InstallTransactionResult::NoTargets;
+    }
     if (plan_count > s_hook_records.size() - s_hook_count) {
         LOG_ERROR("NGX: insufficient hook tracking capacity (%zu > %zu)",
                   plan_count, s_hook_records.size() - s_hook_count);
@@ -817,18 +1083,11 @@ static InstallTransactionResult InstallHookTransaction() {
 
     for (size_t i = 0; i < plan_count; ++i) {
         NGXHookPlan& plan = plans[i];
-        if (!Hooks_PinTargetModule(plan.target)) {
-            LOG_WARN("NGX: failed to pin %s target module from %ls",
-                     HookSlotName(plan.slot), plan.module_name);
-            return CleanupInstallPlans(plans, plan_count, false)
-                ? InstallTransactionResult::CleanFailure
-                : InstallTransactionResult::CleanupRequired;
-        }
         const MH_STATUS status = Hooks_CreateHook(
             plan.target, plan.detour, &plan.trampoline);
         if (status != MH_OK) {
-            LOG_WARN("NGX: failed to create %s hook from %ls (status=%d)",
-                     HookSlotName(plan.slot), plan.module_name, status);
+            LOG_WARN("NGX: failed to create %s (%s) hook from %ls (status=%d)",
+                     HookSlotName(plan.slot), HookRoleName(plan.role), plan.module_name, status);
             return CleanupInstallPlans(plans, plan_count, false)
                 ? InstallTransactionResult::CleanFailure
                 : InstallTransactionResult::CleanupRequired;
@@ -838,21 +1097,17 @@ static InstallTransactionResult InstallHookTransaction() {
 
     // Publish every exact typed trampoline before any target can enter a detour.
     for (size_t i = 0; i < plan_count; ++i) {
-        PublishOriginal(plans[i].slot, plans[i].trampoline);
+        PublishOriginal(plans[i].role, plans[i].slot, plans[i].trampoline);
     }
 
-    // Queue every target in the install batch (NGXHooks_TryInstall opens it, or runs inside the caller's). The
-    // transaction cannot retain or roll back before it knows what was enabled, so it applies the batch here and
-    // reads each target's result from Hooks_TargetEnabled. A target that could not even be queued stops the
-    // queueing; the ones queued before it are applied and settled the same way (nothing stays queued), as the
-    // targets enabled before a failing one were.
+    // Queue every target in the install batch (NGXHooks_TryInstall opens it, or runs inside the caller's).
     bool all_enabled = true;
     for (size_t i = 0; i < plan_count; ++i) {
         NGXHookPlan& plan = plans[i];
         const MH_STATUS status = Hooks_EnableOrQueue(plan.target);
         if (status != MH_OK && status != MH_ERROR_ENABLED) {
-            LOG_WARN("NGX: failed to queue %s hook from %ls (status=%d)",
-                     HookSlotName(plan.slot), plan.module_name, status);
+            LOG_WARN("NGX: failed to queue %s (%s) hook from %ls (status=%d)",
+                     HookSlotName(plan.slot), HookRoleName(plan.role), plan.module_name, status);
             all_enabled = false;
             break;
         }
@@ -863,8 +1118,8 @@ static InstallTransactionResult InstallHookTransaction() {
         plan.enabled = Hooks_TargetEnabled(plan.target);
         if (plan.enabled || !all_enabled) continue;
         all_enabled = false;
-        LOG_WARN("NGX: failed to enable %s hook from %ls",
-                 HookSlotName(plan.slot), plan.module_name);
+        LOG_WARN("NGX: failed to enable %s (%s) hook from %ls",
+                 HookSlotName(plan.slot), HookRoleName(plan.role), plan.module_name);
     }
     if (!all_enabled) {
         return CleanupInstallPlans(plans, plan_count, true)
@@ -874,10 +1129,17 @@ static InstallTransactionResult InstallHookTransaction() {
 
     for (size_t i = 0; i < plan_count; ++i) {
         RetainHookPlan(plans[i]);
-        LOG_INFO("NGX: %s hooked from %ls at %p",
+        LOG_INFO("NGX: %s (%s) hooked from %ls at %p",
                  HookSlotName(plans[i].slot),
+                 HookRoleName(plans[i].role),
                  plans[i].module_name,
                  plans[i].target);
+    }
+    if (dispatcher_d3d12 || dispatcher_d3d11) {
+        s_dispatcher_installed.store(true, std::memory_order_release);
+    }
+    if (dispatcher_all_four) {
+        s_dispatcher_fully_covered.store(true, std::memory_order_release);
     }
     return InstallTransactionResult::Success;
 }
@@ -891,8 +1153,8 @@ static bool RemoveOwnedHooksAfterRundown() {
         const MH_STATUS disable_status = DisableTarget(record.target);
         if (!IsDisableSuccess(disable_status)) {
             retained[retained_count++] = record;
-            LOG_ERROR("NGX: failed to disable %s target %p (status=%d)",
-                      HookSlotName(record.slot), record.target, disable_status);
+            LOG_ERROR("NGX: failed to disable %s (%s) target %p (status=%d)",
+                      HookSlotName(record.slot), HookRoleName(record.role), record.target, disable_status);
             continue;
         }
 
@@ -901,13 +1163,13 @@ static bool RemoveOwnedHooksAfterRundown() {
             : Hooks_RemoveHook(record.target);
         if (!IsRemoveSuccess(remove_status)) {
             retained[retained_count++] = record;
-            LOG_ERROR("NGX: failed to remove %s target %p (status=%d)",
-                      HookSlotName(record.slot), record.target, remove_status);
+            LOG_ERROR("NGX: failed to remove %s (%s) target %p (status=%d)",
+                      HookSlotName(record.slot), HookRoleName(record.role), record.target, remove_status);
             continue;
         }
 
         Hooks_ForgetTarget(record.target);
-        ClearOriginal(record.slot);
+        ClearOriginal(record.role, record.slot);
     }
 
     s_hook_records = retained;
@@ -916,9 +1178,8 @@ static bool RemoveOwnedHooksAfterRundown() {
 }
 
 static void LogLoadedNGXModulesOnce() {
-    static bool s_logged = false;
-    if (s_logged) return;
-    s_logged = true;
+    if (s_ngx_modules_logged) return;
+    s_ngx_modules_logged = true;
 
     auto check = [](const wchar_t* name) {
         if (GetModuleHandleW(name)) LOG_INFO("NGX: %ls loaded", name);
@@ -933,6 +1194,7 @@ static void LogLoadedNGXModulesOnce() {
 // ── Public API ──
 
 void NGXHooks_TryInstall() {
+    if (s_dispatcher_fully_covered.load(std::memory_order_acquire)) return;
     // The transaction creates hooks itself, so it holds the install lock for its whole run (taken before the
     // lifecycle lock, as ever). The batch is the caller's when there is one (the init batch, a loader scan),
     // otherwise its own; the transaction applies it before it retains or rolls back (InstallHookTransaction).
@@ -953,7 +1215,7 @@ void NGXHooks_TryInstall() {
     switch (result) {
         case InstallTransactionResult::Success:
             s_hook_state = NGXHookState::Installed;
-            s_installed.store(true, std::memory_order_release);
+            LogLoadedNGXModulesOnce();
             break;
         case InstallTransactionResult::CleanupRequired:
             s_hook_state = NGXHookState::CleanupRequired;
@@ -965,12 +1227,11 @@ void NGXHooks_TryInstall() {
             s_hook_state = previous_state;
             break;
     }
-    LogLoadedNGXModulesOnce();
     ReleaseSRWLockExclusive(&s_hook_lifecycle_lock);
 }
 
 bool NGXHooks_HasInstalled() {
-    return s_installed.load(std::memory_order_acquire);
+    return s_dispatcher_installed.load(std::memory_order_acquire);
 }
 
 void NGXHooks_Init() {
@@ -1008,8 +1269,20 @@ bool NGXHooks_Shutdown() {
     const bool removed_all = RemoveOwnedHooksAfterRundown();
     if (removed_all) {
         s_hook_state = NGXHookState::Uninstalled;
-        s_installed.store(false, std::memory_order_release);
+        s_dispatcher_installed.store(false, std::memory_order_release);
+        s_dispatcher_fully_covered.store(false, std::memory_order_release);
         s_dlss_sr_handle.store(nullptr, std::memory_order_release);
+        s_dlss_rr_handle.store(nullptr, std::memory_order_release);
+        s_sr_active.store(false, std::memory_order_relaxed);
+        s_ray_reconstruction.store(false, std::memory_order_relaxed);
+        s_render_w.store(0, std::memory_order_relaxed);
+        s_render_h.store(0, std::memory_order_relaxed);
+        s_out_w.store(0, std::memory_order_relaxed);
+        s_out_h.store(0, std::memory_order_relaxed);
+        s_quality.store(-1, std::memory_order_relaxed);
+        s_sr_preset.store(-1, std::memory_order_relaxed);
+        s_rr_preset.store(-1, std::memory_order_relaxed);
+        s_ngx_modules_logged = false;
         ClearVersionSnapshot();
     } else {
         s_hook_state = NGXHookState::CleanupRequired;
@@ -1202,17 +1475,20 @@ NGXDLSSInfo NGXHooks_GetInfo(bool include_versions) {
     info.quality_level = s_quality.load(std::memory_order_relaxed);
     info.sr_preset     = s_sr_preset.load(std::memory_order_relaxed);
     info.rr_preset     = s_rr_preset.load(std::memory_order_relaxed);
-    info.sr_active     = s_has_data.load(std::memory_order_relaxed);
+    info.sr_active     = s_sr_active.load(std::memory_order_relaxed);
     info.rr_active     = s_ray_reconstruction.load(std::memory_order_relaxed);
     info.fg_active     = NGXHooks_IsFGCreated();
-    info.available     = info.sr_active;
+    info.available     = (info.sr_active || info.rr_active) &&
+                         info.render_width > 0 && info.render_height > 0;
 
     if (include_versions && info.available) {
         const unsigned ready = s_version_ready.load(std::memory_order_acquire);
         if (ready != (VersionSR | VersionRR | VersionFG | VersionSL)) {
             // One scan on first demand, then on feature changes (e.g. enabling
             // FG loads another DLL). No scans/timers while the UI is hidden.
-            RequestVersions(VersionSR | (info.rr_active ? VersionRR : 0u) | (info.fg_active ? VersionFG : 0u));
+            RequestVersions((info.sr_active ? VersionSR : 0u) |
+                            (info.rr_active ? VersionRR : 0u) |
+                            (info.fg_active ? VersionFG : 0u));
         }
         if (ready & VersionSR) memcpy(info.sr_version, s_version_snapshot.sr, sizeof(info.sr_version));
         if (ready & VersionRR) memcpy(info.rr_version, s_version_snapshot.rr, sizeof(info.rr_version));

@@ -49,7 +49,9 @@ void NGXHooks_Init();
 // Checks for NGX modules and installs hooks if needed. Non-loader callers only:
 // LoadLibrary hooks notify the owned loader-install worker instead.
 void NGXHooks_TryInstall();
-// True after a successful install, including the init and loader-worker paths.
+// True once the NGX dispatcher (_nvngx.dll / nvngx.dll) is hooked or its
+// targets are already covered; stays false while only split SR/RR modules are
+// hooked so late dispatcher loads are still discovered.
 bool NGXHooks_HasInstalled();
 
 // Close NGX install/version-worker admission, wake the version worker, and
