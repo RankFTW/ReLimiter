@@ -50,7 +50,10 @@ HookInstallGuard::~HookInstallGuard() = default;
 HookBatch::HookBatch(HookBatchSite site) noexcept : site_(site), admitted_(true) {}
 HookBatch::~HookBatch() = default;
 MH_STATUS HookBatch::Apply() noexcept { return MH_OK; }
-bool Hooks_PinTargetModule(void*) noexcept { return true; }
+bool Hooks_PinTargetModule(void*) noexcept {
+    fg_lifecycle_test::Ngx_RecordPinTargetCall();
+    return true;
+}
 MH_STATUS InstallHookPublished(void*, void*, void*, HookOriginalPublisher) { return MH_OK; }
 MH_STATUS Hooks_FlushBatch() noexcept { return MH_OK; }
 bool Hooks_TargetEnabled(void*) noexcept { return true; }
@@ -2065,6 +2068,13 @@ void TestNgxRrOnlyCreateAndGetInfo() {
     info = NGXHooks_GetInfo(false);
     CHECK(!info.available && !info.rr_active && !info.sr_active);
 
+    // CreateFeature(13) without resolution keeps available=false until dimensions arrive.
+    const FakeNgxParamMap empty_params{};
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &rr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &empty_params, &out) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && !info.sr_active && !info.available && info.render_width == 0u && info.rr_preset == 6);
+
     // Valid RR-only CreateFeature(13) with 0x80000002 sentinel -> Preset F (6).
     fg_lifecycle_test::Ngx_SetBehavior(1u, &rr_handle, false);
     CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &params_sentinel, &out) == 1u);
@@ -2269,12 +2279,14 @@ void TestNgxSplitModuleAndLateDispatcherInstall() {
     CHECK(fg_lifecycle_test::Ngx_InvokeInstalledDispatcherCreate(13, &rr_params, &out) == 1u);
     CHECK(fg_lifecycle_test::Ngx_GetOuterCreateCalls() == 1 && fg_lifecycle_test::Ngx_GetInnerCreateCalls() == 1);
     NGXDLSSInfo info = NGXHooks_GetInfo(false);
-    CHECK(info.available && info.rr_active && !info.sr_active && info.rr_preset == 6);
+    CHECK(info.available && info.rr_active && !info.sr_active && info.rr_preset == 6 && info.sr_preset == -1);
+    CHECK(info.render_width == 2228u && info.render_height == 1253u);
 
     CHECK(fg_lifecycle_test::Ngx_InvokeInstalledDispatcherEval(&rr_handle, &rr_params) == 1u);
     CHECK(fg_lifecycle_test::Ngx_GetOuterEvalCalls() == 1 && fg_lifecycle_test::Ngx_GetInnerEvalCalls() == 1);
     info = NGXHooks_GetInfo(false);
-    CHECK(info.rr_active && !info.sr_active && info.rr_preset == 6);
+    CHECK(info.rr_active && !info.sr_active && info.rr_preset == 6 && info.sr_preset == -1);
+    CHECK(info.render_width == 2228u && info.render_height == 1253u && info.quality_level == 1);
 
     // Phase 6: full shutdown removes all 12 hooks and clears all state.
     CHECK(NGXHooks_Shutdown());
@@ -2290,15 +2302,85 @@ void TestNgxSplitModuleAndLateDispatcherInstall() {
     fg_lifecycle_test::Ngx_SetTestModules(false, true, false, false);
     NGXHooks_TryInstall();
     c = fg_lifecycle_test::Ngx_GetHookCounts();
-    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && !c.dispatcher_installed);
+    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && c.pin_target_calls == 4 && !c.dispatcher_installed);
 
     fg_lifecycle_test::Ngx_SetTestModules(true, true, false, true);
     NGXHooks_TryInstall();
     c = fg_lifecycle_test::Ngx_GetHookCounts();
-    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && c.dispatcher_installed);
+    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && c.pin_target_calls == 4 && c.dispatcher_installed);
+
+    // Repeated 250 ms worker tick must not re-pin already-covered targets.
+    NGXHooks_TryInstall();
+    c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && c.pin_target_calls == 4 && c.dispatcher_installed);
 
     fg_lifecycle_test::Ngx_ResetAllState();
     fg_lifecycle_test::Ngx_InstallFakeOriginals();
+}
+
+// 32. Late-hook EvaluateFeature adopts SR and updates resolution even when PerfQualityValue
+//     is omitted, while still filtering FG (0x0 subrect) and out-of-range quality values.
+void TestNgxLateHookEvalWithoutQuality() {
+    ResetAllTestState();
+    fg_lifecycle_test::Ngx_ResetAllState();
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+
+    int sr_handle = 0x21;
+    int other_handle = 0x22;
+
+    const FakeNgxParamMap::UIEntry eval1_ui[] = {
+        { "DLSS.Render.Subrect.Dimensions.Width", 1920u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 1080u },
+        { "OutWidth", 3840u },
+        { "OutHeight", 2160u },
+    };
+    const FakeNgxParamMap eval1{ eval1_ui, 4, nullptr, 0 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&sr_handle, &eval1) == 1u);
+    NGXDLSSInfo info = NGXHooks_GetInfo(false);
+    CHECK(info.available && info.sr_active && !info.rr_active);
+    CHECK(info.render_width == 1920u && info.render_height == 1080u);
+    CHECK(info.output_width == 3840u && info.output_height == 2160u);
+    CHECK(info.quality_level == -1);
+
+    // Second EvaluateFeature on the same handle updates resolution without clobbering quality.
+    const FakeNgxParamMap::UIEntry eval2_ui[] = {
+        { "DLSS.Render.Subrect.Dimensions.Width", 2560u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 1440u },
+    };
+    const FakeNgxParamMap eval2{ eval2_ui, 2, nullptr, 0 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&sr_handle, &eval2) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.available && info.sr_active && !info.rr_active);
+    CHECK(info.render_width == 2560u && info.render_height == 1440u && info.quality_level == -1);
+
+    // Unrelated handle is ignored once sr_handle is adopted.
+    const FakeNgxParamMap::UIEntry other_ui[] = {
+        { "DLSS.Render.Subrect.Dimensions.Width", 640u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 360u },
+    };
+    const FakeNgxParamMap::IEntry other_i[] = { { "PerfQualityValue", 0 } };
+    const FakeNgxParamMap other_eval{ other_ui, 2, other_i, 1 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&other_handle, &other_eval) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.render_width == 2560u && info.render_height == 1440u && info.quality_level == -1);
+
+    // Fresh state: FG-like 0x0 subrect must NOT adopt.
+    fg_lifecycle_test::Ngx_ResetAllState();
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+    const FakeNgxParamMap::UIEntry fg_ui[] = {
+        { "Width", 3840u }, { "Height", 2160u },
+    };
+    const FakeNgxParamMap fg_eval{ fg_ui, 2, nullptr, 0 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&other_handle, &fg_eval) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(!info.available && !info.sr_active && !info.rr_active);
+
+    // Fresh state: out-of-range PerfQualityValue must NOT adopt.
+    const FakeNgxParamMap::IEntry bad_q_i[] = { { "PerfQualityValue", 99 } };
+    const FakeNgxParamMap bad_q_eval{ eval1_ui, 4, bad_q_i, 1 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&other_handle, &bad_q_eval) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(!info.available && !info.sr_active && !info.rr_active);
 }
 
 } // namespace
@@ -2342,6 +2424,7 @@ int main() {
     TestNgxRrEvaluateUpdatesResAndPreservesSrPreset();
     TestNgxSwitchSrRrSrLive();
     TestNgxSplitModuleAndLateDispatcherInstall();
+    TestNgxLateHookEvalWithoutQuality();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }

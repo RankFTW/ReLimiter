@@ -67,7 +67,6 @@ static std::atomic<uint32_t> s_render_h{0};
 static std::atomic<uint32_t> s_out_w{0};
 static std::atomic<uint32_t> s_out_h{0};
 static std::atomic<int>      s_quality{-1};
-static std::atomic<bool>     s_has_data{false};
 static std::atomic<bool>     s_sr_active{false};
 static std::atomic<bool>     s_ray_reconstruction{false};
 
@@ -291,7 +290,6 @@ static void CommitCreateParams(unsigned int feature_id, const DlssCreateParams& 
             if (snap.ow > 0) s_out_w.store(snap.ow, std::memory_order_relaxed);
             if (snap.oh > 0) s_out_h.store(snap.oh, std::memory_order_relaxed);
             if (snap.quality >= 0) s_quality.store(snap.quality, std::memory_order_relaxed);
-            s_has_data.store(true, std::memory_order_relaxed);
         }
         const int rr_preset = snap.preset > 0 ? snap.preset : 6;
         s_rr_preset.store(rr_preset, std::memory_order_relaxed);
@@ -323,7 +321,6 @@ static void CommitCreateParams(unsigned int feature_id, const DlssCreateParams& 
             s_out_w.store(snap.ow, std::memory_order_relaxed);
             s_out_h.store(snap.oh, std::memory_order_relaxed);
             s_quality.store(snap.quality, std::memory_order_relaxed);
-            s_has_data.store(true, std::memory_order_relaxed);
             s_sr_preset.store(snap.preset, std::memory_order_relaxed);
             LOG_INFO("NGX: DLSS SR created — %ux%u -> %ux%u (%s, quality=%d, preset=%d)",
                      snap.w, snap.h, snap.ow, snap.oh,
@@ -350,6 +347,7 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
 
     unsigned int w = 0, h = 0, ow = 0, oh = 0;
     int quality = -1;
+    bool has_quality = false;
 
     __try {
         NGX_GetUI(params, "DLSS.Render.Subrect.Dimensions.Width", &w);
@@ -361,8 +359,10 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
         NGX_GetUI(params, "OutWidth", &ow);
         NGX_GetUI(params, "OutHeight", &oh);
         int tmp_q = -1;
-        if (NGX_SUCCEED(NGX_GetI(params, "PerfQualityValue", &tmp_q)))
+        if (NGX_SUCCEED(NGX_GetI(params, "PerfQualityValue", &tmp_q))) {
             quality = tmp_q;
+            has_quality = true;
+        }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
@@ -372,7 +372,7 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
         // but don't touch render resolution.
         if (ow > 0) s_out_w.store(ow, std::memory_order_relaxed);
         if (oh > 0) s_out_h.store(oh, std::memory_order_relaxed);
-        if (quality >= 0) {
+        if (has_quality && quality >= 0) {
             int prev_q = s_quality.load(std::memory_order_relaxed);
             if (quality != prev_q) {
                 s_quality.store(quality, std::memory_order_relaxed);
@@ -383,9 +383,11 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
     }
 
     // Late adoption: if neither handle is known (missed CreateFeature), adopt as SR.
+    // Non-zero DLSS.Render.Subrect.Dimensions already filters out FG; allow omitted
+    // PerfQualityValue while still rejecting out-of-range values when provided.
     bool adopted_sr = false;
     if (!is_rr && !is_sr) {
-        if (quality >= 0 && quality <= 5) {
+        if (!has_quality || (quality >= 0 && quality <= 5)) {
             void* expected = nullptr;
             if (s_dlss_sr_handle.compare_exchange_strong(
                     expected,
@@ -419,7 +421,7 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
     const int prev_q = s_quality.load(std::memory_order_relaxed);
 
     const bool res_changed = (w != prev_w || h != prev_h);
-    const bool qual_changed = (quality >= 0 && quality != prev_q);
+    const bool qual_changed = (has_quality && quality >= 0 && quality != prev_q);
 
     if (!res_changed && !qual_changed && !mode_changed) return;
 
@@ -427,10 +429,9 @@ static void UpdateDlssParamsFromEval(void* params, void* handle) {
     s_render_h.store(h, std::memory_order_relaxed);
     if (ow > 0) s_out_w.store(ow, std::memory_order_relaxed);
     if (oh > 0) s_out_h.store(oh, std::memory_order_relaxed);
-    if (quality >= 0) s_quality.store(quality, std::memory_order_relaxed);
-    s_has_data.store(true, std::memory_order_relaxed);
+    if (has_quality && quality >= 0) s_quality.store(quality, std::memory_order_relaxed);
 
-    const int effective_quality = (quality >= 0) ? quality : prev_q;
+    const int effective_quality = (has_quality && quality >= 0) ? quality : prev_q;
     int preset = -1;
     if (is_rr) {
         preset = ReadPresetHint(params, effective_quality, true, s_rr_preset.load(std::memory_order_relaxed));
@@ -698,8 +699,8 @@ static constexpr size_t kMaxHookTargets = 16;
 static constexpr size_t kMaxHookPlans = 12;  // 3 roles x 4 slots
 static SRWLOCK s_hook_lifecycle_lock = SRWLOCK_INIT;
 static NGXHookState s_hook_state = NGXHookState::Uninstalled;
-static std::atomic<bool> s_installed{false};
 static std::atomic<bool> s_dispatcher_installed{false};
+static std::atomic<bool> s_dispatcher_fully_covered{false};
 static std::array<NGXHookRecord, kMaxHookTargets> s_hook_records{};
 static size_t s_hook_count = 0;
 static std::atomic<bool> s_version_start_allowed{true};
@@ -856,9 +857,7 @@ static void AddHookPlan(
 
     void* target = ResolveProc(module, function_name);
     if (!target) return;
-    // module is referenced by AddModulePlans while this address is resolved.
-    // Retain its actual image before dropping that temporary module reference.
-    if (!Hooks_PinTargetModule(target)) return;
+    // Skip pinning when this target is already recorded (pinned) or planned.
     if (RecordContainsTarget(target)) {
         if (existing_slot_mask) {
             *existing_slot_mask |= (1u << static_cast<uint32_t>(slot));
@@ -873,6 +872,10 @@ static void AddHookPlan(
 
     void* detour = DetourFor(role, slot);
     if (!detour) return;
+
+    // module is referenced by AddModulePlans while this address is resolved.
+    // Retain its actual image before dropping that temporary module reference.
+    if (!Hooks_PinTargetModule(target)) return;
 
     plans[*plan_count] = {
         target,
@@ -1018,14 +1021,18 @@ static InstallTransactionResult InstallHookTransaction() {
         if (added != 0 || dispatcher_existing_mask != mask_before) break;
     }
 
-    const bool dispatcher_d3d12 =
-        OriginalPublished(NGXHookRole::Dispatcher, NGXHookSlot::D3D12Create) ||
-        PlanContainsRoleSlot(plans, plan_count, NGXHookRole::Dispatcher, NGXHookSlot::D3D12Create) ||
-        ((dispatcher_existing_mask & (1u << static_cast<uint32_t>(NGXHookSlot::D3D12Create))) != 0);
-    const bool dispatcher_d3d11 =
-        OriginalPublished(NGXHookRole::Dispatcher, NGXHookSlot::D3D11Create) ||
-        PlanContainsRoleSlot(plans, plan_count, NGXHookRole::Dispatcher, NGXHookSlot::D3D11Create) ||
-        ((dispatcher_existing_mask & (1u << static_cast<uint32_t>(NGXHookSlot::D3D11Create))) != 0);
+    auto dispatcherSlotCovered = [&](NGXHookSlot slot) noexcept {
+        return OriginalPublished(NGXHookRole::Dispatcher, slot) ||
+               PlanContainsRoleSlot(plans, plan_count, NGXHookRole::Dispatcher, slot) ||
+               ((dispatcher_existing_mask & (1u << static_cast<uint32_t>(slot))) != 0);
+    };
+    const bool dispatcher_d3d12 = dispatcherSlotCovered(NGXHookSlot::D3D12Create);
+    const bool dispatcher_d3d11 = dispatcherSlotCovered(NGXHookSlot::D3D11Create);
+    const bool dispatcher_all_four =
+        dispatcher_d3d12 &&
+        dispatcherSlotCovered(NGXHookSlot::D3D12Evaluate) &&
+        dispatcher_d3d11 &&
+        dispatcherSlotCovered(NGXHookSlot::D3D11Evaluate);
 
     // 2. For any API not yet covered by Dispatcher, hook SR and RR independently so an
     //    early nvngx_dlss.dll load never blocks hooking nvngx_dlssd.dll or late _nvngx.dll.
@@ -1063,6 +1070,9 @@ static InstallTransactionResult InstallHookTransaction() {
         if (dispatcher_d3d12 || dispatcher_d3d11) {
             s_dispatcher_installed.store(true, std::memory_order_release);
         }
+        if (dispatcher_all_four) {
+            s_dispatcher_fully_covered.store(true, std::memory_order_release);
+        }
         return InstallTransactionResult::NoTargets;
     }
     if (plan_count > s_hook_records.size() - s_hook_count) {
@@ -1073,13 +1083,6 @@ static InstallTransactionResult InstallHookTransaction() {
 
     for (size_t i = 0; i < plan_count; ++i) {
         NGXHookPlan& plan = plans[i];
-        if (!Hooks_PinTargetModule(plan.target)) {
-            LOG_WARN("NGX: failed to pin %s (%s) target module from %ls",
-                     HookSlotName(plan.slot), HookRoleName(plan.role), plan.module_name);
-            return CleanupInstallPlans(plans, plan_count, false)
-                ? InstallTransactionResult::CleanFailure
-                : InstallTransactionResult::CleanupRequired;
-        }
         const MH_STATUS status = Hooks_CreateHook(
             plan.target, plan.detour, &plan.trampoline);
         if (status != MH_OK) {
@@ -1135,6 +1138,9 @@ static InstallTransactionResult InstallHookTransaction() {
     if (dispatcher_d3d12 || dispatcher_d3d11) {
         s_dispatcher_installed.store(true, std::memory_order_release);
     }
+    if (dispatcher_all_four) {
+        s_dispatcher_fully_covered.store(true, std::memory_order_release);
+    }
     return InstallTransactionResult::Success;
 }
 
@@ -1188,6 +1194,7 @@ static void LogLoadedNGXModulesOnce() {
 // ── Public API ──
 
 void NGXHooks_TryInstall() {
+    if (s_dispatcher_fully_covered.load(std::memory_order_acquire)) return;
     // The transaction creates hooks itself, so it holds the install lock for its whole run (taken before the
     // lifecycle lock, as ever). The batch is the caller's when there is one (the init batch, a loader scan),
     // otherwise its own; the transaction applies it before it retains or rolls back (InstallHookTransaction).
@@ -1208,7 +1215,6 @@ void NGXHooks_TryInstall() {
     switch (result) {
         case InstallTransactionResult::Success:
             s_hook_state = NGXHookState::Installed;
-            s_installed.store(true, std::memory_order_release);
             LogLoadedNGXModulesOnce();
             break;
         case InstallTransactionResult::CleanupRequired:
@@ -1263,13 +1269,12 @@ bool NGXHooks_Shutdown() {
     const bool removed_all = RemoveOwnedHooksAfterRundown();
     if (removed_all) {
         s_hook_state = NGXHookState::Uninstalled;
-        s_installed.store(false, std::memory_order_release);
         s_dispatcher_installed.store(false, std::memory_order_release);
+        s_dispatcher_fully_covered.store(false, std::memory_order_release);
         s_dlss_sr_handle.store(nullptr, std::memory_order_release);
         s_dlss_rr_handle.store(nullptr, std::memory_order_release);
         s_sr_active.store(false, std::memory_order_relaxed);
         s_ray_reconstruction.store(false, std::memory_order_relaxed);
-        s_has_data.store(false, std::memory_order_relaxed);
         s_render_w.store(0, std::memory_order_relaxed);
         s_render_h.store(0, std::memory_order_relaxed);
         s_out_w.store(0, std::memory_order_relaxed);
@@ -1473,7 +1478,8 @@ NGXDLSSInfo NGXHooks_GetInfo(bool include_versions) {
     info.sr_active     = s_sr_active.load(std::memory_order_relaxed);
     info.rr_active     = s_ray_reconstruction.load(std::memory_order_relaxed);
     info.fg_active     = NGXHooks_IsFGCreated();
-    info.available     = info.sr_active || info.rr_active;
+    info.available     = (info.sr_active || info.rr_active) &&
+                         info.render_width > 0 && info.render_height > 0;
 
     if (include_versions && info.available) {
         const unsigned ready = s_version_ready.load(std::memory_order_acquire);

@@ -47,6 +47,7 @@ struct NgxHookCounts {
     size_t hook_count = 0;
     size_t create_hook_calls = 0;
     size_t remove_hook_calls = 0;
+    size_t pin_target_calls = 0;
     bool dispatcher_installed = false;
     bool sr_role_d3d12_published = false;
     bool rr_role_d3d12_published = false;
@@ -54,6 +55,7 @@ struct NgxHookCounts {
 };
 
 void Ngx_ResetAllState();
+void Ngx_RecordPinTargetCall();
 unsigned int Ngx_CallD3D12CreateWithParams(unsigned int feature, const FakeNgxParamMap* params, void** out_handle);
 unsigned int Ngx_CallD3D12Eval(void* handle, const FakeNgxParamMap* params);
 int Ngx_StubCreateHook(void* target, void* detour, void** out_trampoline);

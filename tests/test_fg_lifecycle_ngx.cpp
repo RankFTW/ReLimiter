@@ -101,9 +101,11 @@ bool s_has_sr = false;
 bool s_has_rr = false;
 bool s_disp_aliases_sr = false;
 bool s_nested_forward = false;
+bool s_in_nested_create_forward = false;
 
 size_t s_create_hook_calls = 0;
 size_t s_remove_hook_calls = 0;
+size_t s_pin_target_calls = 0;
 int s_outer_create_calls = 0;
 int s_inner_create_calls = 0;
 int s_outer_eval_calls = 0;
@@ -118,8 +120,12 @@ void* s_installed_sr_eval_detour = nullptr;
 NVSDK_NGX_Result __cdecl FakeLeafCreate(void*, unsigned int, void*, NVSDK_NGX_Handle** out_handle) {
     ++s_inner_create_calls;
     if (out_handle) {
-        *out_handle = reinterpret_cast<NVSDK_NGX_Handle*>(
-            s_ngx_handle.load(std::memory_order_acquire));
+        if (s_in_nested_create_forward) {
+            *out_handle = reinterpret_cast<NVSDK_NGX_Handle*>(&s_inner_sr_handle_dummy);
+        } else {
+            *out_handle = reinterpret_cast<NVSDK_NGX_Handle*>(
+                s_ngx_handle.load(std::memory_order_acquire));
+        }
     }
     return s_ngx_result.load(std::memory_order_acquire);
 }
@@ -130,13 +136,26 @@ NVSDK_NGX_Result __cdecl FakeLeafEval(void*, void*, void*, void*) {
 }
 
 NVSDK_NGX_Result __cdecl FakeDispCreate(
-    void* cmd_list, unsigned int /*feature*/, void* params, NVSDK_NGX_Handle** out_handle) {
+    void* cmd_list, unsigned int /*feature*/, void* /*params*/, NVSDK_NGX_Handle** out_handle) {
     ++s_outer_create_calls;
     if (s_nested_forward && s_installed_sr_create_detour) {
+        static const FakeNgxParamMap::UIEntry inner_ui[] = {
+            { "Width", 1280u }, { "Height", 720u },
+            { "OutWidth", 1920u }, { "OutHeight", 1080u },
+        };
+        static const FakeNgxParamMap::IEntry inner_i[] = {
+            { "PerfQualityValue", 1 },
+            { "DLSS.Hint.Render.Preset.Balanced", 11 },
+        };
+        static const FakeNgxParamMap inner_params{ inner_ui, 4, inner_i, 2 };
+        FakeNgxParamObject inner_obj = MakeParamObject(&inner_params);
         NVSDK_NGX_Handle* inner_handle = nullptr;
         auto inner_fn = reinterpret_cast<NGX_D3D12_CreateFeature_fn>(s_installed_sr_create_detour);
-        // Simulate _nvngx.dll calling into an already-hooked nvngx_dlss.dll with SR feature=1.
-        (void)inner_fn(cmd_list, NGX_Feature_SuperSampling, params, &inner_handle);
+        // Simulate _nvngx.dll calling into an already-hooked nvngx_dlss.dll with SR feature=1
+        // and distinct SR params/handle so removing t_ngx_create_depth breaks the outer RR state.
+        s_in_nested_create_forward = true;
+        (void)inner_fn(cmd_list, NGX_Feature_SuperSampling, &inner_obj, &inner_handle);
+        s_in_nested_create_forward = false;
     }
     if (out_handle) {
         *out_handle = reinterpret_cast<NVSDK_NGX_Handle*>(
@@ -146,12 +165,23 @@ NVSDK_NGX_Result __cdecl FakeDispCreate(
 }
 
 NVSDK_NGX_Result __cdecl FakeDispEval(
-    void* cmd_list, void* /*handle*/, void* params, void* cb) {
+    void* cmd_list, void* handle, void* /*params*/, void* cb) {
     ++s_outer_eval_calls;
     if (s_nested_forward && s_installed_sr_eval_detour) {
+        static const FakeNgxParamMap::UIEntry poison_ui[] = {
+            { "DLSS.Render.Subrect.Dimensions.Width", 1280u },
+            { "DLSS.Render.Subrect.Dimensions.Height", 720u },
+            { "OutWidth", 1920u }, { "OutHeight", 1080u },
+        };
+        static const FakeNgxParamMap::IEntry poison_i[] = {
+            { "PerfQualityValue", 0 },
+        };
+        static const FakeNgxParamMap poison_params{ poison_ui, 3, poison_i, 1 };
+        FakeNgxParamObject poison_obj = MakeParamObject(&poison_params);
         auto inner_fn = reinterpret_cast<NGX_D3D12_EvaluateFeature_fn>(s_installed_sr_eval_detour);
-        // Simulate _nvngx.dll calling into an already-hooked SR eval detour with the SR handle.
-        (void)inner_fn(cmd_list, &s_inner_sr_handle_dummy, params, cb);
+        // Pass the live handle with poisoned dims/quality so removing t_ngx_eval_depth
+        // overwrites the tracked RR state.
+        (void)inner_fn(cmd_list, handle, &poison_obj, cb);
     }
     return 0x1u;
 }
@@ -255,12 +285,14 @@ unsigned int Ngx_CallD3D11Create(unsigned int feature, void** out_handle) {
 void Ngx_ResetAllState() {
     Ngx_ClearTestModules();
     s_nested_forward = false;
+    s_in_nested_create_forward = false;
     s_installed_disp_create_detour = nullptr;
     s_installed_disp_eval_detour = nullptr;
     s_installed_sr_create_detour = nullptr;
     s_installed_sr_eval_detour = nullptr;
     s_create_hook_calls = 0;
     s_remove_hook_calls = 0;
+    s_pin_target_calls = 0;
     Ngx_ResetCallCounters();
     (void)NGXHooks_Shutdown();
     for (size_t r = 0; r < kRoleCount; ++r) {
@@ -346,11 +378,16 @@ void Ngx_EnableNestedDispatcherForward(bool enable) {
     s_nested_forward = enable;
 }
 
+void Ngx_RecordPinTargetCall() {
+    ++s_pin_target_calls;
+}
+
 NgxHookCounts Ngx_GetHookCounts() {
     NgxHookCounts c{};
     c.hook_count = s_hook_count;
     c.create_hook_calls = s_create_hook_calls;
     c.remove_hook_calls = s_remove_hook_calls;
+    c.pin_target_calls = s_pin_target_calls;
     c.dispatcher_installed = NGXHooks_HasInstalled();
     c.sr_role_d3d12_published =
         s_orig_d3d12_create[static_cast<size_t>(NGXHookRole::SR)].load(std::memory_order_acquire) != nullptr;
