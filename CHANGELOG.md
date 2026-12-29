@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.18
+
+### Compatibility
+
+- **Fixed compatibility with `renodx-dlssfix` and other setups where Streamline runs below ReShade.** DLSS Frame Generation pacing, Reflex markers, and VSync override now attach cleanly instead of failing to qualify or falling back. *(by GS-ZeroHook)*
+
 ## 4.1.17
 
 ### Fixes and stability
