@@ -20,11 +20,12 @@ namespace streamline_base_present {
 std::atomic<uint64_t> base{0}, alias{0}, proxy_id{0}, device{0}, queue{0};
 using GetNativeInterface = int(__cdecl*)(void*, void**);
 constexpr GUID kStreamlineBase{0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
-enum class QueryBaseStatus : uint8_t { Found, NotSupported, Faulted };
+enum class QueryBaseStatus : uint8_t { Found, NotSupported, Invalid };
 GetNativeInterface get_native_override = nullptr; // white-box test seam
 std::atomic<ULONGLONG> next_try{0}; // class probe at the ReShade event; proxy identity is checked under the vtable lock
 std::atomic<uint64_t> warn_export_proxy{0}, warn_missing_export_proxy{0}, warn_invalid_proxy{0};
 std::atomic<uint64_t> warn_not_installed_proxy{0}, warn_not_installed_base{0}, warn_fallback_err_proxy{0};
+std::atomic<uint64_t> last_queue_log_object{0}, last_queue_log_game{0}, last_queue_log_chosen{0};
 std::atomic<int> warn_fallback_err_code{0};
 struct OpenEvent {
     uint64_t native, device, queue;
@@ -65,16 +66,17 @@ void GuardedRelease(IUnknown* object) noexcept {
 }
 QueryBaseStatus GuardedQueryBase(IUnknown* object, IUnknown** out) noexcept {
     *out = nullptr;
-    if (!object) return QueryBaseStatus::NotSupported;
+    if (!object) return QueryBaseStatus::Invalid;
     HRESULT hr = E_FAIL;
     IUnknown* base_obj = nullptr;
     __try { hr = object->QueryInterface(kStreamlineBase, reinterpret_cast<void**>(&base_obj)); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return QueryBaseStatus::Faulted; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return QueryBaseStatus::Invalid; }
     if (hr == S_OK && base_obj) {
         *out = base_obj;
         return QueryBaseStatus::Found;
     }
-    return QueryBaseStatus::NotSupported;
+    if (base_obj) GuardedRelease(base_obj);
+    return hr == E_NOINTERFACE ? QueryBaseStatus::NotSupported : QueryBaseStatus::Invalid;
 }
 int GuardedGetNativeInterface(GetNativeInterface fn, void* proxy, void** out, bool* faulted) noexcept {
     *out = nullptr;
@@ -99,12 +101,10 @@ bool GuardedIsSameQueue(uintptr_t word) noexcept {
 bool OwnedBy(const void* address, HMODULE expected) noexcept {
     if (!address || !expected) return false;
     HMODULE owner = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(address), &owner) || !owner)
         return false;
-    const bool matched = owner == expected;
-    FreeLibrary(owner);
-    return matched;
+    return owner == expected;
 }
 void OwnerName(const void* address, char* out, size_t size) noexcept {
     if (!out || !size) return;
@@ -148,7 +148,7 @@ IUnknown* PeelBaseLayers(IUnknown* initial, uint64_t proxy, uint64_t native, uin
             *hops_out = static_cast<uint32_t>(count);
             return current;
         }
-        if (status == QueryBaseStatus::Faulted) {
+        if (status == QueryBaseStatus::Invalid) {
             GuardedRelease(current);
             *invalid_out = true;
             return nullptr;
@@ -188,10 +188,18 @@ uint64_t FindQueue(uintptr_t object, uint64_t game_queue) noexcept {
     uint64_t chosen = 0;
     for (size_t i = 0; i < count && !chosen; ++i) if (found[i] != game_queue) chosen = found[i];
     if (!chosen && count) chosen = found[0];
-    LOG_INFO("Streamline base present: queues in base swap chain 0x%llX: %zu (0x%llX 0x%llX 0x%llX 0x%llX), game queue 0x%llX, taken 0x%llX",
-        static_cast<unsigned long long>(object), count, static_cast<unsigned long long>(found[0]), static_cast<unsigned long long>(found[1]),
-        static_cast<unsigned long long>(found[2]), static_cast<unsigned long long>(found[3]), static_cast<unsigned long long>(game_queue),
-        static_cast<unsigned long long>(chosen));
+    const uint64_t object_id = static_cast<uint64_t>(object);
+    if (last_queue_log_object.load(std::memory_order_relaxed) != object_id ||
+        last_queue_log_game.load(std::memory_order_relaxed) != game_queue ||
+        last_queue_log_chosen.load(std::memory_order_relaxed) != chosen) {
+        last_queue_log_object.store(object_id, std::memory_order_relaxed);
+        last_queue_log_game.store(game_queue, std::memory_order_relaxed);
+        last_queue_log_chosen.store(chosen, std::memory_order_relaxed);
+        LOG_INFO("Streamline base present: queues in base swap chain 0x%llX: %zu (0x%llX 0x%llX 0x%llX 0x%llX), game queue 0x%llX, taken 0x%llX",
+            static_cast<unsigned long long>(object), count, static_cast<unsigned long long>(found[0]), static_cast<unsigned long long>(found[1]),
+            static_cast<unsigned long long>(found[2]), static_cast<unsigned long long>(found[3]), static_cast<unsigned long long>(game_queue),
+            static_cast<unsigned long long>(chosen));
+    }
     return chosen;
 }
 }
@@ -247,7 +255,7 @@ static void Resolve(uint64_t proxy) noexcept {
     bool saw_invalid = false;
     const char* source = "kStreamlineBase";
     const QueryBaseStatus qi_status = GuardedQueryBase(reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(proxy)), &queried);
-    if (qi_status == QueryBaseStatus::Faulted) {
+    if (qi_status == QueryBaseStatus::Invalid) {
         saw_invalid = true;
     } else if (qi_status == QueryBaseStatus::NotSupported) {
         source = "slGetNativeInterface";
@@ -399,6 +407,9 @@ void StreamlineBase_OnDestroyed(uint64_t native) noexcept {
     using namespace streamline_base_present;
     // Also cancels a resolution that has not published yet. No external COM call holds the vtable lock.
     if (!VSync_UnbindOutputAlias(native)) return;
+    last_queue_log_object.store(0, std::memory_order_relaxed);
+    warn_not_installed_proxy.store(0, std::memory_order_relaxed);
+    warn_not_installed_base.store(0, std::memory_order_relaxed);
     next_try.store(0, std::memory_order_relaxed);
 }
 #endif

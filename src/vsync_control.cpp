@@ -1993,6 +1993,8 @@ bool VSync_AbandonOutputAlias(uint64_t ticket) noexcept {
 bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& b, bool invalid_base) noexcept {
     bool bound = false;
     bool tripped_invalid = false;
+    bool tripped_refused = false;
+    uint8_t refuse_misses = 0;
     {
         VtableLock lock;
         if (!ticket || ticket != s_alias_ticket || !b.alias || !b.proxy ||
@@ -2008,17 +2010,23 @@ bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& b, bool
             const bool was_refused = s_refused.alias == b.alias && s_refused.proxy == b.proxy && s_refused.proxy_refused;
             tripped_invalid = RecordOutputAliasInvalidLocked(b.alias, b.proxy) && !was_refused;
             ++s_alias_ticket;
-        } else {
+        } else if (b.base && !RuntimeLifecycle_IsStopping() && b.alias == SwapMgr_GetNativeHandle()) {
             uintptr_t vptr = 0;
-            if (b.base && !RuntimeLifecycle_IsStopping() && b.alias == SwapMgr_GetNativeHandle() &&
-                GuardedReadPointer(nullptr, static_cast<uintptr_t>(b.base), &vptr) &&
-                ReconcileLocked(static_cast<uintptr_t>(b.base), vptr, false, true)) {
+            if (!GuardedReadPointer(nullptr, static_cast<uintptr_t>(b.base), &vptr)) {
+                const bool was_refused = s_refused.alias == b.alias && s_refused.proxy == b.proxy && s_refused.proxy_refused;
+                tripped_invalid = RecordOutputAliasInvalidLocked(b.alias, b.proxy) && !was_refused;
+                ++s_alias_ticket;
+            } else if (ReconcileLocked(static_cast<uintptr_t>(b.base), vptr, false, true)) {
                 s_output_binding = b;
                 s_output_binding.revision = ticket;
                 bound = true; // installed, NOT published; B is still an unselected self
             } else {
+                const bool was_refused = s_refused.alias == b.alias && s_refused.proxy == b.proxy && s_refused.proxy_refused;
+                tripped_refused = RecordOutputAliasMissLocked(b, false, &refuse_misses) && !was_refused;
                 ++s_alias_ticket;
             }
+        } else {
+            ++s_alias_ticket;
         }
     }
     if (tripped_invalid)
@@ -2026,6 +2034,12 @@ bool VSync_BindOutputAlias(uint64_t ticket, const StreamlineBaseBinding& b, bool
                  "stopping output-alias probes until destroy or proxy replacement; no inline patch installed.",
                  static_cast<unsigned long long>(b.proxy),
                  static_cast<unsigned>(OutputAliasRefusal::kMaxInvalidBases),
+                 static_cast<unsigned long long>(b.alias));
+    if (tripped_refused)
+        LOG_WARN("VSync: proxy 0x%llX returned %u unbindable/never-seen base swap chains for native 0x%llX; "
+                 "stopping output-alias probes until destroy or proxy replacement; no inline patch installed.",
+                 static_cast<unsigned long long>(b.proxy),
+                 static_cast<unsigned>(refuse_misses),
                  static_cast<unsigned long long>(b.alias));
     return bound;
 }

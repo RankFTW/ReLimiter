@@ -1414,7 +1414,7 @@ HRESULT STDMETHODCALLTYPE ComQueryInterface(void* self, REFIID riid, void** out)
             RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
             return E_FAIL;
         }
-        if (obj->qi_base_hr == S_OK && obj->qi_base_target) ++obj->qi_base_target->refs;
+        if (SUCCEEDED(obj->qi_base_hr) && obj->qi_base_target) ++obj->qi_base_target->refs;
         *out = obj->qi_base_target;
         return obj->qi_base_hr;
     }
@@ -1625,7 +1625,7 @@ void TestOutputAliasResolutionAndRefusal() {
     check_peel(proxy, nullptr, true, "faulting proxy QI fails closed under SEH");
     Check(s_gn_calls == 0 && proxy.refs == 1, "faulting proxy QI skips fallback");
 
-    // 5. Fallback via slGetNativeInterface when QI returns E_NOINTERFACE (plus S_FALSE, nullptr, self, fault).
+    // 5. Fallback via slGetNativeInterface only on E_NOINTERFACE; S_FALSE, E_FAIL, S_OK+null fail closed with balanced refs.
     ResetComObj(proxy); ResetComObj(l1); ResetComObj(real_base);
     proxy.qi_base_hr = E_NOINTERFACE;
     l1.qi_base_hr = S_OK; l1.qi_base_target = &real_base;
@@ -1633,11 +1633,46 @@ void TestOutputAliasResolutionAndRefusal() {
     check_peel(proxy, &real_base, false, "E_NOINTERFACE falls back and peels wrapper to real base");
     Check(s_gn_calls == 1 && l1.refs == 1 && real_base.refs == 1, "fallback peel releases intermediate ref");
 
-    ResetComObj(proxy); ResetComObj(real_base);
+    ResetComObj(proxy); ResetComObj(real_base); ResetComObj(native_wrap);
     proxy.qi_base_hr = S_FALSE; proxy.qi_base_target = &real_base;
-    reset_gn(0, nullptr);
-    check_peel(proxy, nullptr, false, "S_FALSE + null fallback fails cleanly without invalid escalation");
-    Check(s_gn_calls == 1 && real_base.refs == 1 && s_refused.invalid_base_count == 0, "S_FALSE does not escalate invalid");
+    reset_gn(0, &bogus);
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x300, 0);
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    Check(s_output_binding.base == 0 && s_gn_calls == 0 && real_base.refs == 1 && s_refused.invalid_base_count == 1,
+          "S_FALSE root QI fails closed, skips fallback, releases *out, and escalates invalid_base_count");
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+
+    ResetComObj(proxy); reset_gn(0, &bogus);
+    proxy.qi_base_hr = E_FAIL; proxy.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "E_FAIL root QI fails closed");
+    Check(s_gn_calls == 0, "E_FAIL root QI skips fallback");
+
+    ResetComObj(proxy); reset_gn(0, &bogus);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "S_OK with null root QI fails closed");
+    Check(s_gn_calls == 0, "S_OK with null root QI skips fallback");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = E_FAIL; l1.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "intermediate E_FAIL fails closed");
+    Check(l1.refs == 1, "intermediate E_FAIL releases layer ref");
+
+    ResetComObj(proxy); ResetComObj(l1);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_OK; l1.qi_base_target = nullptr;
+    check_peel(proxy, nullptr, true, "intermediate S_OK with null fails closed");
+    Check(l1.refs == 1, "intermediate S_OK with null releases layer ref");
+
+    ResetComObj(proxy); ResetComObj(l1); ResetComObj(real_base);
+    proxy.qi_base_hr = S_OK; proxy.qi_base_target = &l1;
+    l1.qi_base_hr = S_FALSE; l1.qi_base_target = &real_base;
+    check_peel(proxy, nullptr, true, "intermediate S_FALSE with non-null *out fails closed");
+    Check(l1.refs == 1 && real_base.refs == 1, "intermediate S_FALSE releases both layer and discarded *out refs");
 
     ResetComObj(proxy);
     proxy.qi_base_hr = E_NOINTERFACE;
@@ -1685,6 +1720,10 @@ void TestOutputAliasResolutionAndRefusal() {
     const uint64_t found_q = FindQueue(reinterpret_cast<uintptr_t>(qpages), id_of(game_q));
     Check(found_q == id_of(good_q), "FindQueue skips faulting/mismatched/unreadable words and picks non-game queue");
     Check(game_q.refs == 1 && good_q.refs == 1, "FindQueue releases matched queue refs");
+    s_last_test_log[0] = '\0';
+    const uint64_t found_q2 = FindQueue(reinterpret_cast<uintptr_t>(qpages), id_of(game_q));
+    Check(found_q2 == id_of(good_q) && s_last_test_log[0] == '\0',
+          "FindQueue deduplicates repeated (object, game_queue, chosen) logs");
     VirtualFree(qpages, 0, MEM_RELEASE);
 
     // 8. Multi-swapchain next_try starvation guard.
@@ -1802,6 +1841,49 @@ void TestOutputAliasResolutionAndRefusal() {
     Check(!VSync_BindOutputAlias(t, {id_of(real_base), id_of(native_wrap), id_of(proxy2), 0, 0}, false),
           "VSync_RestoreVtables advances s_alias_ticket to reject stale ticket");
 
+    // 13. ReconcileLocked refusal records base in s_refused so FindQueue does not re-scan/log at 1 Hz.
+    struct UnbindableSwapchain { ComObj com; void* qslot; };
+    static void* reject_vt[1 + vtable_copy::kMaxEntries]{};
+    std::memcpy(reject_vt, com_table, sizeof(reject_vt));
+    static uintptr_t s_reject_vptr = 0;
+    s_reject_vptr = reinterpret_cast<uintptr_t>(reject_vt + 1);
+    s_vptr_in_module = [](uintptr_t vptr) noexcept { return vptr != s_reject_vptr && PinClassVtable(vptr); };
+    ResetComObj(game_q); game_q.qi_is_queue = true;
+    ResetComObj(good_q); good_q.qi_is_queue = true;
+    ResetComObj(native_wrap); ResetComObj(proxy);
+    UnbindableSwapchain unbindable{}, unbindable2{};
+    ResetComObj(unbindable.com); unbindable.com.vptr = reject_vt + 1; unbindable.qslot = &good_q;
+    ResetComObj(unbindable2.com); unbindable2.com.vptr = reject_vt + 1; unbindable2.qslot = &good_q;
+    proxy.qi_base_hr = S_OK;
+    proxy.qi_base_target = &unbindable.com;
+    s_native_handle_override = id_of(native_wrap);
+    VSync_OnNativeSelected(id_of(native_wrap));
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x500, id_of(game_q));
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    Check(s_output_binding.base == 0 && s_refused.never_seen_count == 1 &&
+          s_refused.Contains(id_of(unbindable.com)) && good_q.qi_queue_calls == 1 &&
+          unbindable.com.refs == 1,
+          "ReconcileLocked refusal records base in s_refused after single FindQueue scan");
+    reset_probe();
+    s_last_test_log[0] = '\0';
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x500, id_of(game_q));
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    Check(proxy.qi_base_calls == 2 && good_q.qi_queue_calls == 1 && s_last_test_log[0] == '\0' &&
+          s_refused.never_seen_count == 1 && unbindable.com.refs == 1,
+          "refused base skips FindQueue scan and logging on subsequent 1 Hz ticks");
+    proxy.qi_base_target = &unbindable2.com;
+    reset_probe();
+    StreamlineBase_NoteGamePresent(id_of(native_wrap), 0x500, id_of(game_q));
+    StreamlineBase_NoteProxyPresent(id_of(proxy));
+    StreamlineBase_NoteGamePresentDone(id_of(native_wrap));
+    Check(s_refused.proxy_refused && s_refused_proxy.load() == id_of(proxy),
+          "second distinct ReconcileLocked-refused base trips proxy_refused");
+    s_vptr_in_module = &PinClassVtable;
+    VSync_OnNativeDestroyed(id_of(native_wrap));
+
     // Full baseline reset before TestVtableCopyEntry().
     VSync_RestoreVtables();
     s_native_handle_override = 0;
@@ -1811,6 +1893,11 @@ void TestOutputAliasResolutionAndRefusal() {
     g_config.vtable_copy_at_present = saved_defer;
     get_native_override = nullptr;
     next_try.store(0, std::memory_order_relaxed);
+    last_queue_log_object.store(0, std::memory_order_relaxed);
+    last_queue_log_game.store(0, std::memory_order_relaxed);
+    last_queue_log_chosen.store(0, std::memory_order_relaxed);
+    warn_not_installed_proxy.store(0, std::memory_order_relaxed);
+    warn_not_installed_base.store(0, std::memory_order_relaxed);
     s_test_proxy_class_vptr = 0;
     s_test_proxy_copy_vptr = 0;
     s_proxy_vtable_notes = 0;
