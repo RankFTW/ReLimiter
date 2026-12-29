@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.19
+
+### DLSS and OSD
+
+- **Fixed DLSS Ray Reconstruction (`RR`) detection, active-state switching, and preset reporting.** ReLimiter now detects Ray Reconstruction even when games load DLSS modules separately or initialize NGX late, tracks live switching between Super Resolution and Ray Reconstruction without losing the quality mode or preset, and reports Ray Reconstruction presets accurately (including Preset F). *(by GS-ZeroHook)*
+
 ## 4.1.18
 
 ### Compatibility
