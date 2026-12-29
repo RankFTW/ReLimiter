@@ -60,7 +60,8 @@ struct Config {
     int ui_theme = kUiThemeReShade;
 
     // Window mode
-    std::string window_mode = "default";    // default | borderless | fullscreen
+    std::string window_mode = "default";    // default | borderless | borderless_windowed | fullscreen
+    bool center_window = false;             // Center the game window on its monitor (e.g. 1440p centered on 4K)
 
     // Fake Fullscreen
     bool fake_fullscreen = false;           // Intercept exclusive fullscreen → borderless window

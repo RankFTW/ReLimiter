@@ -1300,3 +1300,14 @@ if(MSVC)
     target_compile_options(test_logger_bounds PRIVATE /W4 /utf-8 /permissive-)
 endif()
 add_test(NAME logger_bounds COMMAND test_logger_bounds)
+
+add_executable(test_window_mode test_window_mode.cpp)
+set_target_properties(test_window_mode PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_include_directories(test_window_mode PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+    set_property(TARGET test_window_mode PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(test_window_mode PRIVATE /W4 /utf-8 /permissive-)
+endif()
+add_test(NAME window_mode COMMAND test_window_mode)
