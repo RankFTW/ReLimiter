@@ -34,6 +34,46 @@ void Ngx_ReleaseBlockingGate();
 unsigned int Ngx_CallD3D12Create(unsigned int feature, void** out_handle);
 unsigned int Ngx_CallD3D11Create(unsigned int feature, void** out_handle);
 
+struct FakeNgxParamMap {
+    struct UIEntry { const char* key; unsigned int value; };
+    struct IEntry  { const char* key; int value; };
+    const UIEntry* ui = nullptr;
+    size_t ui_count = 0;
+    const IEntry* i = nullptr;
+    size_t i_count = 0;
+};
+
+struct NgxHookCounts {
+    size_t hook_count = 0;
+    size_t create_hook_calls = 0;
+    size_t remove_hook_calls = 0;
+    bool dispatcher_installed = false;
+    bool sr_role_d3d12_published = false;
+    bool rr_role_d3d12_published = false;
+    bool disp_role_d3d12_published = false;
+};
+
+void Ngx_ResetAllState();
+unsigned int Ngx_CallD3D12CreateWithParams(unsigned int feature, const FakeNgxParamMap* params, void** out_handle);
+unsigned int Ngx_CallD3D12Eval(void* handle, const FakeNgxParamMap* params);
+int Ngx_StubCreateHook(void* target, void* detour, void** out_trampoline);
+int Ngx_StubRemoveHook(void* target);
+void Ngx_SetTestModules(
+    bool has_dispatcher,
+    bool has_sr,
+    bool has_rr,
+    bool dispatcher_aliases_sr);
+void Ngx_ClearTestModules();
+void Ngx_EnableNestedDispatcherForward(bool enable);
+NgxHookCounts Ngx_GetHookCounts();
+int Ngx_GetOuterCreateCalls();
+int Ngx_GetInnerCreateCalls();
+int Ngx_GetOuterEvalCalls();
+int Ngx_GetInnerEvalCalls();
+void Ngx_ResetCallCounters();
+unsigned int Ngx_InvokeInstalledDispatcherCreate(unsigned int feature, const FakeNgxParamMap* params, void** out_handle);
+unsigned int Ngx_InvokeInstalledDispatcherEval(void* handle, const FakeNgxParamMap* params);
+
 // Feedback production unit helpers (test_fg_lifecycle_feedback.cpp).
 void Feedback_InstallFakeGetLatency();
 void Feedback_SetRing(const FakeFeedbackReport* reports, size_t count);

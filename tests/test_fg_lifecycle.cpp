@@ -54,10 +54,14 @@ bool Hooks_PinTargetModule(void*) noexcept { return true; }
 MH_STATUS InstallHookPublished(void*, void*, void*, HookOriginalPublisher) { return MH_OK; }
 MH_STATUS Hooks_FlushBatch() noexcept { return MH_OK; }
 bool Hooks_TargetEnabled(void*) noexcept { return true; }
-MH_STATUS Hooks_CreateHook(void*, void*, void**) noexcept { return MH_OK; }
+MH_STATUS Hooks_CreateHook(void* target, void* detour, void** trampoline) noexcept {
+    return static_cast<MH_STATUS>(fg_lifecycle_test::Ngx_StubCreateHook(target, detour, trampoline));
+}
 MH_STATUS Hooks_EnableOrQueue(void*) noexcept { return MH_OK; }
 MH_STATUS Hooks_DisableHook(void*) noexcept { return MH_OK; }
-MH_STATUS Hooks_RemoveHook(void*) noexcept { return MH_OK; }
+MH_STATUS Hooks_RemoveHook(void* target) noexcept {
+    return static_cast<MH_STATUS>(fg_lifecycle_test::Ngx_StubRemoveHook(target));
+}
 void Hooks_ForgetTarget(void*) noexcept {}
 bool Hooks_MinHookUnusable() noexcept { return false; }
 
@@ -2024,6 +2028,279 @@ void TestCompatModeToggleClearsStaleStatementAndCancelsDeferredInference() {
     CheckDivisorAndCap(3, FgOffCapState::Presenting);
 }
 
+// 28. RR-only CreateFeature(13): bit-31 sentinel (0x80000002) defaults to Preset F (6),
+//     explicit hint overrides, and failed/null CreateFeature leaves state intact.
+using fg_lifecycle_test::FakeNgxParamMap;
+using fg_lifecycle_test::NgxHookCounts;
+
+void TestNgxRrOnlyCreateAndGetInfo() {
+    ResetAllTestState();
+    fg_lifecycle_test::Ngx_ResetAllState();
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+
+    int rr_handle = 0x13;
+    void* out = nullptr;
+
+    const FakeNgxParamMap::UIEntry rr_ui[] = {
+        { "Width", 2228u },
+        { "Height", 1253u },
+        { "OutWidth", 3840u },
+        { "OutHeight", 2160u },
+    };
+    const FakeNgxParamMap::IEntry rr_i_sentinel[] = {
+        { "PerfQualityValue", 1 },
+        { "RayReconstruction.Hint.Render.Preset.Balanced", static_cast<int>(0x80000002u) },
+    };
+    const FakeNgxParamMap params_sentinel{ rr_ui, 4, rr_i_sentinel, 2 };
+
+    // Failed return code leaves state untouched.
+    fg_lifecycle_test::Ngx_SetBehavior(0xBAD0000Cu, &rr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &params_sentinel, &out) == 0xBAD0000Cu);
+    NGXDLSSInfo info = NGXHooks_GetInfo(false);
+    CHECK(!info.available && !info.rr_active && !info.sr_active);
+
+    // Success with null handle leaves state untouched.
+    fg_lifecycle_test::Ngx_SetBehavior(1u, nullptr, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &params_sentinel, &out) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(!info.available && !info.rr_active && !info.sr_active);
+
+    // Valid RR-only CreateFeature(13) with 0x80000002 sentinel -> Preset F (6).
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &rr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &params_sentinel, &out) == 1u);
+    CHECK(out == &rr_handle);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.available && info.rr_active && !info.sr_active);
+    CHECK(info.render_width == 2228u && info.render_height == 1253u);
+    CHECK(info.output_width == 3840u && info.output_height == 2160u);
+    CHECK(info.quality_level == 1 && info.rr_preset == 6);
+
+    // Explicit preset hint (e.g. 4 = Preset D) overrides default F.
+    const FakeNgxParamMap::IEntry rr_i_explicit[] = {
+        { "PerfQualityValue", 1 },
+        { "RayReconstruction.Hint.Render.Preset.Balanced", 4 },
+    };
+    const FakeNgxParamMap params_explicit{ rr_ui, 4, rr_i_explicit, 2 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &params_explicit, &out) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && info.rr_preset == 4);
+
+    // Failed CreateFeature(13) after valid RR leaves prior RR state untouched.
+    fg_lifecycle_test::Ngx_SetBehavior(0xBAD0000Cu, &rr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &params_sentinel, &out) == 0xBAD0000Cu);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && info.rr_preset == 4);
+}
+
+// 29. RR EvaluateFeature updates subrect resolution without OutWidth/OutHeight/PerfQualityValue,
+//     avoids false DLAA when subrect is omitted, ignores FG handle, and preserves sr_preset.
+void TestNgxRrEvaluateUpdatesResAndPreservesSrPreset() {
+    ResetAllTestState();
+    fg_lifecycle_test::Ngx_ResetAllState();
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+
+    int sr_handle = 0x01;
+    int rr_handle = 0x13;
+    int fg_handle = 0x11;
+    void* out = nullptr;
+
+    const FakeNgxParamMap::UIEntry sr_ui[] = {
+        { "Width", 1920u }, { "Height", 823u },
+        { "OutWidth", 3840u }, { "OutHeight", 1646u },
+    };
+    const FakeNgxParamMap::IEntry sr_i[] = {
+        { "PerfQualityValue", 0 },
+        { "DLSS.Hint.Render.Preset.Performance", 13 },
+    };
+    const FakeNgxParamMap sr_params{ sr_ui, 4, sr_i, 2 };
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &sr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(1, &sr_params, &out) == 1u);
+
+    const FakeNgxParamMap::UIEntry rr_ui[] = {
+        { "Width", 2228u }, { "Height", 1253u },
+        { "OutWidth", 3840u }, { "OutHeight", 2160u },
+    };
+    const FakeNgxParamMap::IEntry rr_i[] = {
+        { "PerfQualityValue", 1 },
+        { "RayReconstruction.Hint.Render.Preset.Balanced", static_cast<int>(0x80000002u) },
+    };
+    const FakeNgxParamMap rr_params{ rr_ui, 4, rr_i, 2 };
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &rr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &rr_params, &out) == 1u);
+
+    // EvaluateFeature(rr_handle) with subrect only (no OutWidth/OutHeight/PerfQualityValue).
+    const FakeNgxParamMap::UIEntry eval_subrect_ui[] = {
+        { "DLSS.Render.Subrect.Dimensions.Width", 1920u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 1080u },
+    };
+    const FakeNgxParamMap eval_subrect{ eval_subrect_ui, 2, nullptr, 0 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&rr_handle, &eval_subrect) == 1u);
+    NGXDLSSInfo info = NGXHooks_GetInfo(false);
+    CHECK(info.available && info.rr_active && !info.sr_active);
+    CHECK(info.render_width == 1920u && info.render_height == 1080u);
+    CHECK(info.output_width == 3840u && info.output_height == 2160u);
+    CHECK(info.quality_level == 1 && info.rr_preset == 6 && info.sr_preset == 13);
+
+    // Missing subrect with Width/Height=3840x2160 must NOT trigger false DLAA.
+    const FakeNgxParamMap::UIEntry eval_no_subrect_ui[] = {
+        { "Width", 3840u }, { "Height", 2160u },
+    };
+    const FakeNgxParamMap eval_no_subrect{ eval_no_subrect_ui, 2, nullptr, 0 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&rr_handle, &eval_no_subrect) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.render_width == 1920u && info.render_height == 1080u && !info.dlaa);
+
+    // Unrelated FG handle EvaluateFeature must be ignored.
+    const FakeNgxParamMap::UIEntry fg_ui[] = {
+        { "DLSS.Render.Subrect.Dimensions.Width", 640u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 360u },
+    };
+    const FakeNgxParamMap fg_eval{ fg_ui, 2, nullptr, 0 };
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&fg_handle, &fg_eval) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && info.render_width == 1920u && info.render_height == 1080u);
+    CHECK(info.rr_preset == 6 && info.sr_preset == 13);
+}
+
+// 30. Live SR <-> RR <-> SR switching at identical resolution & quality plus pointer reuse.
+void TestNgxSwitchSrRrSrLive() {
+    ResetAllTestState();
+    fg_lifecycle_test::Ngx_ResetAllState();
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+
+    int sr_handle = 0x01;
+    int rr_handle = 0x13;
+    void* out = nullptr;
+
+    const FakeNgxParamMap::UIEntry ui[] = {
+        { "Width", 2228u }, { "Height", 1253u },
+        { "OutWidth", 3840u }, { "OutHeight", 2160u },
+        { "DLSS.Render.Subrect.Dimensions.Width", 2228u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 1253u },
+    };
+    const FakeNgxParamMap::IEntry sr_i[] = {
+        { "PerfQualityValue", 1 },
+        { "DLSS.Hint.Render.Preset.Balanced", 11 },
+    };
+    const FakeNgxParamMap::IEntry rr_i[] = {
+        { "PerfQualityValue", 1 },
+        { "RayReconstruction.Hint.Render.Preset.Balanced", static_cast<int>(0x80000002u) },
+    };
+    const FakeNgxParamMap sr_params{ ui, 6, sr_i, 2 };
+    const FakeNgxParamMap rr_params{ ui, 6, rr_i, 2 };
+
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &sr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(1, &sr_params, &out) == 1u);
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &rr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &rr_params, &out) == 1u);
+    NGXDLSSInfo info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && !info.sr_active && info.rr_preset == 6 && info.sr_preset == 11);
+
+    // Evaluate SR handle at identical 2228x1253 Balanced -> switches back to SR.
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&sr_handle, &sr_params) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(!info.rr_active && info.sr_active && info.sr_preset == 11);
+
+    // Evaluate RR handle at identical 2228x1253 Balanced -> switches back to RR.
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&rr_handle, &rr_params) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && !info.sr_active && info.rr_preset == 6 && info.sr_preset == 11);
+
+    // Pointer reuse: CreateFeature(13) returning same address as sr_handle stays classified as RR.
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &sr_handle, false);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(13, &rr_params, &out) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && !info.sr_active);
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12Eval(&sr_handle, &sr_params) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && !info.sr_active);
+
+    // Pointer reuse reversed: CreateFeature(1) returning same address reclassifies as SR.
+    CHECK(fg_lifecycle_test::Ngx_CallD3D12CreateWithParams(1, &sr_params, &out) == 1u);
+    info = NGXHooks_GetInfo(false);
+    CHECK(!info.rr_active && info.sr_active);
+}
+
+// 31. Split-module (SR -> RR -> late Dispatcher) install, nested re-entrancy guard,
+//     duplicate-target handling, and NGXHooks_Shutdown() full reset.
+void TestNgxSplitModuleAndLateDispatcherInstall() {
+    ResetAllTestState();
+    fg_lifecycle_test::Ngx_ResetAllState();
+    NGXHooks_Init();
+
+    // Phase 1: only nvngx_dlss.dll present -> hooks SR (4 targets), HasInstalled() == false.
+    fg_lifecycle_test::Ngx_SetTestModules(false, true, false, false);
+    NGXHooks_TryInstall();
+    NgxHookCounts c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 4 && c.sr_role_d3d12_published && !c.rr_role_d3d12_published && !c.disp_role_d3d12_published);
+    CHECK(!c.dispatcher_installed);
+
+    // Phase 2: nvngx_dlssd.dll loads -> hooks RR (8 total), HasInstalled() == false.
+    fg_lifecycle_test::Ngx_SetTestModules(false, true, true, false);
+    NGXHooks_TryInstall();
+    c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 8 && c.sr_role_d3d12_published && c.rr_role_d3d12_published && !c.disp_role_d3d12_published);
+    CHECK(!c.dispatcher_installed);
+
+    // Phase 3: _nvngx.dll loads -> hooks Dispatcher (12 total), HasInstalled() == true.
+    fg_lifecycle_test::Ngx_SetTestModules(true, true, true, false);
+    NGXHooks_TryInstall();
+    c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 12 && c.disp_role_d3d12_published && c.dispatcher_installed);
+
+    // Phase 4: nested Dispatcher -> SR calls must NOT double-extract or flip RR back to SR.
+    int rr_handle = 0x13;
+    void* out = nullptr;
+    const FakeNgxParamMap::UIEntry rr_ui[] = {
+        { "Width", 2228u }, { "Height", 1253u },
+        { "OutWidth", 3840u }, { "OutHeight", 2160u },
+        { "DLSS.Render.Subrect.Dimensions.Width", 2228u },
+        { "DLSS.Render.Subrect.Dimensions.Height", 1253u },
+    };
+    const FakeNgxParamMap::IEntry rr_i[] = {
+        { "PerfQualityValue", 1 },
+        { "RayReconstruction.Hint.Render.Preset.Balanced", static_cast<int>(0x80000002u) },
+    };
+    const FakeNgxParamMap rr_params{ rr_ui, 6, rr_i, 2 };
+    fg_lifecycle_test::Ngx_SetBehavior(1u, &rr_handle, false);
+    fg_lifecycle_test::Ngx_EnableNestedDispatcherForward(true);
+    fg_lifecycle_test::Ngx_ResetCallCounters();
+
+    CHECK(fg_lifecycle_test::Ngx_InvokeInstalledDispatcherCreate(13, &rr_params, &out) == 1u);
+    CHECK(fg_lifecycle_test::Ngx_GetOuterCreateCalls() == 1 && fg_lifecycle_test::Ngx_GetInnerCreateCalls() == 1);
+    NGXDLSSInfo info = NGXHooks_GetInfo(false);
+    CHECK(info.available && info.rr_active && !info.sr_active && info.rr_preset == 6);
+
+    CHECK(fg_lifecycle_test::Ngx_InvokeInstalledDispatcherEval(&rr_handle, &rr_params) == 1u);
+    CHECK(fg_lifecycle_test::Ngx_GetOuterEvalCalls() == 1 && fg_lifecycle_test::Ngx_GetInnerEvalCalls() == 1);
+    info = NGXHooks_GetInfo(false);
+    CHECK(info.rr_active && !info.sr_active && info.rr_preset == 6);
+
+    // Phase 6: full shutdown removes all 12 hooks and clears all state.
+    CHECK(NGXHooks_Shutdown());
+    c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 0 && c.remove_hook_calls == 12 && !c.dispatcher_installed);
+    CHECK(!c.sr_role_d3d12_published && !c.rr_role_d3d12_published && !c.disp_role_d3d12_published);
+    info = NGXHooks_GetInfo(false);
+    CHECK(!info.available && !info.rr_active && !info.sr_active && info.render_width == 0 && info.rr_preset == -1);
+
+    // Phase 5: duplicate-target case where _nvngx.dll aliases SR's addresses.
+    fg_lifecycle_test::Ngx_ResetAllState();
+    NGXHooks_Init();
+    fg_lifecycle_test::Ngx_SetTestModules(false, true, false, false);
+    NGXHooks_TryInstall();
+    c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && !c.dispatcher_installed);
+
+    fg_lifecycle_test::Ngx_SetTestModules(true, true, false, true);
+    NGXHooks_TryInstall();
+    c = fg_lifecycle_test::Ngx_GetHookCounts();
+    CHECK(c.hook_count == 4 && c.create_hook_calls == 4 && c.dispatcher_installed);
+
+    fg_lifecycle_test::Ngx_ResetAllState();
+    fg_lifecycle_test::Ngx_InstallFakeOriginals();
+}
+
 } // namespace
 
 int main() {
@@ -2061,6 +2338,10 @@ int main() {
     TestBoundedAiValidation();
     TestPackedOnlyFactUpdateDoesNotBlockPresent();
     TestCompatModeToggleClearsStaleStatementAndCancelsDeferredInference();
+    TestNgxRrOnlyCreateAndGetInfo();
+    TestNgxRrEvaluateUpdatesResAndPreservesSrPreset();
+    TestNgxSwitchSrRrSrLive();
+    TestNgxSplitModuleAndLateDispatcherInstall();
     std::puts("FG lifecycle production integration tests passed");
     return 0;
 }
