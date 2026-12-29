@@ -19,16 +19,18 @@
 
 // The canonical identity of the NATIVE device behind `incoming`, owned (the caller releases it; the reference is on a
 // native object), or null.
-//   Loop of at most 8 layers: QueryInterface(IID_UnwrappedObject) on the current layer. S_OK with another object: that
-//   is the next layer (the previous owned layer is released). S_OK with itself or E_NOINTERFACE: the layer is terminal.
-//   Any other failure: null. Only on the terminal object QueryInterface(IUnknown) is called. A layer that answered the
-//   unwrap IID is never asked for IUnknown, AddRef'd or Release'd by this function beyond the reference its own answer
-//   handed over. A wrapper that swallows the unwrap query is terminal: its canonical identity is its own, which is
-//   never a native device of the presenting lifetime, so it is never captured.
+//   Loop of at most 8 layers: QueryInterface(IID_UnwrappedObject) on the current layer, falling back on E_NOINTERFACE
+//   to Streamline's base interface (kStreamlineBase). S_OK with another object: that is the next layer (the previous
+//   owned layer is released). S_OK with itself or E_NOINTERFACE from both: the layer is terminal. Any other failure:
+//   null. Only on the terminal object QueryInterface(IUnknown) is called. A layer that answered either unwrap IID is
+//   never asked for IUnknown, AddRef'd or Release'd by this function beyond the reference its own answer handed over.
+//   A wrapper that swallows both unwrap queries is terminal: its canonical identity is its own, which is never a
+//   native device of the presenting lifetime, so it is never captured.
 IUnknown* DeviceIdentity_AcquireNative(IUnknown* incoming) noexcept;
 
-// The canonical identity of a NATIVE device (QueryInterface(IUnknown) on it), owned, or null. For objects that come
-// from `get_native()` or from a native object's own calls, never for an incoming pointer.
+// The canonical identity of a NATIVE device (peels up to 8 kStreamlineBase layers first for Streamline-below-ReShade
+// device proxies, then QueryInterface(IUnknown) on the terminal object), owned, or null. For objects that come from
+// `get_native()` or from a native object's own calls, never for an incoming pointer.
 IUnknown* DeviceIdentity_AcquireCanonicalOfNative(IUnknown* native) noexcept;
 
 // The canonical identity of a NATIVE handle as a value (0 on failure). One native QueryInterface and Release.

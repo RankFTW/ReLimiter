@@ -2664,6 +2664,198 @@ void TestHotPathTouchesNoProxy() {
     ClearPresenting();
 }
 
+void TestStreamlineBaseDeviceIdentity() {
+    static constexpr GUID kTestStreamlineBase = {
+        0xadec44e2, 0x61f0, 0x45c3,
+        { 0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff }
+    };
+    struct FakeStreamlineDevice final : IUnknown {
+        IUnknown* wrapped_base = nullptr;
+        HRESULT base_hr = S_OK;
+        bool fault_base = false;
+        bool forward_unknown = true;
+        std::atomic<ULONG> refs{1};
+        std::atomic<unsigned> base_queries{0}, add_refs{0}, releases{0};
+        ~FakeStreamlineDevice() {
+            CHECK(refs == 1);
+            CHECK(add_refs == releases);
+        }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (IsEqualIID(iid, kTestStreamlineBase)) {
+                ++base_queries;
+                if (fault_base) {
+                    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+                    return E_FAIL;
+                }
+                if (SUCCEEDED(base_hr) && wrapped_base) {
+                    *out = wrapped_base;
+                    wrapped_base->AddRef();
+                } else if (FAILED(base_hr) && wrapped_base) {
+                    *out = wrapped_base;
+                    wrapped_base->AddRef();
+                }
+                return base_hr;
+            }
+            if (IsEqualIID(iid, __uuidof(IUnknown))) {
+                *out = this;
+                AddRef();
+                return S_OK;
+            }
+            return (forward_unknown && wrapped_base) ? wrapped_base->QueryInterface(iid, out) : E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { ++add_refs; return ++refs; }
+        ULONG STDMETHODCALLTYPE Release() override { CHECK(refs > 1); ++releases; return --refs; }
+    };
+    struct FakeReshadeWrap final : IUnknown {
+        IUnknown* inner = nullptr;
+        FakeReShadeLock* dev_lock = nullptr;
+        ULONG refs = 1;
+        FakeReshadeWrap(IUnknown* target, FakeReShadeLock* lck) : inner(target), dev_lock(lck) {}
+        ~FakeReshadeWrap() { CHECK(refs == 1); }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (IsEqualIID(iid, kUnwrappedObject)) {
+                *out = inner;
+                inner->AddRef();
+                return S_OK;
+            }
+            if (IsEqualIID(iid, __uuidof(IUnknown))) {
+                dev_lock->EnterProxyCall();
+                ++refs;
+                dev_lock->Leave();
+                *out = this;
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override {
+            dev_lock->EnterProxyCall();
+            const ULONG next = ++refs;
+            dev_lock->Leave();
+            return next;
+        }
+        ULONG STDMETHODCALLTYPE Release() override {
+            dev_lock->EnterProxyCall();
+            CHECK(refs > 1);
+            const ULONG next = --refs;
+            dev_lock->Leave();
+            return next;
+        }
+    };
+
+    FakeReShadeLock dev_lock;
+    FakeNative12 raw_native;
+    FakeStreamlineDevice sl_dev;
+    sl_dev.wrapped_base = &raw_native;
+    FakeDevice sl_alias;
+    sl_alias.canonical = &raw_native;
+    FakeReshadeWrap rs_wrap(&sl_dev, &dev_lock);
+    dev_lock.strict.store(true);
+
+    // 1. Canonical identity of sl_dev peels kStreamlineBase to raw_native with 0 proxy ref touch.
+    IUnknown* const canon_sl = DeviceIdentity_AcquireCanonicalOfNative(&sl_dev);
+    IUnknown* const canon_raw = DeviceIdentity_AcquireCanonicalOfNative(&raw_native);
+    CHECK(canon_sl != nullptr && canon_sl == canon_raw);
+    NvAPI_ReleaseFeedbackDevice(canon_sl);
+    NvAPI_ReleaseFeedbackDevice(canon_raw);
+    CHECK(sl_dev.add_refs == 0 && sl_dev.releases == 0);
+    CHECK(raw_native.references == 1);
+
+    // 2. DeviceIdentity_OfNative agrees for sl_dev and raw_native.
+    const uint64_t sl_id = DeviceIdentity_OfNative(reinterpret_cast<uint64_t>(static_cast<IUnknown*>(&sl_dev)));
+    const uint64_t raw_id = DeviceIdentity_OfNative(reinterpret_cast<uint64_t>(static_cast<IUnknown*>(&raw_native)));
+    CHECK(sl_id != 0 && sl_id == raw_id);
+
+    // 3. FeedbackDeviceIdentity_IsSame agrees across ReShade(sl_dev(native)), sl_dev(native), native, alias.
+    CHECK(FeedbackDeviceIdentity_IsSame(&rs_wrap, &sl_dev));
+    CHECK(FeedbackDeviceIdentity_IsSame(&rs_wrap, &raw_native));
+    CHECK(FeedbackDeviceIdentity_IsSame(&sl_dev, &raw_native));
+    CHECK(FeedbackDeviceIdentity_IsSame(&rs_wrap, &sl_alias));
+    CHECK(sl_dev.add_refs == sl_dev.releases);
+    CHECK(dev_lock.proxy_calls == 0);
+
+    // 4. Full NvAPI Reflex flow with Streamline below ReShade.
+    const unsigned sl_adds_before = sl_dev.add_refs.load();
+    const unsigned sl_rels_before = sl_dev.releases.load();
+    const auto saved_sleep = s_orig_sleep;
+    const auto saved_mode = s_orig_sleep_mode;
+    const auto saved_marker = s_orig_set_latency_marker;
+    const auto saved_expected = s_expected_mode_params;
+    s_orig_sleep = FakeDriverSleep;
+    s_orig_sleep_mode = FakeSleepMode;
+    s_orig_set_latency_marker = ForwardMarker;
+    s_expected_mode_params = nullptr;
+    const unsigned fwd_before = s_forwarded_markers.load();
+
+    SetPresenting(reinterpret_cast<IUnknown*>(sl_id), 2, ActiveAPI::DX12);
+    NV_SET_SLEEP_MODE_PARAMS mode_params{};
+    mode_params.version = NV_SLEEP_PARAMS_VER;
+    mode_params.minimumIntervalUs = 4166;
+    s_last_driver_device = nullptr;
+    CHECK(Hook_SetSleepMode(&raw_native, &mode_params) == -9);
+    CHECK(s_last_driver_device == &raw_native);
+    CHECK(NvAPI_HasFeedbackDevice());
+
+    s_last_driver_device = nullptr;
+    SendMarker(&raw_native, 901, SIMULATION_START);
+    CHECK(s_forwarded_markers.load() == fwd_before + 1);
+    CHECK(s_last_driver_device == &raw_native);
+    NvAPIFeedbackDevice sl_token{};
+    CHECK(ResolvePublishedToken(&raw_native, &sl_token));
+    CHECK(sl_token.device == reinterpret_cast<IUnknown*>(raw_id));
+
+    NvAPI_OnDeviceDestroyed(sl_id);
+    CHECK(!NvAPI_HasFeedbackDevice());
+    CHECK(raw_native.references == 1 && sl_dev.add_refs == sl_adds_before && sl_dev.releases == sl_rels_before);
+    CHECK(dev_lock.proxy_calls == 0);
+    s_orig_sleep = saved_sleep;
+    s_orig_sleep_mode = saved_mode;
+    s_orig_set_latency_marker = saved_marker;
+    s_expected_mode_params = saved_expected;
+    ClearPresenting();
+
+    // 5. Fail-closed edge cases for kStreamlineBase peeling.
+    FakeStreamlineDevice sl_self, cyc_a, cyc_b, bad_sl;
+    sl_self.forward_unknown = false;
+    cyc_a.forward_unknown = false;
+    cyc_b.forward_unknown = false;
+    sl_self.wrapped_base = &sl_self;
+    IUnknown* const self_canon = DeviceIdentity_AcquireCanonicalOfNative(&sl_self);
+    CHECK(self_canon == &sl_self);
+    NvAPI_ReleaseFeedbackDevice(self_canon);
+    CHECK(FeedbackDeviceIdentity_IsSame(&sl_self, &sl_self));
+    CHECK(!FeedbackDeviceIdentity_IsSame(&sl_self, &raw_native));
+
+    cyc_a.wrapped_base = &cyc_b;
+    cyc_b.wrapped_base = &cyc_a;
+    CHECK(DeviceIdentity_AcquireCanonicalOfNative(&cyc_a) == nullptr);
+    CHECK(!FeedbackDeviceIdentity_IsSame(&cyc_a, &raw_native));
+
+    bad_sl.wrapped_base = &raw_native;
+    bad_sl.base_hr = E_FAIL;
+    CHECK(DeviceIdentity_AcquireCanonicalOfNative(&bad_sl) == nullptr);
+    bad_sl.base_hr = S_OK;
+    bad_sl.wrapped_base = nullptr;
+    CHECK(DeviceIdentity_AcquireCanonicalOfNative(&bad_sl) == nullptr);
+    bad_sl.fault_base = true;
+    CHECK(DeviceIdentity_AcquireCanonicalOfNative(&bad_sl) == nullptr);
+    bad_sl.fault_base = false;
+
+    std::array<FakeStreamlineDevice, 10> deep_sl;
+    for (size_t idx = 0; idx + 1 < deep_sl.size(); ++idx) {
+        deep_sl[idx].forward_unknown = false;
+        deep_sl[idx].wrapped_base = &deep_sl[idx + 1];
+    }
+    deep_sl.back().forward_unknown = false;
+    deep_sl.back().wrapped_base = &raw_native;
+    CHECK(DeviceIdentity_AcquireCanonicalOfNative(&deep_sl.front()) == nullptr);
+    CHECK(!FeedbackDeviceIdentity_IsSame(&deep_sl.front(), &raw_native));
+    CHECK(raw_native.references == 1);
+}
+
 void TestDiagnosticAdmission() {
     FakeDevice device;
     CHECK(NvAPI_CaptureFeedbackDevice(&device));
@@ -3539,6 +3731,7 @@ int main(int argc, char** argv) {
     TestReaderInFlight();
     TestUnloadUnderLock();
     TestHotPathTouchesNoProxy();
+    TestStreamlineBaseDeviceIdentity();
     if (argc == 2) ReplayDawnwalker(argv[1]);
     CHECK(!NvAPI_HasFeedbackDevice());
     std::puts("feedback device identity/publication tests passed (production-linked; no live driver)");
